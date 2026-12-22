@@ -345,23 +345,27 @@ fn tamper(path: &Path) {
 
 #[test]
 fn initialization_is_explicit_and_cannot_reset_an_existing_log() {
-    let s = setup("init");
-    let args = ["init-state", "--config", s.config.to_str().unwrap()];
-    let _ = ask(
-        &s,
-        "key-watcher",
-        &req(
-            "first",
-            &host(),
-            &json!({"action":"inventory.list","params":{"kind":"vm"}}),
-        ),
-    );
-    let path = s.dir.join("state/audit.jsonl");
-    let log = fs::read(&path).unwrap();
-    assert_ne!(log.len(), 0);
-    assert!(!run(&args, "", &[]).status.success());
-    assert_eq!(fs::read(&path).unwrap(), log);
-    fs::remove_file(&path).unwrap();
-    assert_eq!(verify(&s).0, 1);
-    assert!(!path.exists());
+    for missing in ["audit.jsonl", "ownership.json"] {
+        let s = setup("init");
+        let args = ["init-state", "--config", s.config.to_str().unwrap()];
+        let _ = ask(
+            &s,
+            "key-watcher",
+            &req(
+                "first",
+                &host(),
+                &json!({"action":"inventory.list","params":{"kind":"vm"}}),
+            ),
+        );
+        let path = s.dir.join("state/audit.jsonl");
+        let log = fs::read(&path).unwrap();
+        assert_ne!(log.len(), 0);
+        assert!(!run(&args, "", &[]).status.success());
+        assert_eq!(fs::read(&path).unwrap(), log);
+        let lost = s.dir.join("state").join(missing);
+        fs::remove_file(&lost).unwrap();
+        assert!(!run(&args, "", &[]).status.success());
+        assert_eq!(verify(&s).0, 1);
+        assert!(!lost.exists());
+    }
 }

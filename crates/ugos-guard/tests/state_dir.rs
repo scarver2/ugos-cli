@@ -279,25 +279,3 @@ fn replay_is_refused_across_a_restart() {
     assert_eq!(count(&ex.audit, Phase::Intent), 1);
     assert_eq!(count(&ex.audit, Phase::Refused), 6);
 }
-
-#[test]
-fn only_owner_initialization_creates_the_ledger_and_log() {
-    for missing in [OWNERSHIP_FILE, AUDIT_FILE] {
-        let tmp = TempDir::new("lost");
-        let dir = StateDir::open(tmp.path()).unwrap();
-        assert!(dir.try_load().is_err());
-        dir.initialize().unwrap();
-        {
-            let (mut ex, _lock) = executor(dir.load().unwrap());
-            let response = block(ex.handle(&who("key-a"), &req("r1", "vm", "lab", vm_create())));
-            assert_eq!(code(&response.outcome), None);
-        }
-        let lost = dir.root().join(missing);
-        std::fs::remove_file(&lost).unwrap();
-        let reopened = StateDir::open(tmp.path()).unwrap();
-        assert!(reopened.initialize().is_err());
-        assert!(reopened.load().is_err());
-        assert!(reopened.try_load().is_err());
-        assert!(!lost.exists());
-    }
-}
