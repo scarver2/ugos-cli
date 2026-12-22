@@ -902,10 +902,68 @@ mod flow_tests {
             } else {
                 assert_eq!(result.unwrap(), "");
             }
-            drop(client);
+            // Drain the single-threaded mock before inspecting its request log.
+            let _ = client.get::<serde_json::Value>("test/barrier").await;
             assert_eq!(mock.ending_with(path).len(), 1);
             assert!(mock.ending_with("ShowLocalVirtualList").is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn guarded_vm_calls_do_not_resolve_display_aliases() {
+        use serde_json::json;
+        let _guard = lock().await;
+        let routes = [
+            ("PowerOn", json!({"result":""})),
+            ("Shutdown", json!({"result":""})),
+            ("DeleteVirtualMachine", json!({"result":""})),
+            ("ShowListSnapshot", json!({"result":[]})),
+            (
+                "GenerateSnapshot",
+                json!({"snapshotDisplayName":"2026-08-18 08:40:50"}),
+            ),
+            ("RevertSnapshot", json!({"result":""})),
+        ]
+        .into_iter()
+        .map(|(endpoint, data)| crate::test_support::Route {
+            suffix: format!("/v1/kvm/manager/{endpoint}"),
+            code: 200,
+            data,
+        })
+        .collect();
+        let mock = Mock::spawn_with(
+            Script {
+                requires_otp: false,
+                first_public_key: rsa_pem().to_owned(),
+                second_public_key: SecondKey::Omit,
+                token_id: String::new(),
+                expire_once: false,
+                advance_clock_to: None,
+            },
+            routes,
+        );
+        let client = UgosClient::connect_for_test(mock.base_url(), secret_creds())
+            .await
+            .unwrap();
+        client.vm_start_by_id("uuid-1", "lab").await.unwrap();
+        client.vm_stop_by_id("uuid-1", "lab", false).await.unwrap();
+        assert!(
+            client
+                .snapshot_list_by_id("uuid-1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            client.snapshot_create_by_id("uuid-1", "lab").await.unwrap(),
+            "2026-08-18 08:40:50"
+        );
+        client
+            .snapshot_revert_by_id("uuid-1", "uuid-1_1", false)
+            .await
+            .unwrap();
+        client.vm_delete_by_id("uuid-1", "lab").await.unwrap();
+        assert!(mock.ending_with("ShowLocalVirtualList").is_empty());
     }
 
     #[tokio::test]

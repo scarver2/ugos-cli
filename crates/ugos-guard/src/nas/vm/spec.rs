@@ -153,16 +153,24 @@ pub fn check_confined(spec: &VmDetail) -> Result<(), Refusal> {
     }
     // PCI passthrough and CPU modes are not fields of the spec the client
     // sends, so they cannot be set; check the serialised body anyway.
-    let body = serde_json::to_string(spec).unwrap_or_default();
-    for word in [
-        "pciPassthrough",
-        "hostPassthrough",
-        "host-passthrough",
-        "cpuMode",
-    ] {
-        if body.contains(word) {
-            return forbid("passthrough or a CPU mode");
-        }
+    let Ok(body) = serde_json::to_value(spec) else {
+        return forbid("an unserializable specification");
+    };
+    if forbidden_key(&body) {
+        return forbid("passthrough or a CPU mode");
     }
     Ok(())
+}
+
+fn forbidden_key(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(key, v)| {
+            matches!(
+                key.as_str(),
+                "pciPassthrough" | "hostPassthrough" | "host-passthrough" | "cpuMode"
+            ) || forbidden_key(v)
+        }),
+        serde_json::Value::Array(items) => items.iter().any(forbidden_key),
+        _ => false,
+    }
 }

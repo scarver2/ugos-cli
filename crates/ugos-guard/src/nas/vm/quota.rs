@@ -1,7 +1,6 @@
 //! Quota arithmetic over the guard's own record.
 //!
-//! Usage is counted from the ownership record and the template each VM was
-//! made from, not from what the NAS reports, so a VM resized in the web UI
+//! Usage is counted from the ownership record and its creation-time allocation, not from what the NAS reports, so a VM resized in the web UI
 //! cannot make room for more. Anything the guard cannot account for refuses
 //! the create rather than counting as zero.
 
@@ -57,7 +56,7 @@ pub fn usage(
         .owned_by(owner)
         .filter(|m| m.resource.kind == ResourceKind::Vm)
     {
-        let template = m
+        let _ = m
             .template
             .as_ref()
             .and_then(|t| config.templates.get(t))
@@ -67,7 +66,15 @@ pub fn usage(
                     m.resource.id
                 ))
             })?;
-        total = total.add(template);
+        let size = ownership
+            .vm_allocations
+            .get(&m.resource.id)
+            .filter(|a| a.vcpus > 0 && a.memory_mib > 0 && a.disk_gib > 0)
+            .ok_or_else(|| exceeded(format!("missing allocation for {}", m.resource.id)))?;
+        total.vms = total.vms.saturating_add(1);
+        total.vcpus = total.vcpus.saturating_add(u64::from(size.vcpus));
+        total.memory_mib = total.memory_mib.saturating_add(size.memory_mib);
+        total.disk_gib = total.disk_gib.saturating_add(size.disk_gib);
     }
     Ok(total)
 }

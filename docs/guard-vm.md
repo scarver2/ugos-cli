@@ -121,9 +121,9 @@ Every later action:
 1. reads the VM listing again;
 2. finds exactly one VM whose internal name is the recorded `backend_id`;
 3. checks it still carries the display name the guard gave it;
-4. checks no other VM is displayed under that UUID, since the client
-   resolves names by either and could pick the wrong one;
-5. then calls UGOS with the internal name, never the display name.
+4. rejects another VM displayed under that UUID
+5. uses UUID-only client calls. The display name is descriptive metadata.
+   The client never resolves it again to choose a guest.
 
 If the guest was deleted, replaced by another with the same display name, or
 renamed, the action is refused with `conflict` and nothing is touched. The
@@ -137,12 +137,12 @@ by creating over it.
 ## Limits
 
 - **Quotas, per principal:** VMs at once, total vCPUs, total memory and
-  total disk. Usage is counted from the ownership record and each guest's
-  template, not from what the NAS reports, so a guest resized in the web UI
-  makes no room. A principal with no quota entry can create nothing. A
+  total disk. The guard records each guest's allocation at creation. Shrinking a
+  template cannot free quota for existing guests. A missing allocation blocks
+  new creates until the operator reconciles the record. A principal with no quota entry can create nothing. A
   managed guest whose template has since been removed from the
   configuration blocks further creates for its owner until it is retired,
-  because its size can no longer be counted.
+  even when its original allocation is known.
 - **Host memory:** before creating, UGOS's `CheckResource` is asked whether
   the host can back the guest's memory. Anything but "fits" refuses with
   `quota_exceeded`; UGOS itself would create the guest and only fail to start
@@ -177,7 +177,14 @@ what changed. A failure's refusal says what was undone, if anything.
   and only deleted once UGOS lists it as shut off. After the delete the
   listing is read again; only when the guest is gone does the guard drop it
   from the record. A retire that cannot finish leaves the record in place, so
-  it can be retried.
+  it can be retried. A retry checks the recorded UUID against a fresh listing.
+  If it is absent, the guard releases quota without touching a replacement.
+- **Pending reservations.** Check `Ownership::pending_vm_creates` against the
+  complete verified audit log. A missing intent points to an interruption
+  before dispatch. A recorded intent means the NAS may have acted. Neither
+  case authorizes automatic cleanup. If an outcome write fails, the client
+  receives an error even when the NAS action succeeded. Verify state and
+  repair any incomplete log tail before reopening the guard.
 - **Interrupted requests:** an `intent` without an `outcome` shows in
   `AuditLog::unfinished`, for a person to reconcile against the NAS.
 

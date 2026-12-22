@@ -219,13 +219,9 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
 
         // Reserve before dispatch. Only the backend's quota calculation
         // sees the previous snapshot, so cancellation cannot lose custody.
-        let previous = if class == ActionClass::Create {
-            match self.reserve(&request, &principal.id) {
-                Ok(previous) => Some(previous),
-                Err(r) => return self.refuse(base, r),
-            }
-        } else {
-            None
+        let previous = match self.prepare_ownership(&request, &principal.id) {
+            Ok(view) => view,
+            Err(r) => return self.refuse(base, r),
         };
 
         let intent = Entry {
@@ -277,14 +273,27 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             Ok(value) => (Outcome::Ok { result: value }, true, None),
             Err(r) => (Outcome::Failed { refusal: r.clone() }, false, Some(r)),
         };
-        let receipt = self
-            .record(Entry {
-                phase: Phase::Outcome,
-                ok,
-                refusal,
-                ..base.clone()
-            })
-            .ok();
+        let receipt = match self.record(Entry {
+            phase: Phase::Outcome,
+            ok,
+            refusal,
+            ..base.clone()
+        }) {
+            Ok(hash) => Some(hash),
+            Err(_) => {
+                return Response {
+                    schema: SCHEMA_VERSION,
+                    request_id: base.request_id,
+                    outcome: Outcome::Failed {
+                        refusal: Refusal::new(
+                            RefusalCode::BackendError,
+                            "outcome audit failed; action may have completed, reconcile before retrying",
+                        ),
+                    },
+                    receipt: None,
+                };
+            }
+        };
         Response {
             schema: SCHEMA_VERSION,
             request_id: base.request_id,
@@ -314,14 +323,27 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         }
     }
 
-    fn reserve(
+    fn prepare_ownership(
         &mut self,
         request: &Request,
         owner: &crate::principal::PrincipalId,
-    ) -> Result<Ownership, Refusal> {
-        let mut reserved = self.ownership.clone();
-        reserved.insert(self.new_record(request, owner.clone(), None))?;
-        self.replace_ownership(reserved)
+    ) -> Result<Option<Ownership>, Refusal> {
+        if request.op.class() == ActionClass::Create {
+            let mut reserved = self.ownership.clone();
+            reserved.insert(self.new_record(request, owner.clone(), None))?;
+            return self.replace_ownership(reserved).map(Some);
+        }
+        if matches!(request.op, crate::action::Action::VmRetire)
+            && let Some(id) = self
+                .ownership
+                .get(&request.resource)
+                .and_then(|m| m.backend_id.clone())
+        {
+            let mut next = self.ownership.clone();
+            let _ = next.retiring_vms.insert(id);
+            return self.replace_ownership(next).map(Some);
+        }
+        Ok(None)
     }
 
     fn replace_ownership(&mut self, next: Ownership) -> Result<Ownership, Refusal> {
@@ -352,6 +374,14 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             let mut next = self.ownership.clone();
             let _ = next.remove(&request.resource);
             next.insert(self.new_record(request, owner, done.backend_id.clone()))?;
+            if matches!(request.op, crate::action::Action::VmCreate(_))
+                && let Ok(size) =
+                    serde_json::from_value::<crate::ownership::VmAllocation>(done.result.clone())
+            {
+                let _ = next
+                    .vm_allocations
+                    .insert(request.resource.id.clone(), size);
+            }
             let _ = self.replace_ownership(next)?;
         } else if removes && managed.is_some() {
             let mut next = self.ownership.clone();

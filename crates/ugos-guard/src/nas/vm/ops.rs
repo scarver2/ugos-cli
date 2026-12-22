@@ -37,15 +37,16 @@ pub trait Hypervisor: Sync {
     /// Create a VM; returns the internal name UGOS gave it, or empty.
     fn create(&self, spec: &VmDetail) -> impl Future<Output = Result<String, Refusal>> + Send;
     /// Power on.
-    fn start(&self, vm: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
+    fn start(&self, vm: &VmSummary) -> impl Future<Output = Result<(), Refusal>> + Send;
     /// Shut down.
-    fn stop(&self, vm: &str, force: bool) -> impl Future<Output = Result<(), Refusal>> + Send;
+    fn stop(&self, vm: &VmSummary, force: bool)
+    -> impl Future<Output = Result<(), Refusal>> + Send;
     /// Delete.
-    fn delete(&self, vm: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
+    fn delete(&self, vm: &VmSummary) -> impl Future<Output = Result<(), Refusal>> + Send;
     /// The VM's snapshots.
     fn snapshots(&self, vm: &str) -> impl Future<Output = Result<Vec<Snapshot>, Refusal>> + Send;
-    /// Take a snapshot; returns UGOS's name for it.
-    fn snapshot(&self, vm: &str) -> impl Future<Output = Result<String, Refusal>> + Send;
+    /// Take a snapshot and return the display name assigned by UGOS.
+    fn snapshot(&self, vm: &VmSummary) -> impl Future<Output = Result<String, Refusal>> + Send;
     /// Return to a snapshot.
     fn revert(
         &self,
@@ -79,23 +80,31 @@ impl Hypervisor for UgosClient {
     async fn create(&self, spec: &VmDetail) -> Result<String, Refusal> {
         self.vm_create_once(spec).await.map_err(nas)
     }
-    async fn start(&self, vm: &str) -> Result<(), Refusal> {
-        self.vm_start(vm).await.map_err(nas)
+    async fn start(&self, vm: &VmSummary) -> Result<(), Refusal> {
+        self.vm_start_by_id(&vm.vir_name, &vm.vir_display_name)
+            .await
+            .map_err(nas)
     }
-    async fn stop(&self, vm: &str, force: bool) -> Result<(), Refusal> {
-        self.vm_stop(vm, force).await.map_err(nas)
+    async fn stop(&self, vm: &VmSummary, force: bool) -> Result<(), Refusal> {
+        self.vm_stop_by_id(&vm.vir_name, &vm.vir_display_name, force)
+            .await
+            .map_err(nas)
     }
-    async fn delete(&self, vm: &str) -> Result<(), Refusal> {
-        self.vm_delete(vm).await.map_err(nas)
+    async fn delete(&self, vm: &VmSummary) -> Result<(), Refusal> {
+        self.vm_delete_by_id(&vm.vir_name, &vm.vir_display_name)
+            .await
+            .map_err(nas)
     }
     async fn snapshots(&self, vm: &str) -> Result<Vec<Snapshot>, Refusal> {
-        self.snapshot_list(vm).await.map_err(nas)
+        self.snapshot_list_by_id(vm).await.map_err(nas)
     }
-    async fn snapshot(&self, vm: &str) -> Result<String, Refusal> {
-        self.snapshot_create(vm).await.map_err(nas)
+    async fn snapshot(&self, vm: &VmSummary) -> Result<String, Refusal> {
+        self.snapshot_create_by_id(&vm.vir_name, &vm.vir_display_name)
+            .await
+            .map_err(nas)
     }
     async fn revert(&self, vm: &str, snapshot: &str, snapshot_first: bool) -> Result<(), Refusal> {
-        self.snapshot_revert(vm, snapshot, snapshot_first)
+        self.snapshot_revert_by_id(vm, snapshot, snapshot_first)
             .await
             .map_err(nas)
     }
@@ -172,7 +181,7 @@ pub async fn run<H: Hypervisor>(
         Action::VmStop(p) => stop(hv, config, managed, p).await,
         Action::VmSnapshot => snapshot(hv, config, managed).await,
         Action::VmRevert(p) => revert(hv, config, managed, p).await,
-        Action::VmRetire => retire(hv, config, managed).await,
+        Action::VmRetire => retire(hv, config, managed, ctx.ownership).await,
         _ => Err(Refusal::new(
             RefusalCode::InvalidRequest,
             format!("{} is not a VM action", op.name()),
@@ -378,7 +387,7 @@ async fn start<H: Hypervisor>(
             json!({"changed": false}),
         ));
     }
-    hv.start(&backend).await?;
+    hv.start(&vm).await?;
     Ok(result(
         managed,
         &backend,
@@ -402,7 +411,7 @@ async fn stop<H: Hypervisor>(
             json!({"changed": false}),
         ));
     }
-    hv.stop(&backend, p.force).await?;
+    hv.stop(&vm, p.force).await?;
     Ok(result(
         managed,
         &backend,
@@ -416,8 +425,9 @@ async fn snapshot<H: Hypervisor>(
     config: &VmConfig,
     managed: &Managed,
 ) -> Result<Done, Refusal> {
-    let (_, backend) = current(hv, config, managed).await?;
-    let held = hv.snapshots(&backend).await?.len();
+    let (vm, backend) = current(hv, config, managed).await?;
+    let before = hv.snapshots(&backend).await?;
+    let held = before.len();
     if held >= config.max_snapshots_per_vm as usize {
         return Err(Refusal::new(
             RefusalCode::QuotaExceeded,
@@ -427,7 +437,20 @@ async fn snapshot<H: Hypervisor>(
             ),
         ));
     }
-    let name = hv.snapshot(&backend).await?;
+    let display = hv.snapshot(&vm).await?;
+    let after = hv.snapshots(&backend).await?;
+    let mut candidates = after.iter().filter(|snap| {
+        !display.is_empty()
+            && snap.display_name == display
+            && !before.iter().any(|old| old.name == snap.name)
+    });
+    let conflict = || Refusal::new(RefusalCode::Conflict, "cannot identify the new snapshot");
+    let created = candidates.next().ok_or_else(conflict)?;
+    if candidates.next().is_some() {
+        return Err(conflict());
+    }
+    let name = CanonicalId::parse(&created.name).map_err(|_| conflict())?;
+    let _ = identity::own_snapshot(std::slice::from_ref(created), &backend, &name)?;
     Ok(result(
         managed,
         &backend,
@@ -465,11 +488,25 @@ async fn retire<H: Hypervisor>(
     hv: &H,
     config: &VmConfig,
     managed: &Managed,
+    ownership: &crate::ownership::Ownership,
 ) -> Result<Done, Refusal> {
-    let (vm, backend) = current(hv, config, managed).await?;
+    let vms = hv.vms().await?;
+    if let Some(id) = managed.backend_id.as_deref().filter(|id| !id.is_empty())
+        && ownership.retiring_vms.contains(id)
+        && !vms.iter().any(|vm| vm.vir_name == id)
+    {
+        return Ok(result(
+            managed,
+            id,
+            "vm.retire",
+            json!({"reconciled_absence":true}),
+        ));
+    }
+    let vm = identity::verify(config, &vms, managed)?.clone();
+    let backend = vm.vir_name.clone();
     let mut stopped = false;
     if !identity::is_shut_off(&vm) {
-        hv.stop(&backend, true).await?;
+        hv.stop(&vm, true).await?;
         stopped = true;
         let (vm, _) = current(hv, config, managed).await?;
         if !identity::is_shut_off(&vm) {
@@ -479,7 +516,7 @@ async fn retire<H: Hypervisor>(
             ));
         }
     }
-    hv.delete(&backend).await?;
+    hv.delete(&vm).await?;
     let vms = hv.vms().await?;
     if vms.iter().any(|v| v.vir_name == backend) {
         return Err(Refusal::new(

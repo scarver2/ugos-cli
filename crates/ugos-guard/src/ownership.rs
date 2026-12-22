@@ -34,6 +34,17 @@ pub struct Managed {
     pub created_by_request: CanonicalId,
 }
 
+/// Resource sizes captured when UGOS confirmed VM creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmAllocation {
+    /// Virtual CPUs assigned.
+    pub vcpus: u32,
+    /// Memory assigned in MiB.
+    pub memory_mib: u64,
+    /// Disk assigned in GiB.
+    pub disk_gib: u64,
+}
+
 /// Managed and protected resources.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ownership {
@@ -43,6 +54,12 @@ pub struct Ownership {
     /// Resources no action may touch, whoever asks.
     #[serde(default)]
     pub protected: BTreeSet<ResourceRef>,
+    /// Allocations keyed by canonical VM id, independent of later template edits.
+    #[serde(default)]
+    pub vm_allocations: BTreeMap<CanonicalId, VmAllocation>,
+    /// Internal IDs for which an authorized retirement has begun.
+    #[serde(default)]
+    pub retiring_vms: BTreeSet<String>,
 }
 
 fn key(resource: &ResourceRef) -> String {
@@ -50,6 +67,26 @@ fn key(resource: &ResourceRef) -> String {
 }
 
 impl Ownership {
+    /// List unresolved VM requests, including reservations made before an
+    /// intent could be written. The flag means dispatch was possible, not
+    /// that the NAS actually created a VM. Use the complete verified log.
+    pub fn pending_vm_creates<'a>(
+        &'a self,
+        audit: &'a crate::audit::AuditLog,
+    ) -> impl Iterator<Item = (&'a Managed, bool)> + 'a {
+        self.managed
+            .values()
+            .filter(|m| m.resource.kind == crate::id::ResourceKind::Vm && m.backend_id.is_none())
+            .map(move |m| {
+                let has_intent = audit.receipts().iter().any(|r| {
+                    r.entry.phase == crate::audit::Phase::Intent
+                        && r.entry.request_id == m.created_by_request.as_str()
+                        && r.entry.resource == m.resource.to_string()
+                });
+                (m, has_intent)
+            })
+    }
+
     /// The record for `resource`, if managed.
     #[must_use]
     pub fn get(&self, resource: &ResourceRef) -> Option<&Managed> {
@@ -93,7 +130,14 @@ impl Ownership {
 
     /// Forget a managed resource after it was removed.
     pub fn remove(&mut self, resource: &ResourceRef) -> Option<Managed> {
-        self.managed.remove(&key(resource))
+        let record = self.managed.remove(&key(resource))?;
+        if resource.kind == crate::id::ResourceKind::Vm {
+            let _ = self.vm_allocations.remove(&resource.id);
+            if let Some(id) = &record.backend_id {
+                let _ = self.retiring_vms.remove(id);
+            }
+        }
+        Some(record)
     }
 }
 
@@ -149,6 +193,12 @@ impl OwnershipFile {
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
         }
-        fs::rename(&tmp, &self.path)
+        fs::rename(&tmp, &self.path)?;
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::File::open(parent)?.sync_all()
     }
 }

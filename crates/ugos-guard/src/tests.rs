@@ -25,6 +25,7 @@ struct Fake {
     existing: Mutex<BTreeSet<String>>,
     calls: Mutex<Vec<String>>,
     fail: bool,
+    disrupt_audit: Option<std::path::PathBuf>,
 }
 
 impl Backend for Fake {
@@ -42,6 +43,10 @@ impl Backend for Fake {
             ctx.request.op.name(),
             ctx.request.resource
         ));
+        if let Some(path) = &self.disrupt_audit {
+            std::fs::rename(path, path.with_extension("saved")).unwrap();
+            std::fs::create_dir(path).unwrap();
+        }
         if self.fail {
             return Err(crate::Refusal::new(
                 RefusalCode::BackendError,
@@ -485,6 +490,7 @@ fn create_is_on_record_before_the_nas_is_asked() {
     assert_eq!(*ex.backend.seen.lock().unwrap(), Some(true));
     let pending = OwnershipFile::new(&path).load().unwrap();
     assert_eq!(pending, ex.ownership);
+    assert!(pending.pending_vm_creates(&ex.audit).next().unwrap().1);
     assert_eq!(pending.managed.len(), 1);
     assert!(pending.managed.values().all(|m| m.backend_id.is_none()));
     let retry = body.replace("r1", "r2");
@@ -523,5 +529,50 @@ fn intent_write_failure_keeps_reservation_in_memory_and_on_disk() {
     assert!(ex.backend.calls.lock().unwrap().is_empty());
     assert_eq!(ex.ownership.managed.len(), 1);
     assert_eq!(OwnershipFile::new(&path).load().unwrap(), ex.ownership);
+    assert!(!ex.ownership.pending_vm_creates(&ex.audit).next().unwrap().1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parser_values_stay_out_of_refusals_and_audit() {
+    let mut ex = executor(Fake::default());
+    let response = futures_block(ex.handle(&who("key-a"), r#"{"schema":"private-marker"}"#));
+    assert_eq!(code(&response.outcome), Some(RefusalCode::InvalidRequest));
+    assert!(
+        !serde_json::to_string(&response)
+            .unwrap()
+            .contains("private-marker")
+    );
+    assert!(
+        !serde_json::to_string(ex.audit.receipts())
+            .unwrap()
+            .contains("private-marker")
+    );
+}
+
+#[test]
+fn missing_outcome_fails_closed_until_audit_is_reopened() {
+    let dir = std::env::temp_dir().join(format!("ugos-guard-outcome-{}", std::process::id()));
+    let path = dir.join("audit.jsonl");
+    let mut ex = executor(Fake {
+        disrupt_audit: Some(path.clone()),
+        ..Fake::default()
+    });
+    ex.audit = AuditLog::open(&path).unwrap();
+    let out = create_vm(&mut ex, "key-a", "r1", "vm-a");
+    assert!(matches!(out, Outcome::Failed { .. }));
+    assert_eq!(ex.audit.unfinished().len(), 1);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(path.with_extension("saved"), &path).unwrap();
+    ex.backend.disrupt_audit = None;
+    assert!(matches!(
+        create_vm(&mut ex, "key-a", "r2", "vm-b"),
+        Outcome::Refused { .. }
+    ));
+    assert_eq!(ex.backend.calls.lock().unwrap().len(), 1);
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.pop(), Some(b'\n'));
+    std::fs::write(&path, bytes).unwrap();
+    assert!(AuditLog::open(&path).is_err());
+    let _ = std::fs::remove_dir_all(dir);
 }
