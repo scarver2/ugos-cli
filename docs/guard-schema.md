@@ -214,6 +214,16 @@ restrict,command="/usr/local/bin/ugos-guard --config /etc/ugos-guard/config.json
 
 `SSH_ORIGINAL_COMMAND`, which holds what the client typed, is ignored.
 
+## Initializing state
+
+Before the first request, the owner runs `ugos-guard init-state --config <path>`
+locally as the guard account. The parent directory must exist and the
+configured state directory must be new. This command creates the private
+directory, empty ledger and audit log without contacting the NAS. It refuses
+any existing directory, including a partial setup. If state goes missing,
+stop and recover the complete deployment from a trusted backup. Never use
+initialization for recovery.
+
 ## Guard configuration
 
 `--config` names one JSON file, owned by the guard's account. Unknown fields

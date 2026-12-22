@@ -53,6 +53,12 @@ fn setup(name: &str) -> Setup {
         "protected": [{"kind": "vm", "id": "keep-me"}]
     });
     fs::write(&config, body.to_string()).unwrap();
+    let init = run(
+        &["init-state", "--config", config.to_str().unwrap()],
+        "",
+        &[],
+    );
+    assert!(init.status.success(), "{init:?}");
     Setup { dir, config }
 }
 
@@ -307,4 +313,27 @@ fn verify_audit_reports_unfinished_intents_and_broken_chains() {
 fn tamper(path: &Path) {
     let text = fs::read_to_string(path).unwrap();
     fs::write(path, text.replace("vm:dev-1", "vm:dev-2")).unwrap();
+}
+
+#[test]
+fn initialization_is_explicit_and_cannot_reset_an_existing_log() {
+    let s = setup("init");
+    let args = ["init-state", "--config", s.config.to_str().unwrap()];
+    let _ = ask(
+        &s,
+        "key-watcher",
+        &req(
+            "first",
+            &host(),
+            &json!({"action":"inventory.list","params":{"kind":"vm"}}),
+        ),
+    );
+    let path = s.dir.join("state/audit.jsonl");
+    let log = fs::read(&path).unwrap();
+    assert_ne!(log.len(), 0);
+    assert!(!run(&args, "", &[]).status.success());
+    assert_eq!(fs::read(&path).unwrap(), log);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(verify(&s).0, 1);
+    assert!(!path.exists());
 }

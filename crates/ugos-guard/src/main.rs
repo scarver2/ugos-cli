@@ -65,6 +65,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Provision a new, empty state directory once, as the operator.
+    InitState,
     /// Verify the receipt chain and list unfinished intents.
     VerifyAudit,
 }
@@ -72,6 +74,23 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Some(Command::InitState) => {
+            let Some(config) = cli
+                .config
+                .as_deref()
+                .and_then(|path| GuardConfig::load(path).ok())
+            else {
+                let _ = writeln!(std::io::stderr(), "a valid --config is required");
+                return ExitCode::from(2);
+            };
+            match initialize_state(&config) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    let _ = writeln!(std::io::stderr(), "state initialization refused: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(Command::VerifyAudit) => verify_audit(cli.config.as_deref()),
         None => serve_stdio(cli.config.as_deref(), cli.identity.as_deref()),
     }
@@ -168,10 +187,44 @@ fn serve_stdio(config: Option<&Path>, identity: Option<&str>) -> ExitCode {
     write_json(&response)
 }
 
-/// Open the hardened state directory, creating it private if missing.
+/// Only the operator may provision a fresh directory. Never repair partial state.
+fn initialize_state(config: &GuardConfig) -> Result<(), StateError> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = builder.mode(0o700);
+    }
+    builder.create(&config.state_dir)?;
+    let dir = StateDir::open(&config.state_dir)?;
+    let _lock = dir.lock()?;
+    let mut audit = fs::OpenOptions::new();
+    let _ = audit.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = audit.mode(0o600);
+    }
+    audit
+        .open(dir.file(ugos_guard::state::AUDIT_FILE)?)?
+        .sync_all()?;
+    config
+        .ownership_file()
+        .save(&ugos_guard::ownership::Ownership::default())?;
+    fs::File::open(dir.root())?.sync_all()?;
+    Ok(())
+}
+
+/// An ordinary request or audit check must never provision missing state.
 fn open_state(config: &GuardConfig) -> Result<StateDir, StateError> {
-    create_private_dir(&config.state_dir)?;
-    StateDir::open(&config.state_dir)
+    let dir = StateDir::open(&config.state_dir)?;
+    for name in [
+        ugos_guard::state::OWNERSHIP_FILE,
+        ugos_guard::state::AUDIT_FILE,
+    ] {
+        let _ = fs::symlink_metadata(dir.file(name)?)?;
+    }
+    Ok(dir)
 }
 
 /// Retry `attempt` while another request holds the lock, until `wait` is up.
@@ -202,20 +255,6 @@ fn load_state(config: &GuardConfig, wait: Duration) -> Result<Loaded, StateError
 fn lock_state(config: &GuardConfig, wait: Duration) -> Result<StateLock, StateError> {
     let dir = open_state(config)?;
     with_lock_wait(wait, || dir.try_lock())
-}
-
-#[cfg(unix)]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-}
-
-#[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)
 }
 
 /// Decide and perform one request under the state lock.
@@ -426,7 +465,9 @@ mod tests {
 
     fn config(state: &Path) -> GuardConfig {
         let text = config_json(state).to_string();
-        GuardConfig::from_json(&text, Path::new("test.json")).unwrap()
+        let config = GuardConfig::from_json(&text, Path::new("test.json")).unwrap();
+        initialize_state(&config).unwrap();
+        config
     }
 
     fn block_on<F: Future>(f: F) -> F::Output {
@@ -577,6 +618,36 @@ mod tests {
         ));
         assert!(matches!(r.outcome, Outcome::Ok { .. }), "{r:?}");
         let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn loss_of_either_initialized_file_stops_before_provider_calls() {
+        for name in [
+            ugos_guard::state::OWNERSHIP_FILE,
+            ugos_guard::state::AUDIT_FILE,
+        ] {
+            let state = temp_state(name);
+            let config = config(&state);
+            let fake = Fake::default();
+            let body = |id| {
+                request(
+                    id,
+                    json!({"kind":"host","id":"host"}),
+                    json!({"action":"diagnostics.run"}),
+                )
+            };
+            let done = block_on(serve(&config, "key-worker-1", &body("r1"), &fake));
+            assert!(matches!(done.outcome, Outcome::Ok { .. }));
+            let lost = state.join(name);
+            fs::remove_file(&lost).unwrap();
+            let fake = Fake::default();
+            let refused = block_on(serve(&config, "key-worker-1", &body("r2"), &fake));
+            assert_eq!(code(&refused), Some(RefusalCode::BackendError));
+            assert!(fake.calls.lock().unwrap().is_empty());
+            assert!(initialize_state(&config).is_err());
+            assert!(!lost.exists());
+            let _ = fs::remove_dir_all(&state);
+        }
     }
 
     #[test]
