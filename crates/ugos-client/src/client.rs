@@ -443,7 +443,7 @@ impl UgosClient {
     }
 
     /// Internal POST without retry.
-    async fn do_post<T: DeserializeOwned + Send, B: serde::Serialize + Sync>(
+    pub(crate) async fn do_post<T: DeserializeOwned + Send, B: serde::Serialize + Sync>(
         &self,
         path: &str,
         body: &B,
@@ -860,6 +860,51 @@ mod flow_tests {
             password: "secret".into(),
             otp: None,
             otp_secret: Some(RFC6238_SHA1_SECRET_BASE32.into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_vm_create_never_replays_or_resolves_a_display_name() {
+        use serde_json::json;
+        let _guard = lock().await;
+        let spec = serde_json::from_value(json!({
+            "virtualMachineName": "", "virtualMachineDisplayName": "lab",
+            "systemType":"linux", "systemVersion":"", "core":{"value":1},
+            "memory":{"value":1_048_576}, "images":[], "dists":[], "networks":[],
+            "device":{"usbController":0,"usbDevices":[],"graphicsCard":"virtio","bootType":"uefi"},
+            "otherConfig":{"autoMaticStartUp":false,"keyboardLanguage":"en-us","shareDirectory":[]},
+            "storageName":"test","storageUUID":"test-id"
+        }))
+        .unwrap();
+        let path = "/v1/kvm/manager/CreateVirtualMachine";
+        for expire_once in [false, true] {
+            let mock = Mock::spawn_with(
+                Script {
+                    requires_otp: false,
+                    first_public_key: rsa_pem().to_owned(),
+                    second_public_key: SecondKey::Omit,
+                    token_id: String::new(),
+                    expire_once,
+                    advance_clock_to: None,
+                },
+                vec![crate::test_support::Route {
+                    suffix: path.into(),
+                    code: 200,
+                    data: json!({"result":""}),
+                }],
+            );
+            let client = UgosClient::connect_for_test(mock.base_url(), secret_creds())
+                .await
+                .unwrap();
+            let result = client.vm_create_once(&spec).await;
+            if expire_once {
+                assert!(matches!(result, Err(crate::error::UgosError::LoginExpired)));
+            } else {
+                assert_eq!(result.unwrap(), "");
+            }
+            drop(client);
+            assert_eq!(mock.ending_with(path).len(), 1);
+            assert!(mock.ending_with("ShowLocalVirtualList").is_empty());
         }
     }
 

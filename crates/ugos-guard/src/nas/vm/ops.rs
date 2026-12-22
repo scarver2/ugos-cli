@@ -77,7 +77,7 @@ impl Hypervisor for UgosClient {
         self.check_memory(bytes).await.map_err(nas)
     }
     async fn create(&self, spec: &VmDetail) -> Result<String, Refusal> {
-        self.vm_create(spec).await.map_err(nas)
+        self.vm_create_once(spec).await.map_err(nas)
     }
     async fn start(&self, vm: &str) -> Result<(), Refusal> {
         self.vm_start(vm).await.map_err(nas)
@@ -204,12 +204,20 @@ fn result(managed: &Managed, backend: &str, action: &str, extra: serde_json::Val
     Done::result(v)
 }
 
-async fn create<H: Hypervisor>(
+struct PreparedVm<'a> {
+    template: &'a VmTemplate,
+    usage: quota::Usage,
+    display: String,
+    body: VmDetail,
+    before: Vec<VmSummary>,
+}
+
+async fn prepare_create<'a, H: Hypervisor>(
     hv: &H,
-    config: &VmConfig,
+    config: &'a VmConfig,
     ctx: Context<'_>,
     template_id: &CanonicalId,
-) -> Result<Done, Refusal> {
+) -> Result<PreparedVm<'a>, Refusal> {
     let id = &ctx.request.resource.id;
     let template = config.templates.get(template_id).ok_or_else(|| {
         Refusal::new(
@@ -244,34 +252,59 @@ async fn create<H: Hypervisor>(
     let body = spec::build(template, &display, &image)?;
     spec::check_confined(&body)?;
 
-    let created = hv.create(&body).await;
-    let backend = match created {
-        Ok(name) if !name.is_empty() => name,
-        Ok(_) => {
-            let note = roll_back(hv, &display).await;
-            return Err(Refusal::new(
-                RefusalCode::BackendError,
-                format!("the NAS did not report the new VM; {note}"),
-            ));
-        }
-        Err(e) => {
-            let note = roll_back(hv, &display).await;
-            return Err(Refusal::new(e.code, format!("{}; {note}", e.message)));
-        }
-    };
+    Ok(PreparedVm {
+        template,
+        usage,
+        display,
+        body,
+        before: vms,
+    })
+}
 
-    // Read it back: the VM must be there under the name we gave it.
-    let vms = hv.vms().await.unwrap_or_default();
+async fn create<H: Hypervisor>(
+    hv: &H,
+    config: &VmConfig,
+    ctx: Context<'_>,
+    template_id: &CanonicalId,
+) -> Result<Done, Refusal> {
+    let id = &ctx.request.resource.id;
+    let PreparedVm {
+        template,
+        usage,
+        display,
+        body,
+        before,
+    } = prepare_create(hv, config, ctx, template_id)
+        .await
+        .map_err(|mut refusal| {
+            refusal.create_not_sent = true;
+            refusal
+        })?;
+
+    // An external client may win the race for the display name. Never
+    // infer ownership from it, even when the create response is lost.
+    let backend = hv.create(&body).await?;
+    if backend.trim().is_empty() || before.iter().any(|vm| vm.vir_name == backend) {
+        return Err(Refusal::new(
+            RefusalCode::BackendError,
+            "the NAS did not report the new VM id",
+        ));
+    }
+    let vms = hv.vms().await?;
     let mut matching = vms.iter().filter(|v| v.vir_name == backend);
-    let ok = matching
+    if matching
         .next()
-        .is_some_and(|v| v.vir_display_name == display)
-        && matching.next().is_none();
-    if !ok {
-        let note = roll_back(hv, &display).await;
+        .is_none_or(|v| v.vir_display_name != display)
+        || matching.next().is_some()
+        || vms.iter().any(|vm| {
+            vm.vir_name != backend
+                && (vm.vir_display_name.eq_ignore_ascii_case(&display)
+                    || vm.vir_display_name.eq_ignore_ascii_case(&backend))
+        })
+    {
         return Err(Refusal::new(
             RefusalCode::Conflict,
-            format!("the new VM did not read back as created; {note}"),
+            "the new VM did not read back as created",
         ));
     }
 
@@ -329,29 +362,6 @@ async fn placement<H: Hypervisor>(hv: &H, template: &VmTemplate) -> Result<Image
     }
     spec::check_image(image)?;
     Ok(image.clone())
-}
-
-/// Undo a create that may have half-happened.
-///
-/// The display name was free a moment before and the guard holds its state
-/// lock, so a VM that now carries it can only be the one just attempted.
-/// Only exactly one such VM is removed; anything else is left for a person.
-async fn roll_back<H: Hypervisor>(hv: &H, display: &str) -> String {
-    let Ok(vms) = hv.vms().await else {
-        return "could not check for a half-created VM; inspect the NAS".to_owned();
-    };
-    let found: Vec<&VmSummary> = vms
-        .iter()
-        .filter(|v| v.vir_display_name == display)
-        .collect();
-    match found.as_slice() {
-        [] => "nothing was left behind".to_owned(),
-        [vm] => match hv.delete(&vm.vir_name).await {
-            Ok(()) => "the half-created VM was deleted".to_owned(),
-            Err(_) => "a half-created VM could not be deleted; inspect the NAS".to_owned(),
-        },
-        _ => "several VMs carry the name; inspect the NAS".to_owned(),
-    }
 }
 
 async fn start<H: Hypervisor>(

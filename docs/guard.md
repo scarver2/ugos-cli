@@ -22,7 +22,7 @@ place the requester cannot change.
 |---|---|---|
 | Holds the NAS session | the CLI or MCP process the requester runs | the guard process, under its own account |
 | Decides who is asking | nobody; whoever holds the session | the transport that reached the guard (for example the key an SSH forced command was started for), mapped by an operator-owned identity map |
-| Decides who owns a resource | nobody | the guard's ownership record, written only when the guard created the resource |
+| Decides who owns a resource | nobody | the guard's ownership record, which distinguishes pending reservations from confirmed resources |
 | Decides what is allowed | the UGOS account's rights | a default-deny role matrix plus a protected list, both operator-owned |
 | Records what happened | UGOS's own log, by account | a hash-chained receipt per decision, refused or allowed |
 

@@ -362,6 +362,25 @@ async fn resolve_vm(client: &UgosClient, name: &str) -> Result<(String, String)>
 
 // ── Implementation ──────────────────────────────────────────────────
 
+impl UgosClient {
+    /// Send a single VM create and return only the provider's response.
+    /// Unlike the interactive command, never look up a UUID by display name.
+    /// An empty result does not prove that no guest was created.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage resolution, transport or response errors without
+    /// replaying the create, including when the session expires.
+    pub async fn vm_create_once(&self, spec: &VmDetail) -> Result<String> {
+        let mut spec = spec.clone();
+        resolve_storage_uuid(self, &mut spec).await?;
+        let created: ResultWrapper<String> = self
+            .do_post("kvm/manager/CreateVirtualMachine", &spec)
+            .await?;
+        Ok(created.result)
+    }
+}
+
 impl KvmApi for UgosClient {
     // ── VM ──────────────────────────────────────────────────────────
 

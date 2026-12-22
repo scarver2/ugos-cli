@@ -354,7 +354,7 @@ fn administrator_needs_a_grant_for_foreign_resources() {
 }
 
 #[test]
-fn backend_failure_is_recorded_and_changes_no_ownership() {
+fn backend_failure_is_recorded_and_retains_pending_custody() {
     let mut ex = executor(Fake {
         fail: true,
         ..Fake::default()
@@ -362,7 +362,13 @@ fn backend_failure_is_recorded_and_changes_no_ownership() {
     let out = create_vm(&mut ex, "key-a", "r1", "vm-a");
     assert_eq!(code(&out), Some(RefusalCode::BackendError));
     assert!(matches!(out, Outcome::Failed { .. }));
-    assert!(ex.ownership.managed.is_empty());
+    assert_eq!(ex.ownership.managed.len(), 1);
+    assert!(
+        ex.ownership
+            .managed
+            .values()
+            .all(|m| m.backend_id.is_none())
+    );
     let phases: Vec<Phase> = ex.audit.receipts().iter().map(|r| r.entry.phase).collect();
     assert_eq!(phases, [Phase::Intent, Phase::Outcome]);
     assert_eq!(ex.audit.unfinished().len(), 0);
@@ -477,7 +483,45 @@ fn create_is_on_record_before_the_nas_is_asked() {
     let r = futures_block(ex.handle(&who("key-a"), &body));
     assert_eq!(code(&r.outcome), Some(RefusalCode::BackendError));
     assert_eq!(*ex.backend.seen.lock().unwrap(), Some(true));
-    // The failed create took the reservation back off the record.
-    assert!(OwnershipFile::new(&path).load().unwrap().managed.is_empty());
+    let pending = OwnershipFile::new(&path).load().unwrap();
+    assert_eq!(pending, ex.ownership);
+    assert_eq!(pending.managed.len(), 1);
+    assert!(pending.managed.values().all(|m| m.backend_id.is_none()));
+    let retry = body.replace("r1", "r2");
+    assert_eq!(
+        code(&futures_block(ex.handle(&who("key-a"), &retry)).outcome),
+        Some(RefusalCode::AlreadyExists)
+    );
+    let mut restarted = executor(Fake::default());
+    restarted.ownership = pending;
+    restarted.ownership_file = Some(OwnershipFile::new(&path));
+    assert_eq!(
+        code(&create_vm(&mut restarted, "key-a", "r3", "vm-a")),
+        Some(RefusalCode::AlreadyExists)
+    );
+    assert_eq!(
+        code(&create_vm(&mut restarted, "key-a", "r4", "vm-b")),
+        None
+    );
+    assert_eq!(OwnershipFile::new(&path).load().unwrap().managed.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn intent_write_failure_keeps_reservation_in_memory_and_on_disk() {
+    let dir = std::env::temp_dir().join(format!("ugos-guard-intent-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ownership.json");
+    let mut ex = executor(Fake::default());
+    ex.ownership_file = Some(OwnershipFile::new(&path));
+    ex.audit = AuditLog::open(dir.join("absent").join("audit.jsonl")).unwrap();
+    std::fs::create_dir(dir.join("absent").join("audit.jsonl")).unwrap();
+    assert!(matches!(
+        create_vm(&mut ex, "key-a", "r1", "vm-a"),
+        Outcome::Refused { .. }
+    ));
+    assert!(ex.backend.calls.lock().unwrap().is_empty());
+    assert_eq!(ex.ownership.managed.len(), 1);
+    assert_eq!(OwnershipFile::new(&path).load().unwrap(), ex.ownership);
     let _ = std::fs::remove_dir_all(&dir);
 }

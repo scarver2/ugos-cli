@@ -166,11 +166,13 @@ what changed. A failure's refusal says what was undone, if anything.
 
 ## Rollback and cleanup
 
-- **Create fails:** nothing is recorded. If UGOS failed after making a guest,
-  reported no name for it, or the new guest did not read back as created,
-  the guard deletes the one guest that now carries the display name it had
-  just checked was free. If it finds none, several, or cannot delete, it
-  says so in the refusal and leaves the NAS for a person.
+- **Create failure.** A read-only preflight failure can release the reservation.
+  Once creation may have reached UGOS, the guard keeps the request, owner and
+  template with no backend ID. This blocks retry and retirement across restarts.
+  The guard never deletes by display name. Another client can claim that name
+  while the guard holds its own lock. Reconcile against provider records before
+  clearing a reservation. Require positive evidence of no creation or a
+  separately authorized, verified deletion of the owned VM.
 - **Retire:** the guest is force-stopped if it is not shut off, read back,
   and only deleted once UGOS lists it as shut off. After the delete the
   listing is read again; only when the guest is gone does the guard drop it
@@ -183,6 +185,10 @@ what changed. A failure's refusal says what was undone, if anything.
 
 These are assumptions the offline tests cannot settle:
 
+- whether `CreateVirtualMachine` returns the guest UUID directly. A listing
+  match alone cannot prove custody. If the response omits the ID, the guard
+  leaves the reservation unresolved even when the guest appears in the UI.
+  The guarded create sends the POST once, including on session expiry.
 - that `CreateVirtualMachine` with an attached ISO and a disk without path
   creates a bootable guest from these bodies on current UGOS builds;
 - whether `DeleteVirtualMachine` removes the guest's disk files and
