@@ -40,6 +40,7 @@ pub mod audit;
 pub mod backend;
 pub mod executor;
 pub mod id;
+pub mod nas;
 pub mod ownership;
 pub mod policy;
 pub mod principal;

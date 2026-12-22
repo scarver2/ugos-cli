@@ -2495,6 +2495,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "ugos-client",
 ]
 
 [[package]]
