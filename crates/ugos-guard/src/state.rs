@@ -267,17 +267,51 @@ impl StateDir {
         self.load_under(lock)
     }
 
+    /// Initialize a fresh directory once, as a separate owner operation.
+    /// Never run during a request or to recover lost state.
+    ///
+    /// # Errors
+    ///
+    /// Refuses existing data, including an interrupted initialization.
+    pub fn initialize(&self) -> Result<(), StateError> {
+        let _lock = self.lock()?;
+        for entry in fs::read_dir(&self.root)? {
+            if entry?.file_name() != LOCK_FILE {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "state directory is not empty",
+                )
+                .into());
+            }
+        }
+        let audit = self.file(AUDIT_FILE)?;
+        create_private(&audit)?;
+        OwnershipFile::new(self.file(OWNERSHIP_FILE)?).save(&Ownership::default())?;
+        Ok(())
+    }
+
+    fn required(&self, path: &Path) -> Result<Metadata, StateError> {
+        self.check_file(path)?.ok_or_else(|| {
+            StateError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("required state missing: {}", path.display()),
+            ))
+        })
+    }
+
     fn load_under(&self, lock: StateLock) -> Result<Loaded, StateError> {
-        // Checked again now that the lock is held: what was true before
-        // waiting may not be true after.
-        let ownership_file = OwnershipFile::new(self.file(OWNERSHIP_FILE)?);
-        let ownership = ownership_file.load()?;
+        let record_path = self.file(OWNERSHIP_FILE)?;
         let audit_path = self.file(AUDIT_FILE)?;
-        create_private(&audit_path)?;
-        let audit = AuditLog::open(audit_path)?;
-        // Check again that nothing replaced either file while it was read.
-        let _ = self.file(OWNERSHIP_FILE)?;
-        let _ = self.file(AUDIT_FILE)?;
+        let record_meta = self.required(&record_path)?;
+        let audit_meta = self.required(&audit_path)?;
+        let ownership_file = OwnershipFile::new(&record_path);
+        let ownership = ownership_file.load()?;
+        let audit = AuditLog::open(&audit_path)?;
+        for (path, original) in [(record_path, record_meta), (audit_path, audit_meta)] {
+            if !same_file(&original, &self.required(&path)?) {
+                return Err(StateError::Swapped(path));
+            }
+        }
         Ok(Loaded {
             lock,
             ownership,
@@ -287,7 +321,7 @@ impl StateDir {
     }
 }
 
-/// Create `path` empty and readable by its owner alone, unless it exists.
+/// Create a new empty file readable by its owner alone.
 /// The audit log appends to an existing file and keeps its mode, so this is
 /// what keeps it private whatever the process umask.
 fn create_private(path: &Path) -> Result<(), StateError> {
@@ -298,11 +332,8 @@ fn create_private(path: &Path) -> Result<(), StateError> {
         use std::os::unix::fs::OpenOptionsExt;
         let _ = options.mode(0o600);
     }
-    match options.open(path) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    options.open(path)?.sync_all()?;
+    Ok(())
 }
 
 #[cfg(unix)]

@@ -201,3 +201,9 @@ fn the_expectation_refuses_unknown_fields() {
     );
     assert!(r.is_err());
 }
+
+#[test]
+fn duplicate_transport_keys_cannot_replace_the_original_principal() {
+    let raw = r#"{"principals":{"key-a":{"id":"a","roles":["observer"]},"key-a":{"id":"b","roles":["administrator"]}}}"#;
+    assert!(IdentityMap::from_json(raw).is_err());
+}

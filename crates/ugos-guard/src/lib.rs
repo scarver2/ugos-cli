@@ -55,5 +55,7 @@ pub use principal::{Principal, PrincipalId, Role};
 pub use refusal::{Refusal, RefusalCode};
 pub use request::{Request, SCHEMA_VERSION};
 
+mod unique_map;
+
 #[cfg(test)]
 mod tests;

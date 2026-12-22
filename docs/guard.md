@@ -219,6 +219,12 @@ The ownership record (`ownership.json`), the audit log (`audit.jsonl`), the
 lock file (`guard.lock`) and any nonce store live in one directory of the
 guard's own account.
 
+The owner initializes a fresh, private directory once with
+`StateDir::initialize`. Normal requests require both the ledger and audit log.
+If either is lost, stop and restore the matched state from a trusted backup.
+Never reinitialize an existing deployment. An unexpected `ownership.json.tmp`
+blocks a save. Preserve it for reconciliation before resuming.
+
 - The path is made canonical once, at start-up. Files are addressed by a
   single plain name inside it; a separator or `..` is refused.
 - The directory and its files must not be symbolic links, must belong to the

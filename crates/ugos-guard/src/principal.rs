@@ -173,6 +173,7 @@ pub struct IdentityMap {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IdentityMapFile {
+    #[serde(deserialize_with = "crate::unique_map::deserialize")]
     principals: BTreeMap<String, Principal>,
 }
 
