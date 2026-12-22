@@ -53,6 +53,7 @@ pub mod net;
 pub mod policy;
 pub mod recycle;
 pub mod san;
+pub mod telemetry;
 pub mod update;
 pub mod versions;
 

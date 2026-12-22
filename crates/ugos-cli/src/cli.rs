@@ -977,6 +977,14 @@ pub enum SystemAction {
     },
     /// Installed services and their resource use.
     Services,
+    /// What the NAS can still take: host memory, storage pressure, VMs and
+    /// containers, each figure with its source, age and kind, and whether each
+    /// source could be read. Read only.
+    Capacity {
+        /// Seconds after which a time-stamped sample counts as stale.
+        #[arg(long, value_name = "SECONDS", default_value_t = ugos_client::types::telemetry::DEFAULT_STALE_AFTER)]
+        stale_after: u64,
+    },
     /// Show the host name, or set it: letters, digits and hyphens, up to 15.
     Hostname {
         /// The new name.

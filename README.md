@@ -185,6 +185,8 @@ ugos-cli download list
 ugos-cli system info
 ugos-cli system stat
 ugos-cli system processes --limit 10
+# What still fits: each figure with its source, age and kind, unknown as unknown
+ugos-cli system capacity
 
 # How much space KVM uses, per volume and per VM
 ugos-cli storage df
@@ -316,7 +318,8 @@ and their permissions, the file services, hardware and time, the network, the
 SAN Manager, recycle bins, file versions, the Log Center, firmware and
 backup, and in Docker the logs, the app's own log, networks, updates and
 commands inside containers (`ugos_docker_exec` runs code in a container, usually
-as root). Reading is open. Everything that changes goes through the same checks
+as root), and a capacity snapshot (`ugos_system_capacity`) that answers with the
+same JSON as `ugos-cli system capacity -o json`. Reading is open. Everything that changes goes through the same checks
 as `ugos-cli` and is read back, so a request UGOS answered with success and did
 not carry out comes back as an error.
 
@@ -625,6 +628,7 @@ notes are kept because the reasoning is easy to lose and expensive to redo.
 | [api-logcenter.md](docs/api-logcenter.md) | The event and transfer log, archiving, notifications |
 | [api-update.md](docs/api-update.md) | Firmware, configuration backup, resets, about, thumbnails |
 | [diagnostics.md](docs/diagnostics.md) | The `doctor` report, what it reads, model and firmware runbooks, recovery checklist |
+| [telemetry.md](docs/telemetry.md) | The capacity snapshot: its contract, what UGOS does not provide, and why no extra collector |
 | [packaging.md](docs/packaging.md) | Release channels, signing and reproducibility |
 | [api-backup.md](docs/api-backup.md) | There is no data backup app; the configuration backup is in api-update.md |
 
@@ -650,6 +654,7 @@ notes are kept because the reasoning is easy to lose and expensive to redo.
 | **Host** (`info`, `overview`) | CPU cores and memory; load plus every VM at once |
 | **System** | hardware and firmware info, live CPU/memory/disk/network/fan readings, processes, services |
 | **Diagnostics** (`doctor`) | read-only report: model, firmware and architecture, supported/unsupported/unknown capabilities, VM disk metadata, checks that tell a failed check from one that could not run, with evidence and advice; model runbooks in [docs/diagnostics.md](docs/diagnostics.md) |
+| **Capacity** (`system capacity`) | host CPU and memory, storage pressure, CPU and memory per VM and container, with source, sample age, kind (actual, assigned, derived) and availability per figure, and whether each source could be read |
 | **Download** | queue a URL for the NAS to fetch, list, check, status, remove |
 | **Files** (`fs`) | list a directory, list volumes, upload, download, create, rename, delete |
 | **Filesystem snapshots** (`snapshot`) | list folders, list, create, edit, delete, clone |

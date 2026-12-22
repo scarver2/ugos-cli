@@ -32,6 +32,7 @@ pub mod policy;
 pub mod recycle;
 pub mod san;
 pub mod shares;
+pub mod telemetry;
 pub mod update;
 pub mod users;
 pub mod versions;

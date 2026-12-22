@@ -33,6 +33,7 @@ mod nas_net;
 mod nas_policy;
 mod nas_recycle;
 mod nas_san;
+mod nas_telemetry;
 mod nas_update;
 mod nas_versions;
 
@@ -75,6 +76,7 @@ use crate::nas_san::{
     GroupCreateParam, GroupEditParam, LunCreateParam, LunEditParam, SanDeleteParam, SanNameParam,
     SanSettingParam, SanTargetParam, TargetCreateParam, TargetEditParam,
 };
+use crate::nas_telemetry::CapacityParam;
 use crate::nas_update::{
     FileParam as UpdateFileParam, PauseParam, ProgressParam, RegenerateParam, RestoreParam,
     SaveParam, UpdateConfigParam,
@@ -2633,6 +2635,16 @@ impl UgosMcp {
     async fn ugos_system_about(&self, Parameters(p): Parameters<TargetOnlyParam>) -> String {
         match self.client(&p.target).await {
             Ok(c) => nas_update::about_show(c).await,
+            Err(e) => e,
+        }
+    }
+
+    #[tool(
+        description = "Capacity snapshot, read only: host CPU and memory, storage pressure per pool and volume, CPU and memory per VM and container, each figure with its unit, source endpoint, sample age, kind (actual, assigned, configured, derived) and availability (ok, stale, unavailable, denied, unsupported, error). Unknown values are null, never 0; assigned memory is not free capacity. `providers` says which sources could be read"
+    )]
+    async fn ugos_system_capacity(&self, Parameters(p): Parameters<CapacityParam>) -> String {
+        match self.client(&p.target).await {
+            Ok(c) => nas_telemetry::capacity(c, &p).await,
             Err(e) => e,
         }
     }
