@@ -423,7 +423,7 @@ impl UgosClient {
     }
 
     /// Internal GET without retry.
-    async fn do_get<T: DeserializeOwned + Send>(
+    pub(crate) async fn do_get<T: DeserializeOwned + Send>(
         &self,
         path: &str,
         params: &[(&str, &str)],
@@ -443,7 +443,7 @@ impl UgosClient {
     }
 
     /// Internal POST without retry.
-    async fn do_post<T: DeserializeOwned + Send, B: serde::Serialize + Sync>(
+    pub(crate) async fn do_post<T: DeserializeOwned + Send, B: serde::Serialize + Sync>(
         &self,
         path: &str,
         body: &B,
