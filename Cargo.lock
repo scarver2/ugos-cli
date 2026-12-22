@@ -2489,6 +2489,8 @@ dependencies = [
 name = "ugos-guard"
 version = "0.29.0"
 dependencies = [
+ "clap",
+ "getrandom 0.4.3",
  "hex",
  "serde",
  "serde_json",

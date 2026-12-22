@@ -38,6 +38,8 @@
 pub mod action;
 pub mod audit;
 pub mod backend;
+pub mod client;
+pub mod config;
 pub mod executor;
 pub mod id;
 pub mod nas;
@@ -47,6 +49,7 @@ pub mod principal;
 pub mod refusal;
 pub mod request;
 pub mod state;
+pub mod transport;
 
 pub use action::{Action, ActionClass};
 pub use executor::{Executor, Outcome, Response};

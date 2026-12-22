@@ -1,0 +1,310 @@
+//! The `ugos-guard` binary end to end, offline.
+//!
+//! The configured NAS is `nas.invalid`, a name that never resolves, and every
+//! request here is one the guard answers without signing in: refusals, a
+//! disabled area and inventory, which comes from the guard's own record.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::{Value, json};
+use ugos_guard::audit::{AuditLog, Entry, Phase};
+
+const BIN: &str = env!("CARGO_BIN_EXE_ugos-guard");
+
+struct Setup {
+    dir: PathBuf,
+    config: PathBuf,
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn setup(name: &str) -> Setup {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "ugos-guard-bin-{name}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.json");
+    let body = json!({
+        "nas": {
+            "host": "nas.invalid",
+            "fingerprint": "00".repeat(32),
+            "credentials_file": dir.join("credentials.json")
+        },
+        "state_dir": dir.join("state"),
+        "identities": {"principals": {
+            "key-worker-1": {"id": "worker-1", "roles": ["dev_operator"]},
+            "key-watcher": {"id": "watcher", "roles": ["observer"]}
+        }},
+        "policy": serde_json::to_value(ugos_guard::policy::Policy::default()).unwrap(),
+        "protected": [{"kind": "vm", "id": "keep-me"}]
+    });
+    fs::write(&config, body.to_string()).unwrap();
+    Setup { dir, config }
+}
+
+fn run(args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(BIN);
+    let _ = command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        let _ = command.env(k, v);
+    }
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn ask(setup: &Setup, identity: &str, request: &Value) -> Value {
+    let config = setup.config.to_str().unwrap();
+    let out = run(
+        &["--config", config, "--identity", identity],
+        &request.to_string(),
+        &[],
+    );
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn req(id: &str, resource: &Value, op: &Value) -> Value {
+    json!({"schema": 1, "request_id": id, "resource": resource, "op": op})
+}
+
+fn host() -> Value {
+    json!({"kind": "host", "id": "host"})
+}
+
+fn verify(setup: &Setup) -> (i32, Value) {
+    let out = run(
+        &["verify-audit", "--config", setup.config.to_str().unwrap()],
+        "",
+        &[],
+    );
+    (
+        out.status.code().unwrap(),
+        serde_json::from_slice(&out.stdout).unwrap(),
+    )
+}
+
+#[test]
+fn inventory_is_answered_from_the_record_with_receipts() {
+    let s = setup("inventory");
+    let r = ask(
+        &s,
+        "key-watcher",
+        &req(
+            "r1",
+            &host(),
+            &json!({"action": "inventory.list", "params": {"kind": "vm"}}),
+        ),
+    );
+    assert_eq!(r["status"], "ok", "{r}");
+    assert_eq!(r["result"], json!({"kind": "vm", "items": []}));
+    assert!(r["receipt"].is_string());
+    let (code, report) = verify(&s);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["receipts"], 2);
+    assert_eq!(report["unfinished"], json!([]));
+}
+
+#[test]
+fn refusals_carry_their_code_and_a_receipt() {
+    let s = setup("refusals");
+    let vm = json!({"kind": "vm", "id": "dev-1"});
+    let cases = [
+        (
+            "key-nobody",
+            req("r1", &host(), &json!({"action": "diagnostics.run"})),
+            "unknown_principal",
+        ),
+        (
+            "key-watcher",
+            req("r2", &vm, &json!({"action": "vm.start"})),
+            "role_insufficient",
+        ),
+        (
+            "key-worker-1",
+            req("r3", &vm, &json!({"action": "vm.start"})),
+            "unmanaged",
+        ),
+        (
+            "key-worker-1",
+            req(
+                "r4",
+                &json!({"kind": "vm", "id": "keep-me"}),
+                &json!({"action": "vm.retire"}),
+            ),
+            "protected_resource",
+        ),
+        (
+            "key-worker-1",
+            req(
+                "r5",
+                &json!({"kind": "vm", "id": "../etc"}),
+                &json!({"action": "vm.start"}),
+            ),
+            "invalid_request",
+        ),
+        (
+            "key-worker-1",
+            json!({"schema": 1, "request_id": "r6", "resource": vm, "op": {"action": "vm.start"}, "owner": "worker-1"}),
+            "invalid_request",
+        ),
+        (
+            "key-worker-1",
+            req(
+                "r7",
+                &vm,
+                &json!({"action": "vm.raw", "params": {"path": "/api"}}),
+            ),
+            "invalid_request",
+        ),
+        (
+            "key-worker-1",
+            req("r3", &vm, &json!({"action": "vm.start"})),
+            "replay",
+        ),
+    ];
+    let total = cases.len();
+    for (identity, request, want) in cases {
+        let r = ask(&s, identity, &request);
+        assert_eq!(r["status"], "refused", "{request}: {r}");
+        assert_eq!(r["refusal"]["code"], want, "{request}: {r}");
+        assert!(r["receipt"].is_string(), "{r}");
+    }
+    let (code, report) = verify(&s);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["receipts"], total);
+}
+
+#[test]
+fn a_disabled_area_is_refused_without_touching_the_nas() {
+    let s = setup("disabled");
+    let r = ask(
+        &s,
+        "key-worker-1",
+        &req(
+            "r1",
+            &json!({"kind": "vm", "id": "dev-1"}),
+            &json!({"action": "vm.create", "params": {"template": "tmpl"}}),
+        ),
+    );
+    assert_eq!(r["refusal"]["code"], "backend_error", "{r}");
+    assert!(
+        r["refusal"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("disabled"),
+        "{r}"
+    );
+}
+
+#[test]
+fn the_identity_is_never_taken_from_ssh_original_command() {
+    let s = setup("ssh");
+    let config = s.config.to_str().unwrap();
+    let request = req(
+        "r1",
+        &json!({"kind": "vm", "id": "dev-1"}),
+        &json!({"action": "vm.create", "params": {"template": "t"}}),
+    );
+    let out = run(
+        &["--config", config, "--identity", "key-watcher"],
+        &request.to_string(),
+        &[("SSH_ORIGINAL_COMMAND", "ugos-guard --identity key-worker-1")],
+    );
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // The watcher may not create, whatever the client typed.
+    assert_eq!(r["refusal"]["code"], "role_insufficient", "{r}");
+}
+
+#[test]
+fn a_missing_identity_or_config_is_refused_without_detail() {
+    let s = setup("missing");
+    let out = run(&["--config", s.config.to_str().unwrap()], "{}", &[]);
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["refusal"]["code"], "unknown_principal", "{r}");
+
+    let missing = s.dir.join("nope.json");
+    let out = run(
+        &[
+            "--config",
+            missing.to_str().unwrap(),
+            "--identity",
+            "key-watcher",
+        ],
+        "{}",
+        &[],
+    );
+    assert!(out.status.success());
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["refusal"]["code"], "backend_error", "{r}");
+    // The requester learns nothing about where the guard keeps its files.
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("nope.json"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("nope.json"));
+}
+
+#[test]
+fn verify_audit_reports_unfinished_intents_and_broken_chains() {
+    let s = setup("verify");
+    let state = s.dir.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let audit = state.join("audit.jsonl");
+    let mut log = AuditLog::open(&audit).unwrap();
+    let _ = log
+        .append(Entry {
+            at: 1,
+            request_id: "r9".into(),
+            principal: "worker-1".into(),
+            action: "vm.start".into(),
+            resource: "vm:dev-1".into(),
+            phase: Phase::Intent,
+            ok: true,
+            refusal: None,
+        })
+        .unwrap();
+    let (code, report) = verify(&s);
+    assert_eq!(code, 3, "{report}");
+    assert_eq!(report["unfinished"][0]["request_id"], "r9");
+
+    tamper(&audit);
+    let (code, report) = verify(&s);
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["broken_at"], 1);
+
+    // And a request is refused rather than extending the broken chain.
+    let r = ask(
+        &s,
+        "key-watcher",
+        &req("r10", &host(), &json!({"action": "diagnostics.run"})),
+    );
+    assert_eq!(r["refusal"]["code"], "backend_error", "{r}");
+    assert!(r["receipt"].is_null());
+}
+
+fn tamper(path: &Path) {
+    let text = fs::read_to_string(path).unwrap();
+    fs::write(path, text.replace("vm:dev-1", "vm:dev-2")).unwrap();
+}

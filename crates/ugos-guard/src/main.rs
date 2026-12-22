@@ -1,0 +1,613 @@
+//! `ugos-guard`: answer one request, then exit.
+//!
+//! The guard reads one request as JSON from stdin, decides it, acts on the
+//! NAS if allowed, writes one response as JSON to stdout and exits. It opens
+//! no port and listens on nothing. The intended way to reach it is an SSH
+//! forced command, one line per caller key in the guard account's
+//! `authorized_keys`:
+//!
+//! ```text
+//! restrict,command="/usr/local/bin/ugos-guard --config /etc/ugos-guard/config.json --identity worker-1" ssh-ed25519 AAAA... worker-1
+//! ```
+//!
+//! The caller's identity is the `--identity` the operator wrote on that line.
+//! It is never read from the request, and never from `SSH_ORIGINAL_COMMAND`,
+//! which holds whatever the client typed and is ignored entirely.
+//!
+//! `ugos-guard verify-audit --config <path>` checks the receipt chain and
+//! lists requests that were interrupted between intent and outcome. It is for
+//! the operator, run locally.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use clap::{Parser, Subcommand};
+use serde_json::json;
+use ugos_guard::audit::{AuditLog, read_log, verify_chain};
+use ugos_guard::backend::Backend;
+use ugos_guard::config::GuardConfig;
+use ugos_guard::executor::{Executor, NoGrants, Outcome, Response, system_now};
+use ugos_guard::nas::backend::ConnectOnUse;
+use ugos_guard::principal::TransportIdentity;
+use ugos_guard::{Refusal, RefusalCode, SCHEMA_VERSION};
+
+/// Largest request read from stdin. A real one is a few hundred bytes.
+const MAX_REQUEST: u64 = 64 * 1024;
+
+/// How long a request waits for another one to release the state.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// Exit status of `verify-audit` for a chain that does not verify.
+const EXIT_BROKEN: u8 = 1;
+/// Exit status of `verify-audit` for a sound chain with unfinished intents.
+const EXIT_UNFINISHED: u8 = 3;
+
+/// Policy enforcement for scoped UGOS operations: one request on stdin, one
+/// response on stdout.
+#[derive(Debug, Parser)]
+#[command(name = "ugos-guard", version, about)]
+struct Cli {
+    /// The operator-owned configuration file.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// The transport identity, fixed by the operator in the forced command.
+    #[arg(long)]
+    identity: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Verify the receipt chain and list unfinished intents.
+    VerifyAudit,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Command::VerifyAudit) => verify_audit(cli.config.as_deref()),
+        None => serve_stdio(cli.config.as_deref(), cli.identity.as_deref()),
+    }
+}
+
+/// A response to a request that never reached the executor, so no receipt
+/// was written for it.
+fn early(code: RefusalCode, message: &str) -> Response {
+    Response {
+        schema: SCHEMA_VERSION,
+        request_id: "-".into(),
+        outcome: Outcome::Refused {
+            refusal: Refusal::new(code, message),
+        },
+        receipt: None,
+    }
+}
+
+fn write_json(value: &impl serde::Serialize) -> ExitCode {
+    let Ok(mut line) = serde_json::to_string(value) else {
+        return ExitCode::FAILURE;
+    };
+    line.push('\n');
+    let mut out = std::io::stdout().lock();
+    if out
+        .write_all(line.as_bytes())
+        .and_then(|()| out.flush())
+        .is_ok()
+    {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Read at most [`MAX_REQUEST`] bytes of UTF-8 from `input`.
+fn read_request(input: &mut impl Read) -> Result<String, Response> {
+    let mut raw = Vec::new();
+    if input.take(MAX_REQUEST + 1).read_to_end(&mut raw).is_err() {
+        return Err(early(
+            RefusalCode::InvalidRequest,
+            "the request could not be read",
+        ));
+    }
+    if raw.len() as u64 > MAX_REQUEST {
+        return Err(early(
+            RefusalCode::InvalidRequest,
+            "the request is too large",
+        ));
+    }
+    String::from_utf8(raw)
+        .map_err(|_| early(RefusalCode::InvalidRequest, "the request is not UTF-8"))
+}
+
+/// Answer the one request on stdin.
+///
+/// Whatever happens, the caller gets a response on stdout and the process
+/// exits 0; a non-zero exit means the response itself could not be written.
+/// The details of a configuration problem stay out of the response, which
+/// the requester reads; `verify-audit` shows them to the operator.
+fn serve_stdio(config: Option<&Path>, identity: Option<&str>) -> ExitCode {
+    let not_configured = || {
+        early(
+            RefusalCode::BackendError,
+            "the guard is not configured correctly",
+        )
+    };
+    let Some(config) = config.and_then(|path| GuardConfig::load(path).ok()) else {
+        return write_json(&not_configured());
+    };
+    let Some(identity) = identity else {
+        return write_json(&early(
+            RefusalCode::UnknownPrincipal,
+            "the guard was started without a transport identity",
+        ));
+    };
+    let read = read_request(&mut std::io::stdin().lock());
+    let input = match read {
+        Ok(text) => text,
+        Err(response) => return write_json(&response),
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return write_json(&not_configured());
+    };
+    let backend = ConnectOnUse::new(
+        config.nas.clone(),
+        config.vm.clone(),
+        config.compose.clone(),
+    );
+    let response = runtime.block_on(serve(&config, identity, &input, backend));
+    write_json(&response)
+}
+
+/// Take the exclusive lock on the state directory, creating both if needed.
+///
+/// Kept in one function so a hardened state module can replace it whole.
+/// The lock is advisory and released when the returned file is dropped,
+/// also when the process dies.
+fn lock_state(config: &GuardConfig, wait: Duration) -> std::io::Result<File> {
+    create_private_dir(&config.state_dir)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(config.lock_path())?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "the state directory is locked by another request",
+                ));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+/// Decide and perform one request under the state lock.
+async fn serve<B: Backend>(
+    config: &GuardConfig,
+    identity: &str,
+    input: &str,
+    backend: B,
+) -> Response {
+    serve_with(config, identity, input, backend, LOCK_WAIT).await
+}
+
+async fn serve_with<B: Backend>(
+    config: &GuardConfig,
+    identity: &str,
+    input: &str,
+    backend: B,
+    wait: Duration,
+) -> Response {
+    let Ok(lock) = lock_state(config, wait) else {
+        return early(
+            RefusalCode::Conflict,
+            "the guard is busy with another request; try again",
+        );
+    };
+    let unavailable = || {
+        early(
+            RefusalCode::BackendError,
+            "the guard's state could not be read; nothing was attempted",
+        )
+    };
+    let ownership_file = config.ownership_file();
+    let Ok(mut ownership) = ownership_file.load() else {
+        return unavailable();
+    };
+    // The configuration is the operator's list; the record never adds to it.
+    ownership.protected = config.protected.iter().cloned().collect();
+    // A chain that does not verify is never extended.
+    let Ok(audit) = AuditLog::open(config.audit_path()) else {
+        return unavailable();
+    };
+    let mut executor = Executor {
+        identities: config.identities.clone(),
+        policy: config.policy.clone(),
+        ownership,
+        ownership_file: Some(ownership_file),
+        audit,
+        backend,
+        grants: NoGrants,
+        now: system_now,
+    };
+    let response = executor
+        .handle(&TransportIdentity(identity.to_owned()), input)
+        .await;
+    drop(lock);
+    response
+}
+
+/// Check the receipt chain and report unfinished intents, as JSON.
+fn verify_audit(config: Option<&Path>) -> ExitCode {
+    let report = |value: serde_json::Value, code: u8| {
+        let _ = write_json(&value);
+        ExitCode::from(code)
+    };
+    let Some(path) = config else {
+        return report(json!({"ok": false, "error": "--config is required"}), 2);
+    };
+    let config = match GuardConfig::load(path) {
+        Ok(c) => c,
+        Err(e) => return report(json!({"ok": false, "error": e.to_string()}), EXIT_BROKEN),
+    };
+    let _lock = match lock_state(&config, LOCK_WAIT) {
+        Ok(lock) => lock,
+        Err(e) => {
+            return report(
+                json!({"ok": false, "error": format!("state directory: {e}")}),
+                EXIT_BROKEN,
+            );
+        }
+    };
+    let path = config.audit_path();
+    let receipts = match read_log(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            return report(
+                json!({"ok": false, "error": format!("{}: {e}", path.display())}),
+                EXIT_BROKEN,
+            );
+        }
+    };
+    if let Err(e) = verify_chain(&receipts) {
+        return report(
+            json!({"ok": false, "receipts": receipts.len(), "broken_at": e.seq, "error": e.reason}),
+            EXIT_BROKEN,
+        );
+    }
+    let log = match AuditLog::open(&path) {
+        Ok(log) => log,
+        Err(e) => return report(json!({"ok": false, "error": e.to_string()}), EXIT_BROKEN),
+    };
+    let unfinished: Vec<_> = log
+        .unfinished()
+        .into_iter()
+        .map(|r| {
+            json!({
+                "seq": r.seq,
+                "at": r.entry.at,
+                "request_id": r.entry.request_id,
+                "principal": r.entry.principal,
+                "action": r.entry.action,
+                "resource": r.entry.resource,
+            })
+        })
+        .collect();
+    let code = if unfinished.is_empty() {
+        0
+    } else {
+        EXIT_UNFINISHED
+    };
+    report(
+        json!({
+            "ok": true,
+            "receipts": log.receipts().len(),
+            "head": log.receipts().last().map(|r| r.hash.clone()),
+            "unfinished": unfinished,
+        }),
+        code,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unused_async_trait_impl,
+        clippy::needless_pass_by_value
+    )]
+
+    use std::future::Future;
+    use std::sync::Mutex;
+
+    use serde_json::{Value, json};
+    use ugos_guard::backend::{Context, Done};
+    use ugos_guard::id::ResourceRef;
+
+    use super::*;
+
+    /// Stands in for the NAS: records calls, knows no resources.
+    #[derive(Default)]
+    struct Fake {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl Backend for &Fake {
+        async fn exists(&self, _: &ResourceRef) -> Result<bool, Refusal> {
+            Ok(false)
+        }
+
+        async fn execute(&self, ctx: Context<'_>) -> Result<Done, Refusal> {
+            self.calls.lock().unwrap().push(format!(
+                "{} {}",
+                ctx.request.op.name(),
+                ctx.request.resource
+            ));
+            Ok(Done {
+                result: json!({"done": ctx.request.op.name()}),
+                backend_id: Some(format!("nas-{}", ctx.request.resource.id)),
+            })
+        }
+    }
+
+    fn config_json(state: &Path) -> Value {
+        json!({
+            "nas": {
+                "host": "nas.invalid",
+                "fingerprint": "00".repeat(32),
+                "credentials_file": "/nonexistent/credentials.json"
+            },
+            "state_dir": state,
+            "identities": {"principals": {
+                "key-worker-1": {"id": "worker-1", "roles": ["dev_operator"]},
+                "key-watcher": {"id": "watcher", "roles": ["observer"]}
+            }},
+            "policy": serde_json::to_value(ugos_guard::policy::Policy::default()).unwrap(),
+            "protected": [{"kind": "vm", "id": "keep-me"}],
+            "vm": {"enabled": true}
+        })
+    }
+
+    fn temp_state(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ugos-guard-main-{name}-{}-{}",
+            std::process::id(),
+            system_now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn config(state: &Path) -> GuardConfig {
+        let text = config_json(state).to_string();
+        GuardConfig::from_json(&text, Path::new("test.json")).unwrap()
+    }
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    fn request(id: &str, resource: Value, op: Value) -> String {
+        json!({"schema": 1, "request_id": id, "resource": resource, "op": op}).to_string()
+    }
+
+    fn code(response: &Response) -> Option<RefusalCode> {
+        match &response.outcome {
+            Outcome::Refused { refusal } | Outcome::Failed { refusal } => Some(refusal.code),
+            Outcome::Ok { .. } => None,
+        }
+    }
+
+    #[test]
+    fn the_identity_comes_from_the_command_line_not_the_request() {
+        let state = temp_state("identity");
+        let config = config(&state);
+        let fake = Fake::default();
+        // A principal named in the body is an unknown field, refused.
+        let body = json!({
+            "schema": 1, "request_id": "r1",
+            "resource": {"kind": "vm", "id": "a"},
+            "op": {"action": "vm.start"},
+            "principal": "watcher"
+        })
+        .to_string();
+        let r = block_on(serve(&config, "key-worker-1", &body, &fake));
+        assert_eq!(code(&r), Some(RefusalCode::InvalidRequest));
+        // An identity the map does not name gets nothing.
+        let body = request(
+            "r2",
+            json!({"kind": "host", "id": "host"}),
+            json!({"action": "diagnostics.run"}),
+        );
+        let r = block_on(serve(&config, "key-somebody", &body, &fake));
+        assert_eq!(code(&r), Some(RefusalCode::UnknownPrincipal));
+        assert!(fake.calls.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn create_then_inventory_then_foreign_and_protected_refusals() {
+        let state = temp_state("flow");
+        let config = config(&state);
+        let fake = Fake::default();
+        let created = block_on(serve(
+            &config,
+            "key-worker-1",
+            &request(
+                "r1",
+                json!({"kind": "vm", "id": "dev-1"}),
+                json!({"action": "vm.create", "params": {"template": "tmpl"}}),
+            ),
+            &fake,
+        ));
+        assert!(matches!(created.outcome, Outcome::Ok { .. }), "{created:?}");
+        assert!(created.receipt.is_some());
+
+        // The record survives the process: a fresh serve reads it back.
+        let record = config.ownership_file().load().unwrap();
+        assert_eq!(record.managed.len(), 1);
+
+        let watcher = block_on(serve(
+            &config,
+            "key-watcher",
+            &request(
+                "r2",
+                json!({"kind": "vm", "id": "dev-1"}),
+                json!({"action": "vm.stop", "params": {}}),
+            ),
+            &fake,
+        ));
+        assert_eq!(code(&watcher), Some(RefusalCode::RoleInsufficient));
+
+        let protected = block_on(serve(
+            &config,
+            "key-worker-1",
+            &request(
+                "r3",
+                json!({"kind": "vm", "id": "keep-me"}),
+                json!({"action": "vm.start"}),
+            ),
+            &fake,
+        ));
+        assert_eq!(code(&protected), Some(RefusalCode::ProtectedResource));
+
+        let replay = block_on(serve(
+            &config,
+            "key-worker-1",
+            &request(
+                "r1",
+                json!({"kind": "vm", "id": "dev-1"}),
+                json!({"action": "vm.start"}),
+            ),
+            &fake,
+        ));
+        assert_eq!(code(&replay), Some(RefusalCode::Replay));
+
+        assert_eq!(
+            fake.calls.lock().unwrap().as_slice(),
+            ["vm.create vm:dev-1"]
+        );
+        let receipts = read_log(&config.audit_path()).unwrap();
+        verify_chain(&receipts).unwrap();
+        // create: intent + outcome; then three refusals.
+        assert_eq!(receipts.len(), 5);
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn a_held_lock_refuses_with_conflict_and_touches_nothing() {
+        let state = temp_state("lock");
+        let config = config(&state);
+        let held = lock_state(&config, Duration::ZERO).unwrap();
+        let fake = Fake::default();
+        let r = block_on(serve_with(
+            &config,
+            "key-worker-1",
+            &request(
+                "r1",
+                json!({"kind": "host", "id": "host"}),
+                json!({"action": "diagnostics.run"}),
+            ),
+            &fake,
+            Duration::from_millis(50),
+        ));
+        assert_eq!(code(&r), Some(RefusalCode::Conflict));
+        assert!(r.receipt.is_none());
+        assert!(fake.calls.lock().unwrap().is_empty());
+        drop(held);
+        // Released: the next request goes through.
+        let r = block_on(serve(
+            &config,
+            "key-worker-1",
+            &request(
+                "r2",
+                json!({"kind": "host", "id": "host"}),
+                json!({"action": "diagnostics.run"}),
+            ),
+            &fake,
+        ));
+        assert!(matches!(r.outcome, Outcome::Ok { .. }), "{r:?}");
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn a_broken_chain_is_never_extended() {
+        let state = temp_state("broken");
+        let config = config(&state);
+        fs::create_dir_all(&state).unwrap();
+        fs::write(config.audit_path(), "{\"not\": \"a receipt\"}\n").unwrap();
+        let fake = Fake::default();
+        let r = block_on(serve(
+            &config,
+            "key-worker-1",
+            &request(
+                "r1",
+                json!({"kind": "host", "id": "host"}),
+                json!({"action": "diagnostics.run"}),
+            ),
+            &fake,
+        ));
+        assert_eq!(code(&r), Some(RefusalCode::BackendError));
+        assert!(fake.calls.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn oversized_and_non_utf8_requests_are_refused() {
+        let mut big: &[u8] = &vec![b' '; usize::try_from(MAX_REQUEST).unwrap() + 1];
+        let r = read_request(&mut big).unwrap_err();
+        assert_eq!(code(&r), Some(RefusalCode::InvalidRequest));
+        let mut bad: &[u8] = &[0xff, 0xfe];
+        let r = read_request(&mut bad).unwrap_err();
+        assert_eq!(code(&r), Some(RefusalCode::InvalidRequest));
+        let mut ok: &[u8] = b"{}";
+        assert_eq!(read_request(&mut ok).unwrap(), "{}");
+    }
+
+    #[test]
+    fn the_command_line_takes_no_identity_from_the_environment() {
+        let cli = Cli::try_parse_from(["ugos-guard", "--config", "/c.json"]).unwrap();
+        assert!(cli.identity.is_none());
+        let cli =
+            Cli::try_parse_from(["ugos-guard", "--config", "/c.json", "--identity", "k"]).unwrap();
+        assert_eq!(cli.identity.as_deref(), Some("k"));
+        let cli =
+            Cli::try_parse_from(["ugos-guard", "verify-audit", "--config", "/c.json"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::VerifyAudit)));
+    }
+}
