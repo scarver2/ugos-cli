@@ -219,7 +219,7 @@ restrict,command="/usr/local/bin/ugos-guard --config /etc/ugos-guard/config.json
 ## Initializing state
 
 Before the first request, the owner runs `ugos-guard init-state --config <path>`
-locally as the guard account. The parent directory must exist and the
+locally as the guard account on a Unix host. The parent directory must exist and the
 configured state directory must be new. This command creates the private
 directory, empty ledger and audit log without contacting the NAS. It refuses
 any existing directory, including a partial setup. If state goes missing,

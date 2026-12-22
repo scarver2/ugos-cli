@@ -1,6 +1,7 @@
 //! The state directory: links, ownership and modes, the lock, and replay
 //! across a restart.
 
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -108,8 +109,8 @@ mod unix {
         }
         set_mode(tmp.path(), 0o755);
         let dir = StateDir::open(tmp.path()).unwrap();
+        dir.initialize().unwrap();
         let record = dir.root().join(OWNERSHIP_FILE);
-        std::fs::write(&record, "{}").unwrap();
         for mode in [0o620, 0o602, 0o666] {
             set_mode(&record, mode);
             assert!(
@@ -168,6 +169,7 @@ mod unix {
     fn a_record_swapped_for_a_link_between_requests_is_refused() {
         let tmp = TempDir::new("swap");
         let dir = StateDir::open(tmp.path()).unwrap();
+        dir.initialize().unwrap();
         {
             let (mut ex, _lock) = executor(dir.load().unwrap());
             let out = block(ex.handle(&who("key-a"), &req("r1", "vm", "dev-1", vm_create())));
@@ -192,6 +194,7 @@ mod unix {
         use std::os::unix::fs::MetadataExt;
         let tmp = TempDir::new("private");
         let dir = StateDir::open(tmp.path()).unwrap();
+        dir.initialize().unwrap();
         let (mut ex, lock) = executor(dir.load().unwrap());
         let out = block(ex.handle(&who("key-a"), &req("r1", "vm", "dev-1", vm_create())));
         assert_eq!(code(&out.outcome), None);
@@ -210,6 +213,7 @@ mod unix {
 fn a_second_executor_cannot_take_the_lock() {
     let tmp = TempDir::new("lock");
     let a = StateDir::open(tmp.path()).unwrap();
+    a.initialize().unwrap();
     let b = StateDir::open(tmp.path()).unwrap();
     let held = a.try_load().unwrap();
     assert!(matches!(b.try_load(), Err(StateError::Locked)));
@@ -222,6 +226,7 @@ fn a_second_executor_cannot_take_the_lock() {
 fn a_waiting_request_sees_what_the_first_one_wrote() {
     let tmp = TempDir::new("race");
     let dir = StateDir::open(tmp.path()).unwrap();
+    dir.initialize().unwrap();
     let first = dir.load().unwrap();
     let (tx, rx) = mpsc::channel();
     let other = dir;
@@ -248,6 +253,7 @@ fn a_waiting_request_sees_what_the_first_one_wrote() {
 fn replay_is_refused_across_a_restart() {
     let tmp = TempDir::new("replay");
     let dir = StateDir::open(tmp.path()).unwrap();
+    dir.initialize().unwrap();
     let body = req("once-only", "vm", "dev-1", vm_create());
     {
         let (mut ex, _lock) = executor(dir.load().unwrap());
@@ -272,4 +278,26 @@ fn replay_is_refused_across_a_restart() {
     let (ex, _lock) = executor(dir.load().unwrap());
     assert_eq!(count(&ex.audit, Phase::Intent), 1);
     assert_eq!(count(&ex.audit, Phase::Refused), 6);
+}
+
+#[test]
+fn only_owner_initialization_creates_the_ledger_and_log() {
+    for missing in [OWNERSHIP_FILE, AUDIT_FILE] {
+        let tmp = TempDir::new("lost");
+        let dir = StateDir::open(tmp.path()).unwrap();
+        assert!(dir.try_load().is_err());
+        dir.initialize().unwrap();
+        {
+            let (mut ex, _lock) = executor(dir.load().unwrap());
+            let response = block(ex.handle(&who("key-a"), &req("r1", "vm", "lab", vm_create())));
+            assert_eq!(code(&response.outcome), None);
+        }
+        let lost = dir.root().join(missing);
+        std::fs::remove_file(&lost).unwrap();
+        let reopened = StateDir::open(tmp.path()).unwrap();
+        assert!(reopened.initialize().is_err());
+        assert!(reopened.load().is_err());
+        assert!(reopened.try_load().is_err());
+        assert!(!lost.exists());
+    }
 }

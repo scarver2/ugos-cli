@@ -189,6 +189,13 @@ fn serve_stdio(config: Option<&Path>, identity: Option<&str>) -> ExitCode {
 
 /// Only the operator may provision a fresh directory. Never repair partial state.
 fn initialize_state(config: &GuardConfig) -> Result<(), StateError> {
+    if !cfg!(unix) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the guard requires Unix",
+        )
+        .into());
+    }
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -196,23 +203,7 @@ fn initialize_state(config: &GuardConfig) -> Result<(), StateError> {
         let _ = builder.mode(0o700);
     }
     builder.create(&config.state_dir)?;
-    let dir = StateDir::open(&config.state_dir)?;
-    let _lock = dir.lock()?;
-    let mut audit = fs::OpenOptions::new();
-    let _ = audit.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let _ = audit.mode(0o600);
-    }
-    audit
-        .open(dir.file(ugos_guard::state::AUDIT_FILE)?)?
-        .sync_all()?;
-    config
-        .ownership_file()
-        .save(&ugos_guard::ownership::Ownership::default())?;
-    fs::File::open(dir.root())?.sync_all()?;
-    Ok(())
+    StateDir::open(&config.state_dir)?.initialize()
 }
 
 /// An ordinary request or audit check must never provision missing state.
@@ -412,7 +403,7 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     #![allow(
         clippy::unwrap_used,
@@ -502,7 +493,7 @@ mod tests {
         json!({"schema": 1, "request_id": id, "resource": resource, "op": op}).to_string()
     }
 
-    fn code(response: &Response) -> Option<RefusalCode> {
+    const fn code(response: &Response) -> Option<RefusalCode> {
         match &response.outcome {
             Outcome::Refused { refusal } | Outcome::Failed { refusal } => Some(refusal.code),
             Outcome::Ok { .. } => None,

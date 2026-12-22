@@ -4,6 +4,7 @@
 //! request here is one the guard answers without signing in: refusals, a
 //! disabled area and inventory, which comes from the guard's own record.
 
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
