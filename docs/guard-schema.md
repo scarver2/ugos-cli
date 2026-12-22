@@ -87,7 +87,7 @@ There is no passthrough action, no raw API path and no free-form flag list.
 `inventory.list` is answered from the guard's ownership record alone: it lists
 the caller's own managed resources of that kind (`id`, `template`,
 `created_at`) and never consults the NAS, so an unmanaged resource cannot
-appear in it. The results of the other actions are described with the areas
+appear in it. Pending VM reservations are excluded. The results of the other actions are described with the areas
 that implement them.
 
 ### Front-end mapping
@@ -134,12 +134,11 @@ express a field the action does not have.
 | `status` | string | `ok`, `refused` or `failed`. |
 | `result` | any | With `ok`: what the action returned. |
 | `refusal` | object | With `refused` or `failed`: `code` (below) and `message`, a sentence for a person that never holds secrets. |
-| `receipt` | string or null | SHA-256 of the last receipt written for this request. `null` when nothing could be recorded: the guard was busy, its state was unreadable, or the request never reached the executor. |
+| `receipt` | string or null | Hash of the refusal or outcome receipt. `null` means no such receipt was confirmed, even if an intent exists. Clients reject `ok` without a receipt. |
 
-- **`refused`**: decided before anything was attempted. Nothing changed.
+- **`refused`**: no NAS mutation was dispatched. A local reservation can survive an intent write failure.
 - **`failed`**: allowed and attempted; the NAS or the guard's own recording
-  failed. Something may have changed. The receipt chain shows an intent and
-  an outcome for it.
+  failed. Something may have changed. If recording the outcome fails, reconcile the intent and NAS state before retrying.
 
 A transport failure (the command does not start, does not answer within the
 timeout, or answers with something that is not a response to this request) is
@@ -192,9 +191,12 @@ directory:
 | `hash` | SHA-256 over `seq`, the entry and `prev`. |
 
 `ugos-guard verify-audit --config <path>` checks the chain and lists intents
-without an outcome, for the operator, locally. It exits 0 for a sound chain,
-3 for a sound chain with unfinished intents and 1 for a broken or unreadable
-one. A guard whose chain does not verify refuses every request rather than
+without an outcome. It also lists unresolved VM reservations under
+`pending_vms`, including the request ID and whether the verified chain
+contains a matching intent. Exit 3 means either list needs attention.
+Exit 0 means both lists are empty and the chain is sound. Exit 1 indicates
+a verification or output error. Follow [VM recovery](guard-vm.md) and
+never adopt or delete a VM by display name. A guard whose chain does not verify refuses every request rather than
 extend it.
 
 ## Transport
@@ -242,7 +244,7 @@ are refused in every object below.
   "identities": { "principals": {
     "worker-1": { "id": "worker-1", "roles": ["dev_operator"] }
   }},
-  "policy": { "roles": { "observer": ["inventory.list", "diagnostics.run", "telemetry.snapshot", "compose.status"] } },
+  "policy": { "roles": { "dev_operator": ["inventory.list", "diagnostics.run", "telemetry.snapshot", "compose.status"] } },
   "protected": [{ "kind": "vm", "id": "production-db" }],
   "vm": { "enabled": false },
   "compose": { "enabled": false }
@@ -266,8 +268,10 @@ are refused in every object below.
   `Policy::default()`.
 - `protected` is the operator's list and replaces whatever the ownership
   record held.
-- `vm` and `compose` are off unless enabled; a request for a disabled area is
-  refused with `backend_error` before the NAS is contacted.
+- VM and Compose actions are off unless enabled. A disabled create returns
+  `refused` during the availability check. An authorized existing-resource
+  action reaches the backend after intent recording and returns `failed`.
+  Both use `backend_error` without contacting the NAS.
 
 ## What this does not imply
 

@@ -95,7 +95,13 @@ impl NasTarget {
     ///
     /// Returns [`ConfigError::Invalid`] for a malformed fingerprint.
     pub fn tls(&self) -> Result<TlsPolicy, ConfigError> {
-        CertFingerprint::from_hex(&self.fingerprint)
+        if self.fingerprint.contains(':') && self.fingerprint.split(':').any(|byte| byte.len() != 2)
+        {
+            return Err(ConfigError::Invalid(
+                "nas.fingerprint requires hex byte pairs".into(),
+            ));
+        }
+        CertFingerprint::from_hex(&self.fingerprint.replace(':', ""))
             .map(TlsPolicy::Pinned)
             .map_err(|e| ConfigError::Invalid(format!("nas.fingerprint: {e}")))
     }
@@ -328,6 +334,15 @@ mod tests {
 
     fn parse(value: &Value) -> Result<GuardConfig, ConfigError> {
         GuardConfig::from_json(&value.to_string(), Path::new("config.json"))
+    }
+
+    #[test]
+    fn fingerprint_accepts_only_plain_hex_or_separated_bytes() {
+        let mut config = example();
+        config["nas"]["fingerprint"] = json!(["ab"; 32].join(":"));
+        assert!(parse(&config).is_ok());
+        config["nas"]["fingerprint"] = json!(format!(":{}", "ab".repeat(32)));
+        assert!(parse(&config).is_err());
     }
 
     #[test]

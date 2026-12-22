@@ -136,6 +136,32 @@ fn inventory_is_answered_from_the_record_with_receipts() {
 }
 
 #[test]
+fn pending_vm_is_reported_to_the_operator_but_absent_from_inventory() {
+    let s = setup("pending");
+    let vm = json!({"kind":"vm","id":"dev-1"});
+    let record = json!({"managed":{"vm:dev-1":{
+        "resource":vm, "owner":"watcher","created_at":1,"created_by_request":"pending-1"
+    }},"protected":[]});
+    fs::write(s.dir.join("state/ownership.json"), record.to_string()).unwrap();
+    let (code, report) = verify(&s);
+    assert_eq!(code, 3, "{report}");
+    assert_eq!(
+        report["pending_vms"],
+        json!([{"resource":vm,"request_id":"pending-1","has_intent":false}])
+    );
+    let r = ask(
+        &s,
+        "key-watcher",
+        &req(
+            "r1",
+            &host(),
+            &json!({"action":"inventory.list","params":{"kind":"vm"}}),
+        ),
+    );
+    assert_eq!(r["result"]["items"], json!([]), "{r}");
+}
+
+#[test]
 fn refusals_carry_their_code_and_a_receipt() {
     let s = setup("refusals");
     let vm = json!({"kind": "vm", "id": "dev-1"});
