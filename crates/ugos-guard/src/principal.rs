@@ -26,16 +26,14 @@
 //! UGOS knows accounts, not principals: an account is `admin` or `users`,
 //! with per-share read and write rights on top. It has no notion of who owns a
 //! VM or a Compose project. The guard therefore signs in as one account the
-//! operator made for it, and checks at start-up, with
-//! [`NasAccountExpectation::check`], that the session really is that account
-//! and that the account is usable. Every per-resource decision is the guard's
-//! own.
+//! operator made for it. [`NasAccountExpectation::check`] is a helper for
+//! checking the signed-in session. The serving process must call it before
+//! relying on the account. Per-resource decisions remain local.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use ugos_client::types::syslog::User;
 
 use crate::id::CanonicalId;
 use crate::refusal::{Refusal, RefusalCode};
@@ -285,11 +283,20 @@ impl NasRole {
     }
 }
 
-/// The UGOS account the guard is configured to sign in as.
-///
-/// Part of the operator's configuration. The guard reads the account behind
-/// its session (`user/current/user`) once at start-up and refuses to serve
-/// unless [`NasAccountExpectation::check`] passes.
+/// Required evidence from a fresh `user/current/user` response. The
+/// general-purpose user listing type defaults missing status fields.
+#[derive(Debug, Deserialize)]
+pub struct SessionAccount {
+    username: String,
+    uid: i64,
+    role: String,
+    disabled: bool,
+    is_expired: bool,
+    expire_time: i64,
+}
+
+/// The operator's expected UGOS account. Checking a fresh response
+/// requires an explicit call by the process that signs in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NasAccountExpectation {
@@ -319,7 +326,7 @@ impl NasAccountExpectation {
     ///
     /// Returns a [`NasAccountMismatch`] when the name, uid or role differs, or
     /// when the account is disabled or expired.
-    pub fn check(&self, account: &User, now: u64) -> Result<(), NasAccountMismatch> {
+    pub fn check(&self, account: &SessionAccount, now: u64) -> Result<(), NasAccountMismatch> {
         let fail = |m: String| Err(NasAccountMismatch(m));
         if account.username.is_empty() || account.username != self.username {
             return fail("the session belongs to another account".to_owned());
@@ -341,6 +348,9 @@ impl NasAccountExpectation {
         }
         if account.disabled || account.expire_time == 1 {
             return fail("the account is disabled".to_owned());
+        }
+        if account.expire_time == 0 || account.expire_time < -1 {
+            return fail("the account expiry is unknown".to_owned());
         }
         let expired_by_time =
             account.expire_time > 1 && u64::try_from(account.expire_time).is_ok_and(|at| at <= now);

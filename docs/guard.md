@@ -167,13 +167,14 @@ own record (`docs/api-users.md`, `docs/api-auth.md`, `docs/api-system.md`):
   some VMs and not others. A name, a description or a Compose label can be
   set by anyone with the web UI and proves nothing.
 
-So UGOS can say *which account* a session belongs to, and the guard checks
-that. It cannot say *which principal may touch which resource*; the guard
-decides that from its own record.
+UGOS identifies the account behind a session. The guard library provides
+`NasAccountExpectation::check` to compare a fresh `SessionAccount` with
+the operator's expectation. The caller must supply the complete account
+response. The library does not perform a startup check on its own.
 
 | Check | Enforced today | Proposed |
 |---|---|---|
-| The session is the configured account | the guard, at start-up: `user/current/user` must name the configured login, uid and role, and the account must not be disabled or expired (`NasAccountExpectation::check`) | unchanged |
+| The session is the configured account | the library checker rejects missing status, disabled or expired accounts and mismatched login, pinned uid or role | the serving process must invoke it before NAS operations |
 | Who the caller is | the guard, from the forced command's argument | unchanged; a signed per-request token is not needed while SSH carries the key |
 | Who owns a resource | the guard's ownership record | unchanged unless UGOS gains per-resource ownership |
 | Which shares the guard's account may reach | UGOS share permissions on the guard's account | the operator grants that account no share it does not need |
@@ -225,6 +226,9 @@ If either is lost, stop and restore the matched state from a trusted backup.
 Never reinitialize an existing deployment. An unexpected `ownership.json.tmp`
 blocks a save. Preserve it for reconciliation before resuming.
 
+- Unix ancestors must belong to root or the guard account. Shared writable
+  ancestors require the sticky bit. The guard retains a directory handle and
+  verifies its identity after lock acquisition.
 - The path is made canonical once, at start-up. Files are addressed by a
   single plain name inside it; a separator or `..` is refused.
 - The directory and its files must not be symbolic links, must belong to the
@@ -257,7 +261,7 @@ account can write to the directory.
 | A request is replayed, also after a restart | `replay`, rebuilt from the receipt chain | `tests/state_dir.rs` |
 | Two requests race the same record | the state lock serialises them; the second sees the first's create | `tests/state_dir.rs` |
 | A state file swapped for a link, or made writable by others | refused | `tests/state_dir.rs` |
-| The guard signed in as another account, or a disabled or expired one | refused at start-up | `tests/identity.rs` |
+| The guard signed in as another account, or a disabled or expired one | refused by the helper when invoked | `tests/identity.rs` |
 | A refusal leaves no trace | every refusal writes exactly one refused receipt | `tests/negative.rs` |
 | Whoever controls the guard's account | out of scope: that account is the boundary. Copy the latest receipt hash somewhere it cannot write. | — |
 

@@ -370,3 +370,32 @@ fn damaged_ledger_cannot_default_to_unprotected_state() {
         assert!(dir.load().is_err());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn unsafe_ancestors_and_replaced_roots_are_refused_before_lock_creation() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new("ancestor");
+    let root = tmp.path().join("state");
+    let replacement = tmp.path().join("other");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&replacement).unwrap();
+    set_mode(&root, 0o700);
+    set_mode(&replacement, 0o700);
+    let dir = StateDir::open(&root).unwrap();
+    set_mode(tmp.path(), 0o777);
+    assert!(matches!(
+        StateDir::open(&root),
+        Err(StateError::Writable(_))
+    ));
+    assert!(dir.try_lock().is_err());
+    set_mode(tmp.path(), 0o700);
+    std::fs::rename(&root, tmp.path().join("moved")).unwrap();
+    symlink(&replacement, &root).unwrap();
+    assert!(dir.try_load().is_err());
+    assert_eq!(std::fs::read_dir(&replacement).unwrap().count(), 0);
+    std::fs::remove_file(&root).unwrap();
+    std::fs::rename(&replacement, &root).unwrap();
+    assert!(matches!(dir.lock(), Err(StateError::Swapped(_))));
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+}
