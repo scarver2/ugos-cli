@@ -103,7 +103,7 @@ pub fn inventory(ctx: &Context<'_>, kind: ResourceKind) -> Value {
     let items: Vec<Value> = ctx
         .ownership
         .owned_by(&ctx.principal.id)
-        .filter(|m| m.resource.kind == kind)
+        .filter(|m| m.resource.kind == kind && m.backend_id.is_some())
         .map(|m| {
             json!({
                 "id": m.resource.id,

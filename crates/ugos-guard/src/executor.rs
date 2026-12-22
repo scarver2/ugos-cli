@@ -208,11 +208,15 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         // the NAS with no owner on record. The reservation has no backend id
         // until the create succeeds; it lives on disk only, so quota checks
         // in the backend do not count the new resource twice.
-        if class == ActionClass::Create
-            && let Err(r) = self.save_reservation(&request, &principal.id)
-        {
-            return self.refuse(base, r);
-        }
+        let reservation = if class == ActionClass::Create {
+            let pending = self.new_record(&request, principal.id.clone(), None);
+            if let Err(r) = self.save_reservation(&pending) {
+                return self.refuse(base, r);
+            }
+            Some(pending)
+        } else {
+            None
+        };
 
         let intent = Entry {
             phase: Phase::Intent,
@@ -251,14 +255,17 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             Ok(done.result)
         });
 
-        if result.is_err()
-            && class == ActionClass::Create
-            && let Some(file) = &self.ownership_file
-        {
-            // Drop the reservation again. Should this fail, the reservation
-            // stays: an owned record with no backend id, for the operator to
-            // reconcile, which is the safe way to be wrong.
-            let _ = file.save(&self.ownership);
+        if let (Err(refusal), Some(pending)) = (&result, reservation) {
+            if matches!(request.op, crate::action::Action::ComposeCreate(_))
+                && !refusal.create_not_sent
+            {
+                // The durable reservation already exists. Preserve it in this
+                // process as well if dispatch or final persistence was uncertain.
+                let _ = self.ownership.remove(&request.resource);
+                let _ = self.ownership.insert(pending);
+            } else if let Some(file) = &self.ownership_file {
+                let _ = file.save(&self.ownership);
+            }
         }
 
         let (outcome, ok, refusal) = match result {
@@ -302,16 +309,12 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         }
     }
 
-    fn save_reservation(
-        &self,
-        request: &Request,
-        owner: &crate::principal::PrincipalId,
-    ) -> Result<(), Refusal> {
+    fn save_reservation(&self, pending: &Managed) -> Result<(), Refusal> {
         let Some(file) = &self.ownership_file else {
             return Ok(());
         };
         let mut reserved = self.ownership.clone();
-        reserved.insert(self.new_record(request, owner.clone(), None))?;
+        reserved.insert(pending.clone())?;
         file.save(&reserved).map_err(|e| {
             Refusal::new(
                 RefusalCode::BackendError,

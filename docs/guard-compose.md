@@ -19,8 +19,8 @@ a flag. The guard:
 5. hands it to the Docker app's own project API (`CreateProject`,
    `StartProject`, `StopProject`, `RestartProject`, `GetProjectListV3`,
    `DownProject`; see [api-docker.md](api-docker.md)),
-6. records the project as owned by the worker, with UGOS's project name as
-   its backend id.
+6. records the project as owned by the worker, with private evidence of
+   its identity, approved template and assigned host ports.
 
 The guard never opens the Docker socket and never talks to the Docker engine
 directly. Everything goes through the same UGOS endpoints the web UI uses.
@@ -51,7 +51,7 @@ directly. Everything goes through the same UGOS endpoints the web UI uses.
 | Object | Name |
 |---|---|
 | Compose project | `<project_prefix><id>` (prefix `guard-` by default) |
-| Network | `<project>_<owner>_net`, one per project |
+| Network | `<project>_<32 hex from the project and owner>_net`, one per project |
 | Volume | `<project>_<volume>_<12 hex of SHA-256 of the creating request id>` |
 
 A project id may hold only lowercase letters, digits, `-` and `_`, because
@@ -154,7 +154,11 @@ Usage is counted from the ownership record: every compose project the
 principal owns, through the template it was made from. If a template was
 withdrawn from the configuration, its projects can no longer be counted, so
 the principal may create nothing new until an operator restores the template
-or removes those projects. Removing them still works.
+or independently reconciles the projects. Editing the template in place
+also blocks operations and further allocations for that owner. The ledger
+retains a hash of the original template and reserves host ports even while
+a project is stopped. An unresolved reservation can block further creates
+because the guard cannot prove which ports are available.
 
 Storage is a budget, not a hard cap: Docker's local volume driver does not
 enforce a size. The quota stops a worker from creating more budgeted storage
@@ -187,51 +191,43 @@ to start the project; see rollback below.
 
 ## Identity checks and races
 
-Before every start, stop, restart, status and remove, and right after a
-create, the guard lists the projects again and checks that the one with the
-recorded name:
+The guard checks name availability before dispatch and checks the project
+listing again just before creation. The guard requires a complete listing
+with an explicit total. It refuses duplicate names and requires the expected
+folder, a creation time and a complete set of uniquely identified service
+containers. A missing image name or unexpected service fails verification.
+The official Docker Hub library image may appear by its short name.
 
-- is still there,
-- lives in the expected folder (`<root>/<project>`),
-- still has its Compose file,
-- has only containers named `<project>-<service>-<n>` for services of its
-  template, running that service's image.
-
-A project that vanished, moved or was replaced in between is refused with
-`conflict`, the NAS is not touched, and the ownership record is kept for an
-operator to reconcile. A record whose backend id disagrees with the naming
-rule is refused the same way.
-
-Creates are checked twice for an existing project: once by the executor
-(listing and `CheckProjectName`, which also catches a taken folder) and once
-right before `CreateProject`. An existing project is never adopted.
+The guard records the creation time, path and container IDs and compares
+them again before status, start, stop, restart or removal. An old name-only
+record needs operator reconciliation. Changes to these fields or the approved
+template block actions. The listing cannot prove the exact image digest or
+the contents of the Compose file. UGOS accepts mutations by name and a
+separate writer could replace the project after verification. Before live
+use, isolate the managed namespace from other writers and qualify these
+checks against the target NAS.
 
 ## Receipts, replay and crash recovery
 
-Every compose request gets the same receipts as any other guard request: a
-refusal, or an intent before UGOS is called and an outcome after. A request
-id is never accepted twice, also after a restart.
+The guard reserves the name before dispatch. A read-only preflight error
+can release it. Once creation may have reached UGOS, failure leaves the
+reservation pending, including a missing listing, an unexpected start or an
+incomplete identity check. The guard never tears down a project after an
+uncertain create. It excludes pending projects from inventory and refuses
+operations on them. Session expiry does not replay a project mutation.
 
-If the guard stops between intent and outcome, the request is listed by
-`AuditLog::unfinished`. Re-sending it is refused as a replay. A project UGOS
-made in the meantime is not in the ownership record, so it is unmanaged:
-nobody can operate it through the guard, and a new create for the same id is
-refused because the project exists. An operator removes it or reconciles it.
+Check the ownership record and the verified audit log together. Inspect
+`pending_projects` and unfinished intents in the updated `verify-audit`
+report. A missing outcome does not establish whether the NAS acted. Keep
+the reservation until an operator has independently established absence
+or verified ownership and completed separately authorized cleanup. Never
+adopt or remove a project on name or folder evidence alone.
 
-## Rollback and cleanup
+## Removal and cleanup
 
-- **Failed create.** If `CreateProject` fails, the guard lists again. If a
-  project of that name now exists and matches what it just tried to make,
-  the guard takes it down (`DownProject`). A project of that name that does
-  not match is left alone. The refusal says which happened. No ownership
-  record is written for a failed create.
-- **Create that UGOS reports but does not list, or lists differently.** The
-  create fails with no record; the message says an operator must check.
-- **Remove.** `DownProject` with images kept (they may be shared by other
-  projects), then a fresh listing: containers still listed fail the remove
-  and keep the record. On success the record is forgotten. The result
-  includes `still_listed` (whether UGOS still shows the empty project) and
-  `volumes_left`.
+- **Remove.** `DownProject` keeps shared images. Only a complete listing
+  confirming absence releases ownership and quota. A project that is
+  still listed, even without containers, requires reconciliation.
 - **Volumes.** The UGOS project API has no call that deletes Docker volumes,
   and the guard does not reach past it. `compose.remove` therefore reports
   the exact volume names the project had, for an operator to delete. Because
@@ -254,8 +250,8 @@ fails without changing what is already there.
 The decision logic is tested offline against a fake of the project API and
 fixtures in the documented response shape, through the real executor:
 lifecycle, both directions of cross-worker denial, every forbidden setting
-above, quotas, gone and replaced projects, replay, crash recovery, failed
-create rollback and ownership cleanup.
+above, quotas, gone and replaced projects, replay, crash recovery, ambiguous
+create recovery and ownership cleanup.
 
 These need a real NAS and are not yet verified:
 
@@ -263,6 +259,8 @@ These need a real NAS and are not yet verified:
 - that UGOS accepts the JSON-form Compose file;
 - how `GetProjectListV3` spells digest-pinned images in `imageName`, which
   the identity check compares;
+- whether unstarted projects expose stable container IDs and creation
+  timestamps, and whether `originalTotal` covers the complete list,
 - whether a project is still listed after `DownProject`;
 - that Docker enforces `cpus`, `mem_limit` and `pids_limit` on the UGOS
   engine.
