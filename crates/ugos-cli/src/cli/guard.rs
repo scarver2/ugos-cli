@@ -1,10 +1,10 @@
-//! `ugos guard`: operations decided by `ugos-guard` instead of this process.
+//! `ugos-cli guard`: operations decided by `ugos-guard` instead of this process.
 
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
 
-/// Arguments of `ugos guard`.
+/// Arguments of `ugos-cli guard`.
 ///
 /// None of the global sign-in options apply here: the guard holds the NAS
 /// session, and this process only sends it a request.
@@ -69,7 +69,7 @@ pub enum GuardAction {
     },
 }
 
-/// Kinds that `ugos guard inventory` lists.
+/// Kinds that `ugos-cli guard inventory` lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum GuardKind {
     /// Virtual machines.
@@ -78,7 +78,7 @@ pub enum GuardKind {
     Compose,
 }
 
-/// `ugos guard vm`.
+/// `ugos-cli guard vm`.
 #[derive(Debug, Subcommand)]
 pub enum GuardVmAction {
     /// Clone an approved template into a new VM.
@@ -122,7 +122,7 @@ pub enum GuardVmAction {
     },
 }
 
-/// `ugos guard compose`.
+/// `ugos-cli guard compose`.
 #[derive(Debug, Subcommand)]
 pub enum GuardComposeAction {
     /// Instantiate an approved project template.

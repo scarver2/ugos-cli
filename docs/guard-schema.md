@@ -1,0 +1,259 @@
+# ugos-guard operation schema, version 1
+
+This is the wire contract between a requester (the `ugos-cli guard` CLI
+commands, the guarded MCP server, or anything else) and `ugos-guard`. One
+request goes in on the guard's stdin, one response comes out on its stdout,
+both as a single JSON document. [guard.md](guard.md) explains why the guard
+exists and in which order it decides; this page is the reference for the
+shapes.
+
+The Rust types are the source of truth: `ugos_guard::Request`,
+`ugos_guard::Action`, `ugos_guard::Response`, `ugos_guard::RefusalCode` and
+`ugos_guard::audit::Receipt`. Both front ends build requests through
+`ugos_guard::client`, so the same logical operation becomes the same request
+from either.
+
+## Compatibility policy
+
+- Every request and response carries `schema`. This page describes `1`.
+- The guard refuses a request whose `schema` it does not speak, with
+  `invalid_request`. It never guesses.
+- Within one version:
+  - actions, refusal codes and optional request fields may be **added**;
+  - nothing is renamed or removed, and no field changes meaning;
+  - responses may gain fields, so a client ignores fields it does not know.
+    Requests may not: every request object rejects unknown fields.
+- A change an existing client could misread gets a new version number. A
+  guard may then speak both for a transition; the response always names the
+  version it answers in.
+- A client checks that a response's `schema` and `request_id` match what it
+  sent. The shared transport does this and rejects anything else.
+
+## Request
+
+```json
+{
+  "schema": 1,
+  "request_id": "6f0c2d3e-0b8e-4d55-9d8a-3d2f5c1e7a10",
+  "resource": { "kind": "vm", "id": "dev-vm-1" },
+  "op": { "action": "vm.stop", "params": { "force": false } },
+  "grant": "optional opaque token"
+}
+```
+
+| Field | Type | Rules |
+|---|---|---|
+| `schema` | integer | Must be `1`. |
+| `request_id` | id | Chosen by the client, used once. The front ends draw a random UUID v4. A repeat is refused as `replay`, also after a restart. |
+| `resource.kind` | string | `host`, `vm`, `vm_snapshot`, `vm_template`, `compose_project` or `container`. Each action accepts exactly one kind, listed below. |
+| `resource.id` | id | The resource. For host-wide actions the front ends send `host`. |
+| `op.action` | string | One of the actions below. |
+| `op.params` | object | Required for actions that have parameters, even if `{}`; absent for those that have none. |
+| `grant` | string | Optional. A short-lived owner grant for an action the policy reserves for one. Opaque to the front ends, which only check that it is 1 to 4096 printable ASCII characters without spaces. |
+
+There is no field naming the caller. Who is asking comes from the transport
+that started the guard, never from the body; a `principal`, `owner`,
+`privileged` or any other unknown field anywhere fails to parse.
+
+### Ids
+
+An id is ASCII letters, digits, `-`, `_` and `.`, starting with a letter or
+digit, at most 128 bytes, never containing `..`. Paths, globs, spaces,
+leading dashes and Unicode look-alikes are refused, not normalised. The front
+ends apply the same check before sending, so a malformed id never leaves the
+requester's machine.
+
+### Actions
+
+| Action | Kind | Params | Class |
+|---|---|---|---|
+| `inventory.list` | `host` | `{"kind": <kind>}` | read |
+| `diagnostics.run` | `host` | none | read |
+| `telemetry.snapshot` | `host` | none | read |
+| `vm.create` | `vm` | `{"template": <id>}` | create |
+| `vm.start` | `vm` | none | operate |
+| `vm.stop` | `vm` | `{"force": <bool, default false>}` | operate |
+| `vm.snapshot` | `vm` | none | operate |
+| `vm.revert` | `vm` | `{"snapshot": <id>}` | destroy |
+| `vm.retire` | `vm` | none | destroy |
+| `compose.create` | `compose_project` | `{"template": <id>}` | create |
+| `compose.start` | `compose_project` | none | operate |
+| `compose.stop` | `compose_project` | none | operate |
+| `compose.restart` | `compose_project` | none | operate |
+| `compose.status` | `compose_project` | none | read |
+| `compose.remove` | `compose_project` | none | destroy |
+
+There is no passthrough action, no raw API path and no free-form flag list.
+`inventory.list` is answered from the guard's ownership record alone: it lists
+the caller's own managed resources of that kind (`id`, `template`,
+`created_at`) and never consults the NAS, so an unmanaged resource cannot
+appear in it. The results of the other actions are described with the areas
+that implement them.
+
+### Front-end mapping
+
+| Action | CLI | MCP tool |
+|---|---|---|
+| `inventory.list` | `ugos-cli guard inventory vm\|compose` | `ugos_guard_inventory_list` |
+| `diagnostics.run` | `ugos-cli guard diagnostics` | `ugos_guard_diagnostics_run` |
+| `telemetry.snapshot` | `ugos-cli guard telemetry` | `ugos_guard_telemetry_snapshot` |
+| `vm.create` | `ugos-cli guard vm create <id> --template <t>` | `ugos_guard_vm_create` |
+| `vm.start` | `ugos-cli guard vm start <id>` | `ugos_guard_vm_start` |
+| `vm.stop` | `ugos-cli guard vm stop <id> [--force]` | `ugos_guard_vm_stop` |
+| `vm.snapshot` | `ugos-cli guard vm snapshot <id>` | `ugos_guard_vm_snapshot` |
+| `vm.revert` | `ugos-cli guard vm revert <id> --snapshot <s>` | `ugos_guard_vm_revert` |
+| `vm.retire` | `ugos-cli guard vm retire <id>` | `ugos_guard_vm_retire` |
+| `compose.*` | `ugos-cli guard compose <verb> <id>` (`create` takes `--template`) | `ugos_guard_compose_<verb>` |
+| any | `ugos-cli guard request --json <file\|->` | none |
+
+`--grant <token>` before the action, or `grant` in the tool arguments, adds a
+grant. `ugos-cli guard request` sends a request file as written, after checking it
+against this schema; its `request_id` is the file's.
+
+The MCP server has one tool per action rather than one generic request tool:
+each tool's input schema is exactly that action's typed parameters and is
+closed to unknown fields (`additionalProperties: false`), so a model cannot
+express a field the action does not have.
+
+## Response
+
+```json
+{
+  "schema": 1,
+  "request_id": "6f0c2d3e-0b8e-4d55-9d8a-3d2f5c1e7a10",
+  "status": "refused",
+  "refusal": { "code": "foreign_resource", "message": "the resource belongs to another principal" },
+  "receipt": "5d1c…"
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema` | integer | `1`. |
+| `request_id` | string | The request's id, or `-` when the guard could not read the request far enough to know it. `-` only ever comes with `refused`. |
+| `status` | string | `ok`, `refused` or `failed`. |
+| `result` | any | With `ok`: what the action returned. |
+| `refusal` | object | With `refused` or `failed`: `code` (below) and `message`, a sentence for a person that never holds secrets. |
+| `receipt` | string or null | SHA-256 of the last receipt written for this request. `null` when nothing could be recorded: the guard was busy, its state was unreadable, or the request never reached the executor. |
+
+- **`refused`**: decided before anything was attempted. Nothing changed.
+- **`failed`**: allowed and attempted; the NAS or the guard's own recording
+  failed. Something may have changed. The receipt chain shows an intent and
+  an outcome for it.
+
+A transport failure (the command does not start, does not answer within the
+timeout, or answers with something that is not a response to this request) is
+not a response at all: the decision is unknown. The CLI reports it as an
+error, the MCP tools as `error: …`.
+
+### Refusal codes
+
+Codes are stable: a client may branch on them. They are added, never renamed.
+
+| Code | Meaning |
+|---|---|
+| `invalid_request` | The request does not parse, names an unknown schema version, field or action, carries a malformed id or parameter, or is too large (64 KiB). |
+| `unknown_principal` | The transport identity maps to no principal, or the guard was started without one. |
+| `role_insufficient` | No role of the principal names the action. |
+| `unmanaged` | The resource is not in the guard's ownership record. |
+| `foreign_resource` | The resource belongs to another principal. |
+| `protected_resource` | The resource is on the operator's protected list. |
+| `already_exists` | A resource to be created exists already, managed or not. |
+| `quota_exceeded` | The action would exceed a quota. |
+| `forbidden_parameter` | A parameter asks for something the policy forbids outright. |
+| `grant_required` | The action needs a short-lived owner grant that was missing or did not verify. |
+| `replay` | The request id was used before. |
+| `conflict` | The resource changed between check and action, or the guard is busy with another request (retry with a new request id). |
+| `backend_error` | The NAS refused or failed, the area is disabled in the guard's configuration, or the guard itself is not usable. Nothing was decided against the caller. |
+
+The front ends show the code verbatim: the CLI prints
+`refused (<code>): <message>` in table output and the whole response with
+`-o json`, and exits with status 3 for `refused`, 4 for `failed` and 1 for a
+transport error. The MCP tools return the response JSON unchanged.
+
+## Receipts
+
+The guard appends one JSON line per decision to `audit.jsonl` in its state
+directory:
+
+```json
+{"seq":3,"at":1766400000,"request_id":"6f0c…","principal":"worker-1","action":"vm.stop","resource":"vm:dev-vm-1","phase":"intent","ok":true,"prev":"a1b2…","hash":"c3d4…"}
+```
+
+| Field | Meaning |
+|---|---|
+| `seq` | Position in the chain, from 1. |
+| `at` | Seconds since the Unix epoch. |
+| `request_id`, `principal`, `action`, `resource` | What was decided, or `-` where it was not known yet. |
+| `phase` | `refused` (one receipt, nothing attempted), `intent` (before the NAS is asked) or `outcome` (after). |
+| `ok` | Whether the step succeeded; always false for `refused`. |
+| `refusal` | The refusal, when there was one. |
+| `prev` | The previous receipt's `hash`, or 64 zeros for the first. |
+| `hash` | SHA-256 over `seq`, the entry and `prev`. |
+
+`ugos-guard verify-audit --config <path>` checks the chain and lists intents
+without an outcome, for the operator, locally. It exits 0 for a sound chain,
+3 for a sound chain with unfinished intents and 1 for a broken or unreadable
+one. A guard whose chain does not verify refuses every request rather than
+extend it.
+
+## Transport
+
+The front ends start the command in `UGOS_GUARD_COMMAND` (or the CLI's
+`--guard-command`), for example `ssh guard-host`, split on whitespace and
+run without a shell. The request goes to its stdin, the response is read from
+its stdout, and `UGOS_GUARD_TIMEOUT` (seconds, default 60) bounds the whole
+exchange. Nothing the caller typed is placed on that command line. Variables
+holding NAS passwords or one-time codes are removed from its environment.
+
+On the guard's side, the operator fixes the identity in the forced command:
+
+```text
+restrict,command="/usr/local/bin/ugos-guard --config /etc/ugos-guard/config.json --identity worker-1" ssh-ed25519 AAAA... worker-1
+```
+
+`SSH_ORIGINAL_COMMAND`, which holds what the client typed, is ignored.
+
+## Guard configuration
+
+`--config` names one JSON file, owned by the guard's account. Unknown fields
+are refused in every object below.
+
+```json
+{
+  "nas": {
+    "host": "nas.example",
+    "port": 9443,
+    "fingerprint": "<sha-256 of the NAS certificate, hex>",
+    "credentials_file": "/var/lib/ugos-guard/credentials.json"
+  },
+  "state_dir": "/var/lib/ugos-guard/state",
+  "identities": { "principals": {
+    "worker-1": { "id": "worker-1", "roles": ["dev_operator"] }
+  }},
+  "policy": { "roles": { "observer": ["inventory.list", "diagnostics.run", "telemetry.snapshot", "compose.status"] } },
+  "protected": [{ "kind": "vm", "id": "production-db" }],
+  "vm": { "enabled": false },
+  "compose": { "enabled": false }
+}
+```
+
+- `nas.fingerprint` is required: the guard pins the certificate and never
+  trusts on first use.
+- `nas.credentials_file` holds `{"username": …, "password": …}` and optionally
+  `otp_secret`. The guard reads it only when a request needs the NAS and
+  refuses it when group or others have any access to it. Credentials are
+  never taken from the command line or the request.
+- `policy` must be written out; the built-in matrix is shown by serializing
+  `Policy::default()`.
+- `protected` is the operator's list and replaces whatever the ownership
+  record held.
+- `vm` and `compose` are off unless enabled; a request for a disabled area is
+  refused with `backend_error` before the NAS is contacted.
+
+## What this does not imply
+
+This schema and the code that speaks it are offline building blocks. Nothing
+here enables an MCP server persistently, opens a public or network endpoint
+(the guard has no listener of any kind), or deploys anything to a NAS. Doing
+any of that is a separate, deliberate step for the operator.

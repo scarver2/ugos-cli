@@ -19,6 +19,7 @@ Covers virtual machines, Docker, files, downloads, system monitoring, logs, user
 | [`ugos-client`](crates/ugos-client) | API client library — auth, types, API calls |
 | [`ugos-cli`](crates/ugos-cli) | Command-line interface |
 | [`ugos-mcp`](crates/ugos-mcp) | MCP server for AI-assisted NAS management |
+| [`ugos-guard`](crates/ugos-guard) | Policy boundary for scoped, audited operations (see [Guarded operations](#guarded-operations)) |
 
 ## Quick Start
 
@@ -361,6 +362,43 @@ command in a terminal and an AI tool without the skill is installed. Set
 `UGOS_NO_SKILL_HINT=1` to silence it. `skill --install` asks only on a terminal;
 without one it needs `--yes`. The packages (Homebrew, `.deb`, AUR) do not install
 the skill, and `ugos-mcp` does not touch any files.
+
+### Guarded operations
+
+The commands above act with the full rights of the account they sign in as.
+`ugos-guard` is the narrower door for automated workers: a separate process,
+under its own account, that holds the NAS session, decides who is asking from
+the transport that reached it (an SSH forced command, for example), refuses
+whatever its default-deny policy does not allow, and writes a hash-chained
+receipt for every decision. A hidden tool, a missing flag or an instruction to
+a model is not an authorization boundary; the guard is.
+
+The CLI and the MCP server can send requests to it. They build the same
+request for the same operation, hold no NAS credentials for it and decide
+nothing themselves:
+
+```bash
+export UGOS_GUARD_COMMAND="ssh guard-host"   # how to reach the guard; no shell
+ugos-cli guard inventory vm                  # your own managed VMs
+ugos-cli guard vm create dev-1 --template base-1
+ugos-cli guard vm stop dev-1 --force
+ugos-cli guard compose status web
+ugos-cli guard request --json request.json   # a request written out in full
+```
+
+A refusal prints its code verbatim, for example
+`refused (foreign_resource): …`, and exits with status 3 (4 when an allowed
+action failed). With `UGOS_GUARD_COMMAND` set and no `UGOS_HOST`,
+`UGOS_USER`, `UGOS_PASSWORD` or `UGOS_OTP*` in its environment, `ugos-mcp`
+serves only the `ugos_guard_*` tools, one per guard action. Without it,
+everything above works exactly as before.
+
+See [docs/guard.md](docs/guard.md) for the trust boundary,
+[docs/guard-schema.md](docs/guard-schema.md) for the versioned request,
+response, refusal and receipt schema, and [docs/guard-ui.md](docs/guard-ui.md)
+for an optional dashboard. None of this enables an MCP server persistently,
+opens a network endpoint (the guard has no listener) or deploys anything to a
+NAS; that is a separate, deliberate step for the operator.
 
 ## Creating and updating VMs
 

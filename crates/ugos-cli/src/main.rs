@@ -186,7 +186,7 @@ fn run_offline(cli: &cli::Cli) -> Result<bool> {
     Ok(true)
 }
 
-/// Run `ugos guard`: no sign-in, no session cache, no certificate pin. The
+/// Run `ugos-cli guard`: no sign-in, no session cache, no certificate pin. The
 /// guard holds all of that; this process only sends it a request.
 ///
 /// A refusal or a failed action ends the process with the status

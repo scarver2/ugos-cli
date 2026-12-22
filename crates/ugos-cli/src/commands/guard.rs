@@ -1,4 +1,4 @@
-//! `ugos guard`: build a request, send it to the guard, show the answer.
+//! `ugos-cli guard`: build a request, send it to the guard, show the answer.
 //!
 //! This process authorizes nothing. It types the input (an id that is not
 //! canonical never leaves here), builds the request with the shared
@@ -36,7 +36,7 @@ fn canonical(raw: &str) -> Result<CanonicalId> {
     Ok(CanonicalId::parse(raw)?)
 }
 
-/// The operation a typed `ugos guard` action stands for. `None` for
+/// The operation a typed `ugos-cli guard` action stands for. `None` for
 /// `request`, which carries a whole request instead.
 ///
 /// # Errors
@@ -129,7 +129,7 @@ pub fn request(args: &GuardArgs) -> Result<Request> {
     Ok(op.into_request(args.grant.as_deref())?)
 }
 
-/// Run `ugos guard` and return the exit status to end with.
+/// Run `ugos-cli guard` and return the exit status to end with.
 ///
 /// # Errors
 ///
