@@ -262,7 +262,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             .await;
 
         if let (Some(previous), Err(r)) = (previous, &result)
-            && (r.create_not_sent || matches!(request.op, crate::action::Action::ComposeCreate(_)))
+            && r.create_not_sent
             && let Err(save_error) = self.replace_ownership(previous)
         {
             result = Err(save_error);

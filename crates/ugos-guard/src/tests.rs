@@ -359,6 +359,30 @@ fn administrator_needs_a_grant_for_foreign_resources() {
 }
 
 #[test]
+fn failed_project_create_needs_positive_evidence_to_release_custody() {
+    let mut ex = executor(Fake {
+        fail: true,
+        ..Fake::default()
+    });
+    let body = req(
+        "r1",
+        "compose_project",
+        "test",
+        json!({"action":"compose.create","params":{"template":"web"}}),
+    );
+    let out = futures_block(ex.handle(&who("key-a"), &body));
+    assert_eq!(code(&out.outcome), Some(RefusalCode::BackendError));
+    let pending = ex.ownership.managed.values().next().unwrap();
+    assert!(pending.backend_id.is_none());
+    let retry = body.replace("r1", "r2");
+    assert_eq!(
+        code(&futures_block(ex.handle(&who("key-a"), &retry)).outcome),
+        Some(RefusalCode::AlreadyExists)
+    );
+    assert_eq!(ex.backend.calls.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn backend_failure_is_recorded_and_retains_pending_custody() {
     let mut ex = executor(Fake {
         fail: true,
