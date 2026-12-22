@@ -132,6 +132,10 @@ pub enum GuardComposeAction {
         /// The approved template.
         #[arg(long)]
         template: String,
+        /// A host port for a named template port, as `name=port`; repeat for
+        /// each published port. Must lie in your allowed range.
+        #[arg(long = "publish", value_name = "NAME=PORT")]
+        ports: Vec<String>,
     },
     /// Start the project.
     Start {

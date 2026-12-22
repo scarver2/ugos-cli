@@ -36,6 +36,23 @@ fn canonical(raw: &str) -> Result<CanonicalId> {
     Ok(CanonicalId::parse(raw)?)
 }
 
+/// `name=port` pairs, each name canonical and each port a number.
+fn parse_ports(raw: &[String]) -> Result<std::collections::BTreeMap<CanonicalId, u16>> {
+    let mut ports = std::collections::BTreeMap::new();
+    for pair in raw {
+        let Some((name, port)) = pair.split_once('=') else {
+            anyhow::bail!("--publish takes NAME=PORT, not {pair:?}");
+        };
+        let port: u16 = port
+            .parse()
+            .map_err(|_| anyhow::anyhow!("--publish {name}: {port:?} is not a port number"))?;
+        if ports.insert(canonical(name)?, port).is_some() {
+            anyhow::bail!("--publish {name} is given twice");
+        }
+    }
+    Ok(ports)
+}
+
 /// The operation a typed `ugos-cli guard` action stands for. `None` for
 /// `request`, which carries a whole request instead.
 ///
@@ -63,10 +80,15 @@ pub fn operation(action: &GuardAction) -> Result<Option<Operation>> {
             GuardVmAction::Retire { id } => vm(id, Action::VmRetire)?,
         },
         GuardAction::Compose { action } => match action {
-            GuardComposeAction::Create { id, template } => compose(
+            GuardComposeAction::Create {
+                id,
+                template,
+                ports,
+            } => compose(
                 id,
                 Action::ComposeCreate(ComposeCreate {
                     template: canonical(template)?,
+                    ports: parse_ports(ports)?,
                 }),
             )?,
             GuardComposeAction::Start { id } => compose(id, Action::ComposeStart)?,
@@ -184,6 +206,7 @@ mod tests {
     }
 
     /// The same operation, as CLI arguments and as an MCP tool call.
+    #[allow(clippy::too_many_lines)]
     fn cases() -> Vec<(Vec<&'static str>, &'static str, Value)> {
         vec![
             (
@@ -246,6 +269,19 @@ mod tests {
                 vec!["compose", "create", "web", "--template", "stack-1"],
                 "ugos_guard_compose_create",
                 json!({"id": "web", "template": "stack-1"}),
+            ),
+            (
+                vec![
+                    "compose",
+                    "create",
+                    "web",
+                    "--template",
+                    "stack-1",
+                    "--publish",
+                    "http=18080",
+                ],
+                "ugos_guard_compose_create",
+                json!({"id": "web", "template": "stack-1", "ports": {"http": 18080}}),
             ),
             (
                 vec!["compose", "start", "web"],

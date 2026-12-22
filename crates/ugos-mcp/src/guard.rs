@@ -52,6 +52,23 @@ pub struct CreateParam {
     pub grant: Option<String>,
 }
 
+/// `compose.create`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeCreateParam {
+    /// The new project's id.
+    pub id: String,
+    /// The approved template's id.
+    pub template: String,
+    /// Host port per named template port, inside your allowed range. Leave
+    /// out for a template that publishes none.
+    #[serde(default)]
+    pub ports: std::collections::BTreeMap<String, u16>,
+    /// A short-lived owner grant. Never invent one.
+    #[serde(default)]
+    pub grant: Option<String>,
+}
+
 /// `vm.stop`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -113,9 +130,9 @@ fn compose(id: &str, op: Action) -> Result<Operation, Refusal> {
 /// tool handlers and [`request_for_tool`] both go through these.
 mod ops {
     use super::{
-        Action, ComposeCreate, CreateParam, GuardKind, IdParam, InventoryList, InventoryParam,
-        Operation, Refusal, ResourceKind, RevertParam, StopParam, VmCreate, VmRevert, VmStop,
-        canonical, compose, vm,
+        Action, ComposeCreate, ComposeCreateParam, CreateParam, GuardKind, IdParam, InventoryList,
+        InventoryParam, Operation, Refusal, ResourceKind, RevertParam, StopParam, VmCreate,
+        VmRevert, VmStop, canonical, compose, vm,
     };
 
     pub fn inventory(p: &InventoryParam) -> Result<Operation, Refusal> {
@@ -160,11 +177,17 @@ mod ops {
     pub fn vm_retire(p: &IdParam) -> Result<Operation, Refusal> {
         vm(&p.id, Action::VmRetire)
     }
-    pub fn compose_create(p: &CreateParam) -> Result<Operation, Refusal> {
+    pub fn compose_create(p: &ComposeCreateParam) -> Result<Operation, Refusal> {
+        let ports = p
+            .ports
+            .iter()
+            .map(|(name, port)| Ok((canonical(name)?, *port)))
+            .collect::<Result<_, Refusal>>()?;
         compose(
             &p.id,
             Action::ComposeCreate(ComposeCreate {
                 template: canonical(&p.template)?,
+                ports,
             }),
         )
     }
@@ -238,7 +261,7 @@ pub fn request_for_tool(tool: &str, args: Value) -> Result<Request, String> {
         }
         "ugos_guard_vm_retire" => with_id(args, ops::vm_retire),
         "ugos_guard_compose_create" => {
-            let p: CreateParam = parse(args)?;
+            let p: ComposeCreateParam = parse(args)?;
             build(ops::compose_create(&p), p.grant.as_deref())
         }
         "ugos_guard_compose_start" => with_id(args, ops::compose_start),
@@ -357,7 +380,10 @@ impl UgosGuardMcp {
     #[tool(
         description = "Create a Compose project from an approved template. The guard records you as its owner."
     )]
-    async fn ugos_guard_compose_create(&self, Parameters(p): Parameters<CreateParam>) -> String {
+    async fn ugos_guard_compose_create(
+        &self,
+        Parameters(p): Parameters<ComposeCreateParam>,
+    ) -> String {
         self.send(ops::compose_create(&p), p.grant.as_deref()).await
     }
 
@@ -477,7 +503,10 @@ mod tests {
                 snapshot: t.clone(),
             }),
             Action::VmRetire,
-            Action::ComposeCreate(ComposeCreate { template: t }),
+            Action::ComposeCreate(ComposeCreate {
+                template: t,
+                ports: std::collections::BTreeMap::new(),
+            }),
             Action::ComposeStart,
             Action::ComposeStop,
             Action::ComposeRestart,
