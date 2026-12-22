@@ -269,6 +269,29 @@ fn vm_disks_carry_format_and_volume_and_a_stray_one_is_flagged() {
 }
 
 #[test]
+fn disk_hints_require_details_and_use_the_longest_mount_prefix() {
+    let mut o = good();
+    let mut detail = vm_detail("/volume1/disk.qcow2");
+    detail["dists"] = json!([]);
+    o.vms[0].detail = Ok(from(detail));
+    assert_eq!(
+        finding(&evaluate(&o, NOW), "kvm.vm_disks").status,
+        Status::Unknown
+    );
+
+    let mut volumes = storage_json();
+    let mut nested = volumes[0].clone();
+    nested["path"] = json!("/volume1/nested/");
+    nested["name"] = json!("nested");
+    volumes.as_array_mut().unwrap().push(nested);
+    o.kvm_storage = Ok(from(volumes));
+    o.vms[0].detail = Ok(from(vm_detail("/volume1/nested/disk.img")));
+    let r = evaluate(&o, NOW);
+    assert_eq!(r.vms[0].disks[0].volume.as_deref(), Some("nested"));
+    assert_eq!(finding(&r, "kvm.vm_disks").status, Status::Unknown);
+}
+
+#[test]
 fn missing_identity_and_unknown_ssh_are_inconclusive() {
     for (model, build) in [("", "1"), ("DXP", " "), ("", "")] {
         let mut o = good();

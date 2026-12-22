@@ -169,8 +169,7 @@ pub struct VmDiskInventory {
     pub size_kib: i64,
     /// Format, from the file name: `qcow2`, `raw` or `unknown`.
     pub format: String,
-    /// The KVM storage volume the file is on, empty when it is on none of
-    /// them, or null when storage could not be read.
+    /// Volume inferred from the longest mount prefix, empty for no match, or null when storage could not be read.
     pub volume: Option<String>,
 }
 

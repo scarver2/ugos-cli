@@ -400,13 +400,16 @@ fn disk_format(path: &str) -> &'static str {
 
 /// The KVM volume a file is on, by mount path.
 fn volume_of<'a>(path: &str, storage: &'a [StorageInfo]) -> Option<&'a StorageInfo> {
-    storage.iter().find(|s| {
-        let root = s.path.trim_end_matches('/');
-        !root.is_empty()
-            && path
-                .strip_prefix(root)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+    storage
+        .iter()
+        .filter(|s| {
+            let root = s.path.trim_end_matches('/');
+            !root.is_empty()
+                && path
+                    .strip_prefix(root)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|s| s.path.trim_end_matches('/').len())
 }
 
 fn disks_of(vm: &VmRead, storage: Option<&[StorageInfo]>) -> Vec<VmDiskInventory> {
@@ -479,6 +482,7 @@ fn check_disks(obs: &Observations) -> F {
     };
     let mut outside = Vec::new();
     let mut unread = Vec::new();
+    let mut no_details = 0;
     let mut unknown_format = 0;
     let mut disks = 0;
     for vm in &obs.vms {
@@ -491,7 +495,11 @@ fn check_disks(obs: &Observations) -> F {
             ));
             continue;
         }
-        for d in disks_of(vm, Some(storage)) {
+        let inventory = disks_of(vm, Some(storage));
+        if inventory.is_empty() {
+            no_details += 1;
+        }
+        for d in inventory {
             disks += 1;
             if d.volume.as_deref() == Some("") {
                 outside.push(format!("{} {}", vm.name, d.dev));
@@ -502,18 +510,26 @@ fn check_disks(obs: &Observations) -> F {
         }
     }
     let mut detail = format!(
-        "{disks} disk(s) on {} VM(s); format is read from the file name",
+        "{disks} disk(s) on {} VM(s); format and volume are hints from the file name and mount prefix",
         obs.vms.len() - unread.len()
     );
     if unknown_format > 0 {
         let _ = write!(detail, ", {unknown_format} of unknown format");
     }
-    let mut result = F::new(id, Status::Pass, Evidence::Observed, detail);
+    if no_details > 0 {
+        let _ = write!(detail, "; {no_details} VM(s) without disk details");
+    }
+    let status = if no_details > 0 || unknown_format > 0 {
+        Status::Unknown
+    } else {
+        Status::Pass
+    };
+    let mut result = F::new(id, status, Evidence::Observed, detail);
     if !outside.is_empty() {
         result.status = Status::Warn;
         let _ = write!(
             result.detail,
-            "; on no volume added to KVM: {}",
+            "; no matching KVM mount prefix: {}",
             outside.join(", ")
         );
         result = result.next("check where these disks live before moving or removing a volume");

@@ -104,8 +104,8 @@ table_row! {
     status => "Status",
     boot => "Boot",
     disk => "Disk",
-    format => "Format",
-    volume => "Volume",
+    format => "Format hint",
+    volume => "Volume hint",
   }
 }
 

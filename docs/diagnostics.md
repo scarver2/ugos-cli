@@ -32,7 +32,9 @@ report sends anything else, any other method, or a request body.
 
 The report leaves out the serial number, the NAS name, the owner, addresses
 and MAC addresses. VM disks appear as metadata only: device, bus, size, the
-format implied by the file name, and which KVM volume holds the file.
+format implied by the file name, and the longest matching KVM mount prefix.
+These hints cannot verify disk metadata or the backing chain. Missing disk
+details or an unknown extension prevent a pass.
 A disk's `volume` is null if storage could not be read and empty if no volume
 matched. The report counts VMs beyond the 32-detail limit in `omitted_vms`.
 An incomplete disk check cannot pass.
@@ -78,7 +80,7 @@ disposable. `kvm.run_vm` is `supported` only when a VM is seen running.
 | `kvm.app` | yes | `unavailable` without the Virtual Machine app. |
 | `kvm.storage` | yes | A `warn` when no volume is added to KVM. |
 | `kvm.capacity` | yes | A `warn` below 1 GiB of free host memory. |
-| `kvm.vm_disks` | yes | A `warn` for a disk on no KVM volume. The format comes from the file name, not the file header. |
+| `kvm.vm_disks` | yes | A `warn` for a disk without a matching KVM mount prefix. The format comes from the file name, not the file header. |
 | `docker.engine` | yes | `fail` when the engine is not `online` or its service errs. |
 | `ssh.service` | yes | SSH on or off, port, local network only. |
 | `ssh.key_permissions` | no | `not_applicable` with SSH off; otherwise `unavailable`. See below. |
