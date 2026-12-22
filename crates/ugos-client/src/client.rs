@@ -24,6 +24,7 @@ pub struct UgosClient {
     session: Arc<RwLock<Session>>,
     /// Cached RSA key, fetched on first use by an encrypted request.
     public_key: Arc<RwLock<Option<rsa::PublicKey>>>,
+    allow_reauth: bool,
     /// Serialises re-authentication so one expiry causes one login.
     reauth: Arc<tokio::sync::Mutex<()>>,
     /// How the certificate is checked, kept for the `WebSocket`s, which do not
@@ -32,6 +33,14 @@ pub struct UgosClient {
 }
 
 impl UgosClient {
+    /// Keep a freshly authenticated client on its original session. Call before
+    /// cloning so no sibling can replace the session after account validation.
+    #[must_use]
+    pub const fn without_reauthentication(mut self) -> Self {
+        self.allow_reauth = false;
+        self
+    }
+
     /// Create a new client and authenticate.
     ///
     /// Builds a reqwest client that enforces `tls`, then performs the full
@@ -58,6 +67,7 @@ impl UgosClient {
             creds,
             session: Arc::new(RwLock::new(session)),
             public_key: Arc::new(RwLock::new(None)),
+            allow_reauth: true,
             reauth: Arc::new(tokio::sync::Mutex::new(())),
             tls: tls.clone(),
         })
@@ -86,6 +96,7 @@ impl UgosClient {
             creds,
             session: Arc::new(RwLock::new(session)),
             public_key: Arc::new(RwLock::new(None)),
+            allow_reauth: true,
             reauth: Arc::new(tokio::sync::Mutex::new(())),
             tls: tls.clone(),
         })
@@ -111,6 +122,7 @@ impl UgosClient {
             creds,
             session: Arc::new(RwLock::new(session)),
             public_key: Arc::new(RwLock::new(None)),
+            allow_reauth: true,
             reauth: Arc::new(tokio::sync::Mutex::new(())),
             tls: crate::tls::TlsPolicy::Insecure,
         })
@@ -601,7 +613,7 @@ impl UgosClient {
         Fut: Future<Output = Result<T>>,
     {
         match op().await {
-            Err(UgosError::LoginExpired) => {
+            Err(UgosError::LoginExpired) if self.allow_reauth => {
                 self.re_auth().await?;
                 op().await
             }
@@ -891,6 +903,27 @@ mod flow_tests {
         let _key = client.public_key().await.unwrap();
         assert_eq!(mock.ending_with("/verify/login").len(), 1);
         assert_eq!(mock.ending_with("/verify/code/login").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn checked_session_cannot_be_replaced_on_expiry() {
+        let _guard = lock().await;
+        let mock = Mock::spawn(Script {
+            requires_otp: false,
+            first_public_key: rsa_pem().to_owned(),
+            second_public_key: SecondKey::Omit,
+            token_id: "pending".into(),
+            expire_once: true,
+            advance_clock_to: None,
+        });
+        let client = UgosClient::connect_for_test(mock.base_url(), secret_creds())
+            .await
+            .unwrap()
+            .without_reauthentication();
+        let result = client.clone().get::<serde_json::Value>("probe").await;
+        assert!(matches!(result, Err(crate::error::UgosError::LoginExpired)));
+        assert_eq!(mock.ending_with("/verify/login").len(), 1);
+        assert_eq!(mock.ending_with("/probe").len(), 1);
     }
 
     #[tokio::test]

@@ -69,6 +69,8 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NasTarget {
+    /// Account required on the authenticated session.
+    pub account: crate::principal::NasAccountExpectation,
     /// Host name or address.
     pub host: String,
     /// HTTPS port.
@@ -112,6 +114,9 @@ impl NasTarget {
                 path: self.credentials_file.clone(),
                 message: e.to_string(),
             })?;
+        if file.username != self.account.username {
+            return Err(ConfigError::Invalid("credential account mismatch".into()));
+        }
         Ok(Credentials {
             username: file.username,
             password: file.password,
@@ -124,8 +129,7 @@ impl NasTarget {
 /// The credentials file: `{"username": "...", "password": "..."}`, with an
 /// optional `otp_secret` for an account with an authenticator.
 ///
-/// A one-time code has no place here: the guard signs in again whenever the
-/// session expires, so only a secret that produces fresh codes works.
+/// A reusable configuration needs a fresh code for each new process.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CredentialsFile {
@@ -198,6 +202,12 @@ impl GuardConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.nas.host.trim().is_empty() {
             return Err(ConfigError::Invalid("nas.host is empty".into()));
+        }
+        let account = &self.nas.account;
+        if account.username.trim().is_empty() || account.uid.is_none_or(|id| id < 0) {
+            return Err(ConfigError::Invalid(
+                "nas.account requires a login and numeric uid".into(),
+            ));
         }
         let _ = self.nas.tls()?;
         if !self.state_dir.is_absolute() {
@@ -302,6 +312,7 @@ mod tests {
             "nas": {
                 "host": "nas.invalid",
                 "fingerprint": "ab".repeat(32),
+                "account": {"username": "guard", "uid": 1007, "role": "users"},
                 "credentials_file": "/var/lib/ugos-guard/credentials.json"
             },
             "state_dir": "/var/lib/ugos-guard/state",
@@ -367,6 +378,8 @@ mod tests {
             ("/nas/host", json!(" ")),
             ("/nas/fingerprint", json!("not-hex")),
             ("/state_dir", json!("relative/state")),
+            ("/nas/account/username", json!(" ")),
+            ("/nas/account/uid", json!(null)),
             ("/nas/credentials_file", json!("credentials.json")),
         ] {
             let mut config = example();

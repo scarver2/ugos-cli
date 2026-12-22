@@ -440,6 +440,7 @@ mod tests {
             "nas": {
                 "host": "nas.invalid",
                 "fingerprint": "00".repeat(32),
+                "account": {"username": "guard", "uid": 1007, "role": "users"},
                 "credentials_file": "/nonexistent/credentials.json"
             },
             "state_dir": state,

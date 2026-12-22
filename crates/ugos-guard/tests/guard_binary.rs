@@ -42,6 +42,7 @@ fn setup(name: &str) -> Setup {
         "nas": {
             "host": "nas.invalid",
             "fingerprint": "00".repeat(32),
+            "account": {"username": "guard", "uid": 1007, "role": "users"},
             "credentials_file": dir.join("credentials.json")
         },
         "state_dir": dir.join("state"),

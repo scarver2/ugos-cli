@@ -235,6 +235,7 @@ are refused in every object below.
     "host": "nas.example",
     "port": 9443,
     "fingerprint": "<sha-256 of the NAS certificate, hex>",
+    "account": {"username": "guard", "uid": 1007, "role": "users"},
     "credentials_file": "/var/lib/ugos-guard/credentials.json"
   },
   "state_dir": "/var/lib/ugos-guard/state",
@@ -250,6 +251,13 @@ are refused in every object below.
 
 - `nas.fingerprint` is required: the guard pins the certificate and never
   trusts on first use.
+- Set `nas.account` to the actual login, numeric UID and role (`users` or
+  `admin`). Before any NAS action the guard checks `user/current/user` on
+  the signed-in session. Missing status fields, a disabled or expired
+  account, or an identity mismatch stop the request. Session expiry fails
+  the operation without silently signing in again. Offline inventory and
+  disabled areas still need no connection. Verify the response format and
+  required privileges independently before live use.
 - `nas.credentials_file` holds `{"username": …, "password": …}` and optionally
   `otp_secret`. The guard reads it only when a request needs the NAS and
   refuses it when group or others have any access to it. Credentials are
