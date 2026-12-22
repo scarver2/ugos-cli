@@ -47,6 +47,8 @@ pub struct Script {
 /// One request the fake NAS accepted.
 #[derive(Debug, Clone)]
 pub struct Hit {
+    /// HTTP method, e.g. `GET`.
+    pub method: String,
     /// Path without the query string.
     pub path: String,
     /// Parsed JSON body, or `Null` when there was none.
@@ -55,6 +57,18 @@ pub struct Hit {
     pub unix: u64,
     /// Raw request headers, so tests can see what was not sent.
     pub headers: String,
+}
+
+/// A scripted answer: a request whose path ends with `suffix` gets this
+/// UGOS code and `data`.
+#[derive(Debug, Clone)]
+pub struct Route {
+    /// End of the request path, e.g. `/v1/terminal/get`.
+    pub suffix: String,
+    /// UGOS code of the envelope, `200` for success.
+    pub code: i32,
+    /// The `data` of the envelope.
+    pub data: serde_json::Value,
 }
 
 /// Fake NAS bound to `127.0.0.1` on an ephemeral port.
@@ -69,6 +83,12 @@ pub struct Mock {
 impl Mock {
     /// Start listening. The RSA key used for `/verify/check` is generated once per process.
     pub fn spawn(script: Script) -> Self {
+        Self::spawn_with(script, Vec::new())
+    }
+
+    /// Start listening, answering the paths in `routes` as scripted and every
+    /// other API path with `{"ok": true}`.
+    pub fn spawn_with(script: Script, routes: Vec<Route>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -77,7 +97,14 @@ impl Mock {
         let log_thread = Arc::clone(&log);
         let shutdown_thread = Arc::clone(&shutdown);
         let thread = std::thread::spawn(move || {
-            serve(&listener, &pem, &script, &log_thread, &shutdown_thread);
+            serve(
+                &listener,
+                &pem,
+                &script,
+                &routes,
+                &log_thread,
+                &shutdown_thread,
+            );
         });
         Self {
             base_url: format!("http://{addr}/ugreen"),
@@ -91,6 +118,11 @@ impl Mock {
     /// Base URL shaped the way [`crate::auth::login`] expects (`…/ugreen`).
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Every request, in the order it came.
+    pub fn all(&self) -> Vec<Hit> {
+        self.hits()
     }
 
     /// Requests whose path ends with `suffix`.
@@ -146,6 +178,7 @@ fn serve(
     listener: &TcpListener,
     rsa_pem: &str,
     script: &Script,
+    routes: &[Route],
     log: &Mutex<Vec<Hit>>,
     shutdown: &AtomicBool,
 ) {
@@ -176,7 +209,13 @@ fn serve(
             record(log, &request);
             continue;
         }
-        let (extra, body) = reply(&request.path, script, rsa_pem, &mut codes);
+        let (extra, body) = routes
+            .iter()
+            .find(|route| request.path.ends_with(&route.suffix))
+            .map_or_else(
+                || reply(&request.path, script, rsa_pem, &mut codes),
+                |route| (String::new(), envelope(route.code, "scripted", &route.data)),
+            );
         let _ = write_json(&mut stream, &extra, &body);
         record(log, &request);
     }
@@ -243,6 +282,7 @@ fn record(log: &Mutex<Vec<Hit>>, request: &Request) {
     log.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(Hit {
+            method: request.method.clone(),
             path: request.path.clone(),
             body: serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null),
             unix,
@@ -251,6 +291,7 @@ fn record(log: &Mutex<Vec<Hit>>, request: &Request) {
 }
 
 struct Request {
+    method: String,
     path: String,
     headers: String,
     body: Vec<u8>,
@@ -284,6 +325,11 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_length);
+    let method = headers
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
     let path = headers
         .lines()
         .next()
@@ -294,6 +340,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         .unwrap_or("/")
         .to_owned();
     Some(Request {
+        method,
         path,
         headers,
         body,

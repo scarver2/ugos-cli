@@ -3,6 +3,7 @@
 pub mod access;
 pub mod common;
 pub mod docker;
+pub mod doctor;
 pub mod download;
 pub mod files;
 pub mod hw;

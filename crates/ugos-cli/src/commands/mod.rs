@@ -6,6 +6,7 @@ mod clock;
 mod dockerlog;
 mod dockernet;
 mod dockershell;
+mod doctor;
 mod fileserver;
 mod hw;
 mod hw_power;
@@ -81,6 +82,7 @@ pub async fn run(
         Resource::Disk { action } => nas_storage::disk(client, action, fmt, w).await,
         Resource::Info => info(client, fmt, w).await,
         Resource::Overview => overview(client, fmt, w).await,
+        Resource::Doctor => doctor::doctor(client, fmt, w).await,
         Resource::Passthrough { action } => passthrough(client, action, fmt, w).await,
         Resource::System { action } => system(client, action, fmt, w).await,
         Resource::Download { action } => download(client, action, fmt, w).await,

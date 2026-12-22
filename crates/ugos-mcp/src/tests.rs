@@ -20,7 +20,8 @@ fn make_server() -> UgosMcp {
 }
 
 /// Every tool the server registers.
-const EXPECTED_TOOLS: [&str; 277] = [
+const EXPECTED_TOOLS: [&str; 278] = [
+    "ugos_doctor",
     "ugos_user_password_rules",
     "ugos_user_password_expiry",
     "ugos_user_password_changed",
@@ -491,4 +492,64 @@ fn skill_mcp_reference_is_current() {
         "the skill's MCP reference is out of date; run \
          `UGOS_SKILL_BLESS=1 cargo test -p ugos-mcp skill_mcp_reference` and commit the result"
     );
+}
+
+/// The MCP tool returns the report as `ugos-cli doctor -o json` prints it, so
+/// a status means the same in both. Fixture only: every read refused.
+#[test]
+fn the_doctor_tool_says_what_the_cli_says() {
+    use ugos_client::ops::doctor::{Miss, Observations, evaluate};
+    use ugos_client::types::doctor::{Report, Status};
+
+    let obs = Observations {
+        machine: Err(Miss::Denied),
+        kvm_host: Err(Miss::AppMissing),
+        kvm_overview: Err(Miss::AppMissing),
+        kvm_storage: Err(Miss::AppMissing),
+        vms: Vec::new(),
+        docker_engine: Err(Miss::AppFailing("example".into())),
+        terminal: Err(Miss::Denied),
+        ifaces: Err(Miss::Denied),
+        net_settings: Err(Miss::Denied),
+        services: Err(Miss::Denied),
+    };
+    let report = evaluate(&obs, 1_800_000_000);
+    let text = crate::nas_doctor::render(&report);
+    // The CLI prints `serde_json::to_string_pretty` of the same report.
+    assert_eq!(text, serde_json::to_string_pretty(&report).unwrap());
+    let back: Report = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, report);
+
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let words: Vec<&str> = Status::ALL.iter().map(|s| s.as_str()).collect();
+    for f in json["findings"].as_array().unwrap() {
+        assert!(words.contains(&f["status"].as_str().unwrap()), "{f}");
+    }
+    let status = |id: &str| {
+        json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == id)
+            .unwrap()["status"]
+            .clone()
+    };
+    assert_eq!(status("kvm.app"), "unavailable");
+    assert_eq!(status("docker.engine"), "fail");
+
+    let server = make_server();
+    let tool = server
+        .tool_router
+        .list_all()
+        .into_iter()
+        .find(|t| t.name == "ugos_doctor")
+        .unwrap();
+    assert!(tool.description.unwrap().contains("Changes nothing"));
+    let props = tool
+        .input_schema
+        .get("properties")
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert_eq!(props.keys().collect::<Vec<_>>(), ["target"]);
 }

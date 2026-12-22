@@ -44,6 +44,7 @@ macro_rules! table_row {
 // come after it.
 pub mod access;
 pub mod docker;
+pub mod doctor;
 pub mod fileserver;
 pub mod hw;
 pub mod logcenter;

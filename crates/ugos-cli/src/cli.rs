@@ -217,6 +217,9 @@ pub enum Resource {
     Info,
     /// Show host load and every VM at once.
     Overview,
+    /// Read-only checks: model, firmware, what is known to work on this NAS,
+    /// and which checks could not run and why. Changes nothing.
+    Doctor,
     /// Files on the NAS.
     Fs {
         #[command(subcommand)]

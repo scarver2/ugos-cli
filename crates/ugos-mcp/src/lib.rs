@@ -24,6 +24,7 @@ mod manage;
 mod nas;
 mod nas_access;
 mod nas_docker;
+mod nas_doctor;
 mod nas_files;
 mod nas_hw;
 mod nas_logs;
@@ -811,6 +812,16 @@ impl UgosMcp {
                 Ok(i) => serde_json::to_string_pretty(&i).unwrap_or_default(),
                 Err(e) => format!("error: {e}"),
             },
+            Err(e) => e,
+        }
+    }
+
+    #[tool(
+        description = "Read-only diagnostics: model, firmware and architecture, what is known to work on this NAS (supported, unsupported or unknown), VM disk metadata, and checks with pass, warn, fail, unavailable (could not run: access denied, app missing, not exposed by the API), unknown or not_applicable, each with its evidence and advice. Changes nothing"
+    )]
+    async fn ugos_doctor(&self, Parameters(p): Parameters<TargetOnlyParam>) -> String {
+        match self.client(&p.target).await {
+            Ok(c) => nas_doctor::report(c).await,
             Err(e) => e,
         }
     }
