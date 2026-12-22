@@ -1,8 +1,9 @@
 # ugos-guard: scoped operations with an enforced boundary
 
-This page describes the contract that `ugos-guard` enforces. The parts on
-roles, the executor process, the CLI and MCP front ends, Compose, telemetry
-and owner grants are filled in by the changes that add them.
+This page describes the contract that `ugos-guard` enforces, its trust
+boundaries and the threats it answers. The parts on the executor process,
+the CLI and MCP front ends, Compose, telemetry and owner grants are filled in
+by the changes that add them.
 
 ## Why a separate boundary
 
@@ -56,15 +57,18 @@ log or the policy. It sends one JSON request and gets one JSON response.
 1. The transport identity must map to a principal. There is no default.
 2. The request must parse and validate.
 3. The request id must be new.
-4. A protected resource is refused, whoever asks.
-5. One of the principal's roles must name the action.
-6. A read of the host as a whole needs nothing more.
-7. A create needs an id the ownership record does not hold *and* the NAS
+4. The action must fit the kind of resource named (checked at validation
+   and again by the policy).
+5. A protected resource is refused, whoever asks.
+6. One of the principal's roles must name the action.
+7. A read of the host as a whole needs nothing more.
+8. A create needs an id the ownership record does not hold *and* the NAS
    does not have, so an unmanaged resource is never adopted by creating
    over it.
-8. Anything else needs a managed resource owned by the principal. An
-   administrator acting on another principal's resource needs a verified
-   short-lived owner grant; nobody else may do so at all.
+9. Anything else needs a managed resource owned by the principal, whose
+   record entry matches the resource exactly. An administrator acting on
+   another principal's resource needs a verified short-lived owner grant;
+   nobody else may do so at all.
 
 The first rule that refuses is reported with a stable code (`invalid_request`,
 `unknown_principal`, `role_insufficient`, `unmanaged`, `foreign_resource`,
@@ -84,6 +88,184 @@ The chain makes editing evident. It does not make it impossible: whoever can
 rewrite the whole file can rewrite the whole chain. The log therefore belongs
 to the guard's account alone, and the latest hash is worth copying somewhere
 the guard cannot write.
+
+## Trust boundaries
+
+There are three parties, and the guard trusts each for one thing only.
+
+| Party | Trusted for | Never trusted for |
+|---|---|---|
+| The operator (the NAS owner) | the identity map, the role matrix, the protected list, the guard's NAS account, the `authorized_keys` lines | nothing is checked against the operator; the operator's files are the policy |
+| The transport (sshd running a forced command) | saying which operator-written key line connected | anything the client typed: `SSH_ORIGINAL_COMMAND`, arguments, environment |
+| The requester (a worker, an agent, a CLI or MCP client) | nothing; it is the party the guard exists to bound | who it is, who owns what, what it may do |
+
+The lines between them:
+
+- **Requester → guard.** One JSON request in, one JSON response out, over
+  the forced command's standard input and output. The requester holds no NAS
+  credentials, no ownership record, no audit log and no policy. There is no
+  network listener.
+- **Guard → NAS.** The guard alone holds the UGOS session, under an account
+  made for it. No agent holds an administrator or root credential, and no
+  agent reaches the Docker socket; the guard does not expose one either.
+- **Guard → its own state.** A directory of the guard's account that nothing
+  else can write (see [State directory](#state-directory)).
+
+### Where the caller's identity comes from
+
+The operator gives each key its own line in the guard account's
+`authorized_keys`:
+
+```text
+command="ugos-guard serve --identity worker-1",restrict ssh-ed25519 AAAA... worker-1
+```
+
+sshd runs exactly that command for that key, whatever the client asked to run,
+so the `--identity` argument is the operator's statement of which key
+connected. The guard takes the identity from its own command line and from
+nowhere else. `SSH_ORIGINAL_COMMAND` holds what the client typed and is never
+an identity; nor are `USER`, `LOGNAME` or any field of the request.
+
+The identity is then looked up, exactly (no case folding, no trimming, no
+prefix), in the operator's identity map:
+
+```json
+{
+  "principals": {
+    "worker-1": { "id": "worker-1", "roles": ["dev_operator"] },
+    "owner-laptop": { "id": "owner", "roles": ["administrator"] }
+  }
+}
+```
+
+The map is refused at load, not patched up, when:
+
+- an identity breaks the canonical id rules, or is a catch-all name such as
+  `default`, `any`, `all`, `anonymous`, `root` (any case); `*` cannot be
+  written at all;
+- two identities differ only in case;
+- one principal id appears under two identities;
+- a principal holds no role, or has a reserved id;
+- more than one principal holds `administrator`;
+- the file has any field it does not know.
+
+There is no default principal: an identity the map does not name is refused
+as `unknown_principal`.
+
+### What UGOS itself can enforce
+
+The UGOS API was read for anything the guard could lean on instead of its
+own record (`docs/api-users.md`, `docs/api-auth.md`, `docs/api-system.md`):
+
+- **Accounts have one of two roles**, `admin` or `users`. Standard accounts
+  are answered `1008` on calls that change accounts.
+- **Rights are per shared folder** (`user/permission/{uid}`,
+  `group/permission/{gid}`: none, read, write) and, for domain users, per
+  app (`user/authorized/{uid}`, not wired).
+- **There is no per-resource authorization.** Nothing in the API records
+  who created a VM or a Compose project, and nothing lets one account act on
+  some VMs and not others. A name, a description or a Compose label can be
+  set by anyone with the web UI and proves nothing.
+
+So UGOS can say *which account* a session belongs to, and the guard checks
+that. It cannot say *which principal may touch which resource*; the guard
+decides that from its own record.
+
+| Check | Enforced today | Proposed |
+|---|---|---|
+| The session is the configured account | the guard, at start-up: `user/current/user` must name the configured login, uid and role, and the account must not be disabled or expired (`NasAccountExpectation::check`) | unchanged |
+| Who the caller is | the guard, from the forced command's argument | unchanged; a signed per-request token is not needed while SSH carries the key |
+| Who owns a resource | the guard's ownership record | unchanged unless UGOS gains per-resource ownership |
+| Which shares the guard's account may reach | UGOS share permissions on the guard's account | the operator grants that account no share it does not need |
+| Whether the guard's account may use the VM and Docker apps | UGOS (an `admin` account today) | a standard account, if UGOS lets one drive those apps; not yet verified |
+
+A guard account that is `admin` can, through the UGOS web API, do anything
+the web UI can. That is why the account's password lives with the guard
+alone and why the guard's action list is closed.
+
+## Role matrix
+
+| Role | May |
+|---|---|
+| `observer` | `inventory.list`, `diagnostics.run`, `telemetry.snapshot`, `compose.status` |
+| `dev_operator` | the observer's actions, plus `vm.create`, `vm.start`, `vm.stop`, `vm.retire`, `compose.create`, `compose.start`, `compose.stop`, `compose.restart`, `compose.remove` |
+| `resource_manager` | the dev operator's actions, plus `vm.snapshot`, `vm.revert` |
+| `administrator` | the resource manager's actions; held by the owner alone |
+
+Every action except the host-wide reads acts on resources the principal
+owns. The administrator's actions on a resource it does not own need a
+short-lived owner grant, and no role may touch a protected resource.
+
+Each action applies to exactly one resource kind (`vm.*` to `vm`,
+`compose.*` to `compose_project`, the reads to `host`), so granting an action
+grants one operation on one kind. A request naming an action and a resource
+of another kind is refused before the role matrix is consulted.
+
+The operator may replace the built-in matrix with a file of the same shape:
+
+```json
+{ "roles": { "observer": ["inventory.list"], "dev_operator": ["inventory.list", "vm.create", "vm.start", "vm.stop", "vm.retire"] } }
+```
+
+The file is refused at load when it names an action the guard does not know
+(a typo would otherwise silently grant nothing), uses a wildcard, lists an
+action twice for one role, names an unknown role or field, or gives the
+observer anything that changes state. A role the file leaves out may do
+nothing.
+
+## State directory
+
+The ownership record (`ownership.json`), the audit log (`audit.jsonl`), the
+lock file (`guard.lock`) and any nonce store live in one directory of the
+guard's own account.
+
+- The path is made canonical once, at start-up. Files are addressed by a
+  single plain name inside it; a separator or `..` is refused.
+- The directory and its files must not be symbolic links, must belong to the
+  account the guard runs as, and must not be writable by group or others.
+  Files are checked again after the lock is taken. The guard refuses to run
+  as root, where the ownership check would prove nothing.
+- Files the guard writes are created readable by its account alone.
+- An exclusive lock on `guard.lock` is held for the whole of one request, so
+  two requests, from one process or two, never decide against the same
+  record at once. A second request waits, or with `try_load` is refused.
+
+The owner and mode checks are Unix-only; elsewhere only the link check
+applies. They are a second line: the first is that nothing but the guard's
+account can write to the directory.
+
+## Threats considered
+
+| Threat | Answer | Tested in |
+|---|---|---|
+| A request names a principal, an owner or a role | unknown fields are refused everywhere, including inside `resource` and `params` | `tests/negative.rs` |
+| A second spelling of an id: case, look-alike, encoded, traversal | ids are checked once and never normalised; case variants are other resources | `tests/negative.rs` |
+| An action aimed at another kind of resource | refused at validation and again in the policy | `tests/negative.rs` |
+| A hand-edited record entry under the wrong key | refused as `conflict` | `tests/negative.rs` |
+| A client-chosen identity (`SSH_ORIGINAL_COMMAND`, environment) | not an identity source; only the forced command's argument is | documented; the binary reads its own argument |
+| A catch-all or duplicate identity in the map | refused at load | `tests/identity.rs` |
+| A typo or wildcard in the role matrix | refused at load | `tests/policy_config.rs` |
+| Observer creates, dev operator reverts, anyone acts on a foreign resource | `role_insufficient` / `foreign_resource` | `tests/negative.rs` |
+| The administrator acts on a foreign resource without a grant | `grant_required` | `tests/negative.rs` |
+| Any role, with or without a grant, touches a protected resource | `protected_resource`, first | `tests/negative.rs` |
+| A request is replayed, also after a restart | `replay`, rebuilt from the receipt chain | `tests/state_dir.rs` |
+| Two requests race the same record | the state lock serialises them; the second sees the first's create | `tests/state_dir.rs` |
+| A state file swapped for a link, or made writable by others | refused | `tests/state_dir.rs` |
+| The guard signed in as another account, or a disabled or expired one | refused at start-up | `tests/identity.rs` |
+| A refusal leaves no trace | every refusal writes exactly one refused receipt | `tests/negative.rs` |
+| Whoever controls the guard's account | out of scope: that account is the boundary. Copy the latest receipt hash somewhere it cannot write. | — |
+
+## Before any live use
+
+Everything above is proven offline, against a fake backend. Before the guard
+runs against a real NAS:
+
+- an **independent security review** of the guard, its configuration and its
+  deployment is required, by someone who did not write it;
+- the operator creates the guard's account, its identity map, its policy and
+  its state directory, deliberately and separately;
+- no agent is given root, an administrator password or the Docker socket,
+  and the guard is not given a network listener.
 
 ## Not yet in place
 

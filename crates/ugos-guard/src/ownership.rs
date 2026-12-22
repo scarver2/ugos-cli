@@ -145,7 +145,16 @@ impl OwnershipFile {
         let text = serde_json::to_string_pretty(ownership)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         {
-            let mut file = fs::File::create(&tmp)?;
+            let mut options = fs::OpenOptions::new();
+            let _ = options.write(true).create(true).truncate(true);
+            // Readable by the guard's account alone, whatever the umask, so
+            // the state directory check keeps passing after a save.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let _ = options.mode(0o600);
+            }
+            let mut file = options.open(&tmp)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
         }
