@@ -240,9 +240,11 @@ blocks a save. Preserve it for reconciliation before resuming.
   two requests, from one process or two, never decide against the same
   record at once. A second request waits, or with `try_load` is refused.
 
-The owner and mode checks are Unix-only; elsewhere only the link check
-applies. They are a second line: the first is that nothing but the guard's
-account can write to the directory.
+Persistent guard state requires a Unix host. Opening it fails on other
+platforms because the guard cannot verify ownership, file identity and
+safe cleanup of an interrupted write there. Only the guard account should
+have write access. This restriction applies to the guard host, leaving
+remote CLI and MCP clients independent of its operating system.
 
 ## Threats considered
 

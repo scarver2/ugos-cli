@@ -1,6 +1,7 @@
 //! The state directory: links, ownership and modes, the lock, and replay
 //! across a restart.
 
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;

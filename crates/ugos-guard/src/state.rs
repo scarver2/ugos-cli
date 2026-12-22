@@ -107,8 +107,15 @@ impl StateDir {
     ///
     /// Returns a [`StateError`] when the path is a link, not a directory, not
     /// the guard account's own, writable by others, or when the guard runs as
-    /// root.
+    /// root. Non-Unix systems lack the required file identity checks.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StateError> {
+        if !cfg!(unix) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "persistent guard state requires Unix ownership and file identity checks",
+            )
+            .into());
+        }
         let given = path.as_ref();
         let meta = fs::symlink_metadata(given)?;
         if meta.file_type().is_symlink() {
