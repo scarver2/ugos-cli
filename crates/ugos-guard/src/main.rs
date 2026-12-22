@@ -376,8 +376,9 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
             EXIT_BROKEN,
         );
     };
-    let pending_vms: Vec<_> = ownership.managed.values()
-        .filter(|m| m.resource.kind == ugos_guard::ResourceKind::Vm && m.backend_id.is_none())
+    let pending = |kind| {
+        ownership.managed.values()
+        .filter(|m| m.resource.kind == kind && m.backend_id.is_none())
         .map(|m| {
             let has_intent = receipts.iter().any(|r| {
                 r.entry.phase == ugos_guard::audit::Phase::Intent
@@ -385,8 +386,11 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
                     && r.entry.resource == m.resource.to_string()
             });
             json!({"resource": m.resource, "request_id": m.created_by_request, "has_intent": has_intent})
-        }).collect();
-    let code = if unfinished.is_empty() && pending_vms.is_empty() {
+        }).collect::<Vec<_>>()
+    };
+    let pending_vms = pending(ugos_guard::ResourceKind::Vm);
+    let pending_projects = pending(ugos_guard::ResourceKind::ComposeProject);
+    let code = if unfinished.is_empty() && pending_vms.is_empty() && pending_projects.is_empty() {
         0
     } else {
         EXIT_UNFINISHED
@@ -398,6 +402,7 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
             "head": log.receipts().last().map(|r| r.hash.clone()),
             "unfinished": unfinished,
             "pending_vms": pending_vms,
+            "pending_projects": pending_projects,
         }),
         code,
     )

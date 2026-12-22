@@ -87,7 +87,7 @@ There is no passthrough action, no raw API path and no free-form flag list.
 `inventory.list` is answered from the guard's ownership record alone: it lists
 the caller's own managed resources of that kind (`id`, `template`,
 `created_at`) and never consults the NAS, so an unmanaged resource cannot
-appear in it. Pending VM reservations are excluded. The results of the other actions are described with the areas
+appear in it. Pending VM and Compose reservations are excluded. The results of the other actions are described with the areas
 that implement them.
 
 ### Front-end mapping
@@ -191,10 +191,10 @@ directory:
 | `hash` | SHA-256 over `seq`, the entry and `prev`. |
 
 `ugos-guard verify-audit --config <path>` checks the chain and lists intents
-without an outcome. It also lists unresolved VM reservations under
-`pending_vms`, including the request ID and whether the verified chain
-contains a matching intent. Exit 3 means either list needs attention.
-Exit 0 means both lists are empty and the chain is sound. Exit 1 indicates
+without an outcome. It also lists unresolved reservations under
+`pending_vms` and `pending_projects`, including the request ID and whether the verified chain
+contains a matching intent. Exit 3 means a list needs attention.
+Exit 0 means all lists are empty and the chain is sound. Exit 1 indicates
 a verification or output error. Follow [VM recovery](guard-vm.md) and
 never adopt or delete a VM by display name. A guard whose chain does not verify refuses every request rather than
 extend it.
