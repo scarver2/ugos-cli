@@ -1,6 +1,7 @@
 //! Command-line argument definitions.
 
 mod fileserver;
+mod guard;
 mod hw;
 mod logcenter;
 mod net;
@@ -13,6 +14,7 @@ mod versions;
 pub use self::fileserver::{
     ApplyArgs, DiscoveryArgs, RsyncAction, RsyncArgs, ServiceAction, SmbAction, StopArgs,
 };
+pub use self::guard::{GuardAction, GuardArgs, GuardComposeAction, GuardKind, GuardVmAction};
 pub use self::hw::{
     BuzzerAction, CpuAction, CpuMode, FanAction, FanMode, GpuAction, GpuModeArg, HwAction,
     LangAction, LedAction, OnOff, PowerAction, PowerSetArgs, ScheduleAction, ScreenAction,
@@ -320,6 +322,13 @@ pub enum Resource {
     /// Needs no NAS connection. Without an option it shows where the skill is
     /// and what would happen.
     Skill(SkillArgs),
+    /// Guarded operations, decided and performed by `ugos-guard`.
+    ///
+    /// Holds no NAS credentials: the request goes to the guard through the
+    /// command in `UGOS_GUARD_COMMAND`, and the guard decides who is asking
+    /// from that transport. A refusal exits with status 3, a failed action
+    /// with 4.
+    Guard(GuardArgs),
 }
 
 /// Manage the certificates shown in Control Panel > Security.

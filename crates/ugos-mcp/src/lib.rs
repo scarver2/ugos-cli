@@ -20,6 +20,7 @@ use rmcp::{
     model::{Implementation, ServerCapabilities, ServerConfig},
     schemars, tool, tool_handler, tool_router,
 };
+pub mod guard;
 mod manage;
 mod nas;
 mod nas_access;
