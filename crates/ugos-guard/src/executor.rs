@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::action::ActionClass;
 use crate::audit::{AuditLog, Entry, Phase};
 use crate::backend::{Backend, Context, Done};
+use crate::grant::{GrantRecord, GrantUse};
 use crate::ownership::{Managed, Ownership, OwnershipFile};
 use crate::policy::{Allowance, Policy};
 use crate::principal::{IdentityMap, Principal, TransportIdentity};
@@ -55,15 +56,25 @@ pub struct Response {
 /// Verifies a short-lived owner grant presented with a request.
 ///
 /// The default refuses every grant, so nothing that needs one passes until a
-/// real verifier is configured.
+/// real verifier, such as [`crate::grant::Ed25519Grants`], is configured.
 pub trait GrantVerifier {
-    /// Check `grant` for exactly `request` by `principal`.
+    /// Check `grant` for exactly `request` by `principal` at `now`, seconds
+    /// since the Unix epoch, and spend it.
+    ///
+    /// A verifier that returns `Ok` must already have recorded the grant as
+    /// used, durably, so a crash after this call cannot allow it twice.
     ///
     /// # Errors
     ///
     /// Refuses with [`RefusalCode::GrantRequired`] (or [`RefusalCode::Replay`])
     /// when the grant does not verify.
-    fn verify(&mut self, grant: &str, request: &Request, principal: &str) -> Result<(), Refusal>;
+    fn verify(
+        &mut self,
+        grant: &str,
+        request: &Request,
+        principal: &str,
+        now: u64,
+    ) -> Result<GrantUse, Refusal>;
 }
 
 /// The verifier that accepts nothing.
@@ -71,7 +82,7 @@ pub trait GrantVerifier {
 pub struct NoGrants;
 
 impl GrantVerifier for NoGrants {
-    fn verify(&mut self, _: &str, _: &Request, _: &str) -> Result<(), Refusal> {
+    fn verify(&mut self, _: &str, _: &Request, _: &str, _: u64) -> Result<GrantUse, Refusal> {
         Err(Refusal::new(
             RefusalCode::GrantRequired,
             "no grant verifier is configured",
@@ -151,6 +162,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             phase: Phase::Refused,
             ok: false,
             refusal: None,
+            grant: None,
         };
         let principal = match self.identities.resolve(identity) {
             Ok(p) => p,
@@ -174,9 +186,19 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             Err(r) => return Err(self.refuse(base, r)),
         };
         if allowance == Allowance::NeedsGrant {
-            let grant = request.grant.clone().unwrap_or_default();
-            if let Err(r) = self.grants.verify(&grant, &request, principal.id.as_str()) {
-                return Err(self.refuse(base, r));
+            // The receipt names the grant by its hash only; the token itself
+            // is never written anywhere.
+            let token = request.grant.clone().unwrap_or_default();
+            let now = (self.now)();
+            match self
+                .grants
+                .verify(&token, &request, principal.id.as_str(), now)
+            {
+                Ok(used) => base.grant = Some(GrantRecord::new(&token, Some(used))),
+                Err(r) => {
+                    base.grant = Some(GrantRecord::new(&token, None));
+                    return Err(self.refuse(base, r));
+                }
             }
         }
         if request.op.class() == ActionClass::Create {

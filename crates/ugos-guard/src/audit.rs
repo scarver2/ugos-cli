@@ -58,6 +58,10 @@ pub struct Entry {
     /// The refusal, when there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
+    /// The owner grant decision, when the request needed one. Left out of
+    /// the JSON when absent, so receipts without one hash as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<crate::grant::GrantRecord>,
 }
 
 /// A chained receipt, one JSON line in the log.

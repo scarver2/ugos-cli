@@ -2488,12 +2488,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ugos-grant"
+version = "0.29.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "clap",
+ "hex",
+ "ring",
+ "serde_json",
+ "ugos-guard",
+]
+
+[[package]]
 name = "ugos-guard"
 version = "0.29.0"
 dependencies = [
+ "base64",
  "clap",
  "getrandom 0.4.3",
  "hex",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

@@ -1,0 +1,28 @@
+[package]
+name = "ugos-grant"
+description = "Owner-side tool that mints short-lived grants for ugos-guard on an owner-controlled machine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["ugreen", "nas", "ugos", "grant", "ed25519"]
+categories = ["authentication", "command-line-utilities"]
+readme = "README.md"
+# Built from source on the owner's own machine only. It is not shipped with
+# the guard, the CLI or the MCP server, so no host that runs those has a way
+# to sign a grant.
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+hex.workspace = true
+ring.workspace = true
+serde_json.workspace = true
+ugos-guard = { path = "../ugos-guard" }

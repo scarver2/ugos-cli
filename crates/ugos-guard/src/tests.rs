@@ -415,6 +415,7 @@ fn interrupted_request_is_listed_as_unfinished() {
         phase: Phase::Intent,
         ok: true,
         refusal: None,
+        grant: None,
     };
     let _ = log.append(entry).unwrap();
     assert_eq!(log.unfinished().len(), 1);

@@ -20,11 +20,15 @@ name = "ugos-guard"
 path = "src/main.rs"
 
 [dependencies]
+# Grant tokens are base64url; ring verifies their Ed25519 signatures. The
+# guard never signs: it has no private key and no code that would use one.
+base64.workspace = true
 # The guard binary's command line. The front ends parse their own.
 clap.workspace = true
 # A fresh UUID v4 per request id, from the operating system's generator.
 getrandom.workspace = true
 hex.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
