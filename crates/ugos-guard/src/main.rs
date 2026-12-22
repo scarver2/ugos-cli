@@ -18,7 +18,7 @@
 //! lists requests that were interrupted between intent and outcome. It is for
 //! the operator, run locally.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -32,6 +32,7 @@ use ugos_guard::config::GuardConfig;
 use ugos_guard::executor::{Executor, NoGrants, Outcome, Response, system_now};
 use ugos_guard::nas::backend::ConnectOnUse;
 use ugos_guard::principal::TransportIdentity;
+use ugos_guard::state::{Loaded, StateDir, StateError, StateLock};
 use ugos_guard::{Refusal, RefusalCode, SCHEMA_VERSION};
 
 /// Largest request read from stdin. A real one is a few hundred bytes.
@@ -167,34 +168,40 @@ fn serve_stdio(config: Option<&Path>, identity: Option<&str>) -> ExitCode {
     write_json(&response)
 }
 
-/// Take the exclusive lock on the state directory, creating both if needed.
-///
-/// Kept in one function so a hardened state module can replace it whole.
-/// The lock is advisory and released when the returned file is dropped,
-/// also when the process dies.
-fn lock_state(config: &GuardConfig, wait: Duration) -> std::io::Result<File> {
+/// Open the hardened state directory, creating it private if missing.
+fn open_state(config: &GuardConfig) -> Result<StateDir, StateError> {
     create_private_dir(&config.state_dir)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(config.lock_path())?;
+    StateDir::open(&config.state_dir)
+}
+
+/// Retry `attempt` while another request holds the lock, until `wait` is up.
+fn with_lock_wait<T>(
+    wait: Duration,
+    mut attempt: impl FnMut() -> Result<T, StateError>,
+) -> Result<T, StateError> {
     let deadline = Instant::now() + wait;
     loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+        match attempt() {
+            Err(StateError::Locked) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(fs::TryLockError::WouldBlock) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "the state directory is locked by another request",
-                ));
-            }
-            Err(fs::TryLockError::Error(e)) => return Err(e),
+            other => return other,
         }
     }
+}
+
+/// Take the exclusive state lock and load the record and the chain under it.
+/// The lock is advisory and released when [`Loaded::lock`] is dropped, also
+/// when the process dies.
+fn load_state(config: &GuardConfig, wait: Duration) -> Result<Loaded, StateError> {
+    let dir = open_state(config)?;
+    with_lock_wait(wait, || dir.try_load())
+}
+
+/// Take the exclusive state lock only.
+fn lock_state(config: &GuardConfig, wait: Duration) -> Result<StateLock, StateError> {
+    let dir = open_state(config)?;
+    with_lock_wait(wait, || dir.try_lock())
 }
 
 #[cfg(unix)]
@@ -228,27 +235,36 @@ async fn serve_with<B: Backend>(
     backend: B,
     wait: Duration,
 ) -> Response {
-    let Ok(lock) = lock_state(config, wait) else {
-        return early(
-            RefusalCode::Conflict,
-            "the guard is busy with another request; try again",
-        );
+    let loaded = match load_state(config, wait) {
+        Ok(loaded) => loaded,
+        Err(StateError::Locked) => {
+            return early(
+                RefusalCode::Conflict,
+                "the guard is busy with another request; try again",
+            );
+        }
+        // A damaged record, a broken chain, a link or loose permissions:
+        // nothing is attempted, and the details stay with the operator.
+        Err(_) => {
+            return early(
+                RefusalCode::BackendError,
+                "the guard's state could not be read; nothing was attempted",
+            );
+        }
     };
-    let unavailable = || {
-        early(
-            RefusalCode::BackendError,
-            "the guard's state could not be read; nothing was attempted",
-        )
-    };
-    let ownership_file = config.ownership_file();
-    let Ok(mut ownership) = ownership_file.load() else {
-        return unavailable();
-    };
+    let Loaded {
+        lock,
+        mut ownership,
+        ownership_file,
+        audit,
+    } = loaded;
     // The configuration is the operator's list; the record never adds to it.
     ownership.protected = config.protected.iter().cloned().collect();
-    // A chain that does not verify is never extended.
-    let Ok(audit) = AuditLog::open(config.audit_path()) else {
-        return unavailable();
+    let Ok(identity) = TransportIdentity::parse(identity) else {
+        return early(
+            RefusalCode::UnknownPrincipal,
+            "the transport identity is not mapped to any principal",
+        );
     };
     let mut executor = Executor {
         identities: config.identities.clone(),
@@ -260,9 +276,7 @@ async fn serve_with<B: Backend>(
         grants: NoGrants,
         now: system_now,
     };
-    let response = executor
-        .handle(&TransportIdentity(identity.to_owned()), input)
-        .await;
+    let response = executor.handle(&identity, input).await;
     drop(lock);
     response
 }

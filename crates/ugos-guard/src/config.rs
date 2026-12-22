@@ -378,7 +378,11 @@ mod tests {
         }
         let mut config = example();
         config["identities"]["principals"][" spaced"] = json!({"id": "w", "roles": ["observer"]});
-        assert!(matches!(parse(&config), Err(ConfigError::Invalid(_))));
+        // The identity map checks itself while it is read.
+        assert!(matches!(
+            parse(&config),
+            Err(ConfigError::Invalid(_) | ConfigError::Parse { .. })
+        ));
     }
 
     #[cfg(unix)]
