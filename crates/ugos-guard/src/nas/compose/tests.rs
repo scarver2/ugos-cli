@@ -881,6 +881,7 @@ fn crash_between_intent_and_outcome_is_unfinished_and_never_adopted() {
                 phase: Phase::Intent,
                 ok: true,
                 refusal: None,
+                grant: None,
             })
             .unwrap();
     }

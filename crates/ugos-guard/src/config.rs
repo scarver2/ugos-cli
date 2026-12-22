@@ -160,7 +160,13 @@ pub struct GuardConfig {
     /// The Compose area.
     #[serde(default)]
     pub compose: ComposeConfig,
+    /// Owner grants. Left out, every grant is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<crate::grant::GrantConfig>,
 }
+
+/// Where spent grant nonces are kept, inside the state directory.
+pub const GRANT_NONCE_FILE: &str = "grant-nonces.json";
 
 impl GuardConfig {
     /// Parse a configuration from JSON text.
@@ -196,6 +202,12 @@ impl GuardConfig {
     /// fingerprint, a relative state directory or credentials file, or an
     /// empty transport identity.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(grants) = &self.grants {
+            // The same checks the verifier makes when it starts, so a bad key
+            // or limit fails at load and not at the first grant.
+            let _ = crate::grant::Ed25519Grants::new(grants, self.state_dir.join(GRANT_NONCE_FILE))
+                .map_err(|e| ConfigError::Invalid(format!("grants: {}", e.0)))?;
+        }
         if self.nas.host.trim().is_empty() {
             return Err(ConfigError::Invalid("nas.host is empty".into()));
         }
@@ -352,6 +364,19 @@ mod tests {
         let mut vm = example();
         vm["vm"]["privileged"] = json!(true);
         assert!(matches!(parse(&vm), Err(ConfigError::Parse { .. })));
+    }
+
+    #[test]
+    fn grant_settings_are_checked_at_load() {
+        let mut config = example();
+        config["grants"] = json!({"trusted_keys": [], "max_ttl_secs": 99_999});
+        assert!(matches!(parse(&config), Err(ConfigError::Invalid(_))));
+        config["grants"] = json!({"trusted_keys": [], "unknown": true});
+        assert!(matches!(parse(&config), Err(ConfigError::Parse { .. })));
+        config["grants"] = json!({"trusted_keys": []});
+        assert!(parse(&config).unwrap().grants.is_some());
+        // Left out: no verifier, every grant refused.
+        assert!(parse(&example()).unwrap().grants.is_none());
     }
 
     #[test]

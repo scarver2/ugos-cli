@@ -1,9 +1,17 @@
 # ugos-guard: scoped operations with an enforced boundary
 
 This page describes the contract that `ugos-guard` enforces, its trust
-boundaries and the threats it answers. The parts on the executor process,
-the CLI and MCP front ends, Compose, telemetry and owner grants are filled in
-by the changes that add them.
+boundaries and the threats it answers. The rest lives on its own pages:
+
+| Page | What it covers |
+|---|---|
+| [guard-schema.md](guard-schema.md) | The versioned request, response and refusal schema; the guard binary; the CLI and MCP front ends |
+| [guard-vm.md](guard-vm.md) | Disposable VMs from approved templates |
+| [guard-compose.md](guard-compose.md) | Disposable Compose projects from approved templates |
+| [guard-grants.md](guard-grants.md) | Short-lived owner grants and the owner's mint tool |
+| [guard-ui.md](guard-ui.md) | An optional future dashboard, which is never a boundary |
+| [diagnostics.md](diagnostics.md) | The read-only `doctor` report behind `diagnostics.run` |
+| [telemetry.md](telemetry.md) | The capacity snapshot behind `telemetry.snapshot` |
 
 ## Why a separate boundary
 

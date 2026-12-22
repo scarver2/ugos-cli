@@ -28,8 +28,10 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 use ugos_guard::audit::{AuditLog, read_log, verify_chain};
 use ugos_guard::backend::Backend;
+use ugos_guard::config::GRANT_NONCE_FILE;
 use ugos_guard::config::GuardConfig;
-use ugos_guard::executor::{Executor, NoGrants, Outcome, Response, system_now};
+use ugos_guard::executor::{Executor, GrantVerifier, NoGrants, Outcome, Response, system_now};
+use ugos_guard::grant::Ed25519Grants;
 use ugos_guard::nas::backend::ConnectOnUse;
 use ugos_guard::principal::TransportIdentity;
 use ugos_guard::state::{Loaded, StateDir, StateError, StateLock};
@@ -193,9 +195,25 @@ fn with_lock_wait<T>(
 /// Take the exclusive state lock and load the record and the chain under it.
 /// The lock is advisory and released when [`Loaded::lock`] is dropped, also
 /// when the process dies.
-fn load_state(config: &GuardConfig, wait: Duration) -> Result<Loaded, StateError> {
+fn load_state(config: &GuardConfig, wait: Duration) -> Result<(StateDir, Loaded), StateError> {
     let dir = open_state(config)?;
-    with_lock_wait(wait, || dir.try_load())
+    let loaded = with_lock_wait(wait, || dir.try_load())?;
+    Ok((dir, loaded))
+}
+
+/// The grant verifier the configuration asks for, keeping its nonces in the
+/// checked state directory. Without a `grants` section every grant is refused.
+fn grant_verifier(
+    config: &GuardConfig,
+    dir: &StateDir,
+) -> Result<Box<dyn GrantVerifier + Send>, StateError> {
+    let Some(grants) = &config.grants else {
+        return Ok(Box::new(NoGrants));
+    };
+    let nonces = dir.file(GRANT_NONCE_FILE)?;
+    Ed25519Grants::new(grants, nonces)
+        .map(|v| Box::new(v) as Box<dyn GrantVerifier + Send>)
+        .map_err(|e| StateError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e.0)))
 }
 
 /// Take the exclusive state lock only.
@@ -235,8 +253,8 @@ async fn serve_with<B: Backend>(
     backend: B,
     wait: Duration,
 ) -> Response {
-    let loaded = match load_state(config, wait) {
-        Ok(loaded) => loaded,
+    let (dir, loaded) = match load_state(config, wait) {
+        Ok(state) => state,
         Err(StateError::Locked) => {
             return early(
                 RefusalCode::Conflict,
@@ -260,6 +278,12 @@ async fn serve_with<B: Backend>(
     } = loaded;
     // The configuration is the operator's list; the record never adds to it.
     ownership.protected = config.protected.iter().cloned().collect();
+    let Ok(grants) = grant_verifier(config, &dir) else {
+        return early(
+            RefusalCode::BackendError,
+            "the guard's state could not be read; nothing was attempted",
+        );
+    };
     let Ok(identity) = TransportIdentity::parse(identity) else {
         return early(
             RefusalCode::UnknownPrincipal,
@@ -273,7 +297,7 @@ async fn serve_with<B: Backend>(
         ownership_file: Some(ownership_file),
         audit,
         backend,
-        grants: NoGrants,
+        grants,
         now: system_now,
     };
     let response = executor.handle(&identity, input).await;

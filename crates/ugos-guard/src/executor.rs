@@ -77,6 +77,18 @@ pub trait GrantVerifier {
     ) -> Result<GrantUse, Refusal>;
 }
 
+impl<G: GrantVerifier + ?Sized> GrantVerifier for Box<G> {
+    fn verify(
+        &mut self,
+        grant: &str,
+        request: &Request,
+        principal: &str,
+        now: u64,
+    ) -> Result<GrantUse, Refusal> {
+        (**self).verify(grant, request, principal, now)
+    }
+}
+
 /// The verifier that accepts nothing.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoGrants;
