@@ -203,6 +203,17 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         };
         let class = request.op.class();
 
+        // A create is written down before the NAS is asked, so a crash or a
+        // failed save after the NAS made the resource can never leave it on
+        // the NAS with no owner on record. The reservation has no backend id
+        // until the create succeeds; it lives on disk only, so quota checks
+        // in the backend do not count the new resource twice.
+        if class == ActionClass::Create
+            && let Err(r) = self.save_reservation(&request, &principal.id)
+        {
+            return self.refuse(base, r);
+        }
+
         let intent = Entry {
             phase: Phase::Intent,
             ok: true,
@@ -240,6 +251,16 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             Ok(done.result)
         });
 
+        if result.is_err()
+            && class == ActionClass::Create
+            && let Some(file) = &self.ownership_file
+        {
+            // Drop the reservation again. Should this fail, the reservation
+            // stays: an owned record with no backend id, for the operator to
+            // reconcile, which is the safe way to be wrong.
+            let _ = file.save(&self.ownership);
+        }
+
         let (outcome, ok, refusal) = match result {
             Ok(value) => (Outcome::Ok { result: value }, true, None),
             Err(r) => (Outcome::Failed { refusal: r.clone() }, false, Some(r)),
@@ -260,6 +281,45 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         }
     }
 
+    fn new_record(
+        &self,
+        request: &Request,
+        owner: crate::principal::PrincipalId,
+        backend_id: Option<String>,
+    ) -> Managed {
+        let template = match &request.op {
+            crate::action::Action::VmCreate(p) => Some(p.template.clone()),
+            crate::action::Action::ComposeCreate(p) => Some(p.template.clone()),
+            _ => None,
+        };
+        Managed {
+            resource: request.resource.clone(),
+            owner,
+            backend_id,
+            template,
+            created_at: (self.now)(),
+            created_by_request: request.request_id.clone(),
+        }
+    }
+
+    fn save_reservation(
+        &self,
+        request: &Request,
+        owner: &crate::principal::PrincipalId,
+    ) -> Result<(), Refusal> {
+        let Some(file) = &self.ownership_file else {
+            return Ok(());
+        };
+        let mut reserved = self.ownership.clone();
+        reserved.insert(self.new_record(request, owner.clone(), None))?;
+        file.save(&reserved).map_err(|e| {
+            Refusal::new(
+                RefusalCode::BackendError,
+                format!("the ownership record could not be saved, so nothing was created: {e}"),
+            )
+        })
+    }
+
     fn apply_ownership(
         &mut self,
         request: &Request,
@@ -273,19 +333,8 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             crate::action::Action::VmRetire | crate::action::Action::ComposeRemove
         );
         let changed = if class == ActionClass::Create {
-            let template = match &request.op {
-                crate::action::Action::VmCreate(p) => Some(p.template.clone()),
-                crate::action::Action::ComposeCreate(p) => Some(p.template.clone()),
-                _ => None,
-            };
-            self.ownership.insert(Managed {
-                resource: request.resource.clone(),
-                owner,
-                backend_id: done.backend_id.clone(),
-                template,
-                created_at: (self.now)(),
-                created_by_request: request.request_id.clone(),
-            })?;
+            let record = self.new_record(request, owner, done.backend_id.clone());
+            self.ownership.insert(record)?;
             true
         } else if removes && managed.is_some() {
             let _ = self.ownership.remove(&request.resource);

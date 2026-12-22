@@ -429,3 +429,55 @@ fn damaged_ownership_record_is_not_treated_as_empty() {
     assert!(OwnershipFile::new(&path).load().is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn create_is_on_record_before_the_nas_is_asked() {
+    struct Peek {
+        path: std::path::PathBuf,
+        seen: Mutex<Option<bool>>,
+    }
+    impl Backend for Peek {
+        async fn exists(&self, _: &ResourceRef) -> Result<bool, crate::Refusal> {
+            Ok(false)
+        }
+        async fn execute(&self, ctx: Context<'_>) -> Result<Done, crate::Refusal> {
+            let on_disk = OwnershipFile::new(&self.path).load().unwrap();
+            *self.seen.lock().unwrap() = Some(on_disk.get(&ctx.request.resource).is_some());
+            // The in-memory view handed over does not hold the reservation.
+            assert!(ctx.ownership.get(&ctx.request.resource).is_none());
+            Err(crate::Refusal::new(
+                RefusalCode::BackendError,
+                "nas said no",
+            ))
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("ugos-guard-reserve-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ownership.json");
+    let base = executor(Fake::default());
+    let mut ex = Executor {
+        identities: base.identities,
+        policy: base.policy,
+        ownership: Ownership::default(),
+        ownership_file: Some(OwnershipFile::new(&path)),
+        audit: AuditLog::in_memory(),
+        backend: Peek {
+            path: path.clone(),
+            seen: Mutex::new(None),
+        },
+        grants: NoGrants,
+        now: || 1_700_000_000,
+    };
+    let body = req(
+        "r1",
+        "vm",
+        "vm-a",
+        json!({"action":"vm.create","params":{"template":"tpl-1"}}),
+    );
+    let r = futures_block(ex.handle(&who("key-a"), &body));
+    assert_eq!(code(&r.outcome), Some(RefusalCode::BackendError));
+    assert_eq!(*ex.backend.seen.lock().unwrap(), Some(true));
+    // The failed create took the reservation back off the record.
+    assert!(OwnershipFile::new(&path).load().unwrap().managed.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
