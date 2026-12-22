@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use serde_json::{Value, json};
 
 use crate::audit::{AuditLog, Phase, verify_chain};
-use crate::backend::{Backend, Context};
+use crate::backend::{Backend, Context, Done};
 use crate::executor::{Executor, NoGrants, Outcome};
 use crate::id::{CanonicalId, ResourceKind, ResourceRef};
 use crate::ownership::{Ownership, OwnershipFile};
@@ -36,7 +36,7 @@ impl Backend for Fake {
             .contains(&resource.to_string()))
     }
 
-    async fn execute(&self, ctx: Context<'_>) -> Result<Value, crate::Refusal> {
+    async fn execute(&self, ctx: Context<'_>) -> Result<Done, crate::Refusal> {
         self.calls.lock().unwrap().push(format!(
             "{} {}",
             ctx.request.op.name(),
@@ -48,7 +48,10 @@ impl Backend for Fake {
                 "nas said no",
             ));
         }
-        Ok(json!({"done": ctx.request.op.name()}))
+        Ok(Done {
+            result: json!({"done": ctx.request.op.name()}),
+            backend_id: Some(format!("nas-{}", ctx.request.resource.id)),
+        })
     }
 }
 

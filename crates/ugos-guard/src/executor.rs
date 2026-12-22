@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::action::ActionClass;
 use crate::audit::{AuditLog, Entry, Phase};
-use crate::backend::{Backend, Context};
+use crate::backend::{Backend, Context, Done};
 use crate::ownership::{Managed, Ownership, OwnershipFile};
 use crate::policy::{Allowance, Policy};
 use crate::principal::{IdentityMap, Principal, TransportIdentity};
@@ -225,12 +225,19 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
                 principal: &principal,
                 request: &request,
                 managed: managed.as_ref(),
+                ownership: &self.ownership,
             })
             .await;
 
-        let result = result.and_then(|value| {
-            self.apply_ownership(&request, class, principal.id.clone(), managed.as_ref())?;
-            Ok(value)
+        let result = result.and_then(|done| {
+            self.apply_ownership(
+                &request,
+                class,
+                principal.id.clone(),
+                managed.as_ref(),
+                &done,
+            )?;
+            Ok(done.result)
         });
 
         let (outcome, ok, refusal) = match result {
@@ -259,6 +266,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         class: ActionClass,
         owner: crate::principal::PrincipalId,
         managed: Option<&Managed>,
+        done: &Done,
     ) -> Result<(), Refusal> {
         let removes = matches!(
             request.op,
@@ -273,6 +281,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             self.ownership.insert(Managed {
                 resource: request.resource.clone(),
                 owner,
+                backend_id: done.backend_id.clone(),
                 template,
                 created_at: (self.now)(),
                 created_by_request: request.request_id.clone(),

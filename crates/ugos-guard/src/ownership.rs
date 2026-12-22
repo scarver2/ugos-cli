@@ -22,6 +22,9 @@ pub struct Managed {
     pub resource: ResourceRef,
     /// Who it belongs to.
     pub owner: PrincipalId,
+    /// The NAS's own id for it, when that differs from the canonical id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_id: Option<String>,
     /// The template it was made from, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<CanonicalId>,

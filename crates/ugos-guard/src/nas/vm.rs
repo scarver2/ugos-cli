@@ -2,10 +2,9 @@
 //! action is refused.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use ugos_client::UgosClient;
 
-use crate::backend::Context;
+use crate::backend::{Context, Done};
 use crate::id::CanonicalId;
 use crate::refusal::{Refusal, RefusalCode};
 
@@ -49,6 +48,6 @@ pub async fn execute(
     _client: &UgosClient,
     _config: &VmConfig,
     _ctx: Context<'_>,
-) -> Result<Value, Refusal> {
+) -> Result<Done, Refusal> {
     Err(unavailable())
 }
