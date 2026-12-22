@@ -1,0 +1,243 @@
+//! Hash-chained audit receipts.
+//!
+//! Every decision, allowed or refused, becomes one receipt. Each receipt
+//! carries the SHA-256 of the one before it, so removing or editing a line
+//! breaks every hash after it and [`verify_chain`] reports where. This makes
+//! tampering evident, not impossible: whoever can rewrite the whole file can
+//! rewrite the whole chain, which is why the file belongs to the guard's own
+//! account and the latest hash is worth copying somewhere the guard cannot
+//! write.
+//!
+//! An allowed action writes two receipts: an `intent` before the NAS is
+//! touched and an `outcome` after. An intent without an outcome means the
+//! guard stopped in between; [`AuditLog::unfinished`] lists those so the
+//! state can be reconciled before anything else runs.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::refusal::Refusal;
+
+/// The hash a chain starts from.
+pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Which step of a request a receipt records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// Refused before anything was attempted.
+    Refused,
+    /// Allowed; the NAS is about to be asked.
+    Intent,
+    /// The NAS answered, successfully or not.
+    Outcome,
+}
+
+/// What a receipt says, before it is chained.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// Seconds since the Unix epoch.
+    pub at: u64,
+    /// The request id, or `-` when the request did not parse far enough.
+    pub request_id: String,
+    /// The principal, or `-` when the identity did not resolve.
+    pub principal: String,
+    /// The action's wire name, or `-`.
+    pub action: String,
+    /// The resource as `kind:id`, or `-`.
+    pub resource: String,
+    /// The step recorded.
+    pub phase: Phase,
+    /// Whether the step succeeded. Always false for [`Phase::Refused`].
+    pub ok: bool,
+    /// The refusal, when there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<Refusal>,
+}
+
+/// A chained receipt, one JSON line in the log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    /// Position in the chain, from 1.
+    pub seq: u64,
+    /// The content.
+    #[serde(flatten)]
+    pub entry: Entry,
+    /// Hash of the previous receipt, or [`GENESIS`].
+    pub prev: String,
+    /// SHA-256 over `seq`, the entry and `prev`.
+    pub hash: String,
+}
+
+fn digest(seq: u64, entry: &Entry, prev: &str) -> String {
+    // serde_json writes struct fields in declaration order, so this is stable.
+    let body = serde_json::to_string(entry).unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(seq.to_be_bytes());
+    h.update(body.as_bytes());
+    h.update(prev.as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// Why a chain did not verify.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("audit chain broken at receipt {seq}: {reason}")]
+pub struct ChainError {
+    /// The first receipt that does not fit.
+    pub seq: u64,
+    /// What is wrong with it.
+    pub reason: String,
+}
+
+/// Check that `receipts` form an unbroken chain from [`GENESIS`].
+///
+/// # Errors
+///
+/// Returns the first receipt whose sequence, previous hash or own hash is wrong.
+pub fn verify_chain(receipts: &[Receipt]) -> Result<(), ChainError> {
+    let mut prev = GENESIS.to_owned();
+    for (i, r) in receipts.iter().enumerate() {
+        let want_seq = i as u64 + 1;
+        let fail = |reason: &str| ChainError {
+            seq: r.seq,
+            reason: reason.to_owned(),
+        };
+        if r.seq != want_seq {
+            return Err(fail("sequence number out of order"));
+        }
+        if r.prev != prev {
+            return Err(fail("previous hash does not match"));
+        }
+        if digest(r.seq, &r.entry, &r.prev) != r.hash {
+            return Err(fail("content does not match its hash"));
+        }
+        prev.clone_from(&r.hash);
+    }
+    Ok(())
+}
+
+/// Read every receipt of a log file.
+///
+/// # Errors
+///
+/// Returns an I/O error, or [`std::io::ErrorKind::InvalidData`] for a line
+/// that is not a receipt.
+pub fn read_log(path: &Path) -> std::io::Result<Vec<Receipt>> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    BufReader::new(file)
+        .lines()
+        .filter(|l| l.as_ref().map_or(true, |l| !l.trim().is_empty()))
+        .map(|line| {
+            serde_json::from_str(&line?)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        })
+        .collect()
+}
+
+/// An append-only receipt chain, in memory or in a file.
+#[derive(Debug)]
+pub struct AuditLog {
+    path: Option<PathBuf>,
+    receipts: Vec<Receipt>,
+}
+
+impl AuditLog {
+    /// A chain kept only in memory, for tests.
+    #[must_use]
+    pub const fn in_memory() -> Self {
+        Self {
+            path: None,
+            receipts: Vec::new(),
+        }
+    }
+
+    /// Open the chain at `path`, verifying what is already there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error, or [`std::io::ErrorKind::InvalidData`] when the
+    /// existing chain does not verify. A broken chain is never extended.
+    pub fn open(path: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let path = path.into();
+        let receipts = read_log(&path)?;
+        verify_chain(&receipts)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(Self {
+            path: Some(path),
+            receipts,
+        })
+    }
+
+    /// Chain `entry` and write it. The line is synced before this returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the write; the receipt is then not kept.
+    pub fn append(&mut self, entry: Entry) -> std::io::Result<Receipt> {
+        let seq = self.receipts.len() as u64 + 1;
+        let prev = self
+            .receipts
+            .last()
+            .map_or_else(|| GENESIS.to_owned(), |r| r.hash.clone());
+        let hash = digest(seq, &entry, &prev);
+        let receipt = Receipt {
+            seq,
+            entry,
+            prev,
+            hash,
+        };
+        if let Some(path) = &self.path {
+            let mut line = serde_json::to_string(&receipt)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            line.push('\n');
+            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+            file.write_all(line.as_bytes())?;
+            file.sync_all()?;
+        }
+        self.receipts.push(receipt.clone());
+        Ok(receipt)
+    }
+
+    /// Every receipt so far.
+    #[must_use]
+    pub fn receipts(&self) -> &[Receipt] {
+        &self.receipts
+    }
+
+    /// Whether `request_id` appears in any receipt.
+    #[must_use]
+    pub fn seen(&self, request_id: &str) -> bool {
+        self.receipts
+            .iter()
+            .any(|r| r.entry.request_id == request_id)
+    }
+
+    /// Intents with no outcome after them: requests interrupted in flight.
+    #[must_use]
+    pub fn unfinished(&self) -> Vec<&Receipt> {
+        let finished: BTreeSet<&str> = self
+            .receipts
+            .iter()
+            .filter(|r| r.entry.phase == Phase::Outcome)
+            .map(|r| r.entry.request_id.as_str())
+            .collect();
+        self.receipts
+            .iter()
+            .filter(|r| {
+                r.entry.phase == Phase::Intent && !finished.contains(r.entry.request_id.as_str())
+            })
+            .collect()
+    }
+}
