@@ -744,6 +744,53 @@ fn failed_verified_delete_keeps_custody() {
 }
 
 #[test]
+fn retiring_vm_rejects_every_other_mutation_across_restart() {
+    let mut ex = executor(FakeNas::standard(), config());
+    let _ = ok(&create(&mut ex, "key-a", "lab-1"));
+    ex.backend.nas.with(|s| s.delete_fails = true);
+    let failure = send(&mut ex, "key-a", "lab-1", json!({"action":"vm.retire"}));
+    assert_eq!(code(&failure), Some(RefusalCode::BackendError));
+    for _ in 0..2 {
+        let calls = ex.backend.nas.with(|s| s.calls.len());
+        for op in [
+            json!({"action":"vm.start"}),
+            json!({"action":"vm.stop","params":{}}),
+            json!({"action":"vm.snapshot"}),
+            json!({"action":"vm.revert","params":{"snapshot":"uuid-1_1"}}),
+        ] {
+            assert_eq!(
+                code(&send(&mut ex, "key-a", "lab-1", op)),
+                Some(RefusalCode::Conflict)
+            );
+        }
+        assert_eq!(
+            code(&send(
+                &mut ex,
+                "key-b",
+                "lab-1",
+                json!({"action":"vm.retire"})
+            )),
+            Some(RefusalCode::ForeignResource)
+        );
+        assert_eq!(ex.backend.nas.with(|s| s.calls.len()), calls);
+        ex.ownership =
+            serde_json::from_value(serde_json::to_value(&ex.ownership).unwrap()).unwrap();
+    }
+    assert_eq!(
+        ex.backend.nas.mutations(),
+        ["create guard-lab-1", "delete uuid-1"]
+    );
+    ex.backend.nas.with(|s| s.delete_fails = false);
+    let _ = ok(&send(
+        &mut ex,
+        "key-a",
+        "lab-1",
+        json!({"action":"vm.retire"}),
+    ));
+    assert!(ex.ownership.retiring_vms.is_empty());
+}
+
+#[test]
 fn retire_that_cannot_stop_keeps_the_record() {
     let nas = FakeNas::standard();
     nas.with(|s| s.stop_ignored = true);

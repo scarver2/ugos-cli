@@ -423,7 +423,7 @@ impl UgosClient {
     }
 
     /// Internal GET without retry.
-    async fn do_get<T: DeserializeOwned + Send>(
+    pub(crate) async fn do_get<T: DeserializeOwned + Send>(
         &self,
         path: &str,
         params: &[(&str, &str)],
@@ -906,6 +906,60 @@ mod flow_tests {
             let _ = client.get::<serde_json::Value>("test/barrier").await;
             assert_eq!(mock.ending_with(path).len(), 1);
             assert!(mock.ending_with("ShowLocalVirtualList").is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_mutations_do_not_retry_on_expiry() {
+        let _guard = lock().await;
+        for endpoint in [
+            "PowerOn",
+            "Shutdown",
+            "ForcedShutdown",
+            "DeleteVirtualMachine",
+            "GenerateSnapshot",
+            "RevertSnapshot",
+        ] {
+            let mock = Mock::spawn(Script {
+                requires_otp: false,
+                first_public_key: rsa_pem().to_owned(),
+                second_public_key: SecondKey::Omit,
+                token_id: String::new(),
+                expire_once: true,
+                advance_clock_to: None,
+            });
+            let client = UgosClient::connect_for_test(mock.base_url(), secret_creds())
+                .await
+                .unwrap();
+            let result = match endpoint {
+                "PowerOn" => client.vm_start_by_id("uuid-1", "lab").await,
+                "Shutdown" | "ForcedShutdown" => {
+                    client
+                        .vm_stop_by_id("uuid-1", "lab", endpoint == "ForcedShutdown")
+                        .await
+                }
+                "DeleteVirtualMachine" => client.vm_delete_by_id("uuid-1", "lab").await,
+                "GenerateSnapshot" => client
+                    .snapshot_create_by_id("uuid-1", "lab")
+                    .await
+                    .map(drop),
+                _ => {
+                    client
+                        .snapshot_revert_by_id("uuid-1", "uuid-1_1", true)
+                        .await
+                }
+            };
+            assert!(
+                matches!(result, Err(crate::error::UgosError::LoginExpired)),
+                "{endpoint}"
+            );
+            let _ = client.get::<serde_json::Value>("test/barrier").await;
+            assert_eq!(
+                mock.ending_with(&format!("/v1/kvm/manager/{endpoint}"))
+                    .len(),
+                1
+            );
+            assert_eq!(mock.ending_with("/verify/login").len(), 1);
         }
     }
 

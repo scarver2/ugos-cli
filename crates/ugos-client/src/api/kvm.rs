@@ -370,7 +370,7 @@ impl UgosClient {
     /// Returns an error if the NAS request fails.
     pub async fn vm_start_by_id(&self, uuid: &str, display: &str) -> Result<()> {
         let started: Result<ResultWrapper<String>> = self
-            .get_with_params(
+            .do_get(
                 "kvm/manager/PowerOn",
                 &[("name", uuid), ("virtualMachineDisplayName", display)],
             )
@@ -390,7 +390,7 @@ impl UgosClient {
             "kvm/manager/Shutdown"
         };
         let _: ResultWrapper<String> = self
-            .get_with_params(
+            .do_get(
                 endpoint,
                 &[("name", uuid), ("virtualMachineDisplayName", display)],
             )
@@ -405,7 +405,7 @@ impl UgosClient {
     /// Returns an error if the NAS request fails.
     pub async fn vm_delete_by_id(&self, uuid: &str, display: &str) -> Result<()> {
         let _: ResultWrapper<String> = self
-            .get_with_params(
+            .do_get(
                 "kvm/manager/DeleteVirtualMachine",
                 &[("name", uuid), ("virtualMachineDisplayName", display)],
             )
@@ -432,7 +432,7 @@ impl UgosClient {
     /// Returns an error if the NAS request fails.
     pub async fn snapshot_create_by_id(&self, uuid: &str, display: &str) -> Result<String> {
         let resp: SnapshotCreated = self
-            .get_with_params(
+            .do_get(
                 "kvm/manager/GenerateSnapshot",
                 &[("name", uuid), ("virtualMachineDisplayName", display)],
             )
@@ -452,7 +452,7 @@ impl UgosClient {
         snapshot_first: bool,
     ) -> Result<()> {
         let _: ResultWrapper<String> = self
-            .get_with_params(
+            .do_get(
                 "kvm/manager/RevertSnapshot",
                 &[
                     ("virtualMachineName", uuid),

@@ -166,6 +166,11 @@ what changed. A failure's refusal says what was undone, if anything.
 
 ## Rollback and cleanup
 
+Each VM mutation is dispatched once. A session expiry requires explicit
+reconciliation before a new request because UGOS may have acted. While a
+retirement marker remains, the guard refuses other mutations for that VM.
+Only a fresh, authorized retirement request may reconcile the recorded ID.
+
 - **Create failure.** A read-only preflight failure can release the reservation.
   Once creation may have reached UGOS, the guard keeps the request, owner and
   template with no backend ID. This blocks retry and retirement across restarts.

@@ -174,18 +174,28 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             Err(r) => return Err(self.refuse(base, r)),
         };
         if request.resource.kind == crate::id::ResourceKind::Vm
-            && self
-                .ownership
-                .get(&request.resource)
-                .is_some_and(|m| m.backend_id.is_none())
+            && let Some(record) = self.ownership.get(&request.resource)
         {
-            return Err(self.refuse(
-                base,
-                Refusal::new(
-                    RefusalCode::Conflict,
-                    "VM creation is unresolved; reconcile ownership before acting",
-                ),
-            ));
+            let Some(id) = &record.backend_id else {
+                return Err(self.refuse(
+                    base,
+                    Refusal::new(
+                        RefusalCode::Conflict,
+                        "VM creation is unresolved; reconcile ownership before acting",
+                    ),
+                ));
+            };
+            if self.ownership.retiring_vms.contains(id)
+                && !matches!(request.op, crate::action::Action::VmRetire)
+            {
+                return Err(self.refuse(
+                    base,
+                    Refusal::new(
+                        RefusalCode::Conflict,
+                        "VM retirement is unresolved; only retirement reconciliation is permitted",
+                    ),
+                ));
+            }
         }
         if allowance == Allowance::NeedsGrant {
             let grant = request.grant.clone().unwrap_or_default();
