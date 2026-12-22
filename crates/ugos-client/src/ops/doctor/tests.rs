@@ -247,7 +247,10 @@ fn vm_disks_carry_format_and_volume_and_a_stray_one_is_flagged() {
     let r = evaluate(&good(), NOW);
     assert_eq!(finding(&r, "kvm.vm_disks").status, Status::Pass);
     let d = &r.vms[0].disks[0];
-    assert_eq!((d.format.as_str(), d.volume.as_str()), ("qcow2", "volume1"));
+    assert_eq!(
+        (d.format.as_str(), d.volume.as_deref()),
+        ("qcow2", Some("volume1"))
+    );
     assert_eq!(r.vms[0].boot, "uefi");
 
     let mut o = good();
@@ -256,13 +259,59 @@ fn vm_disks_carry_format_and_volume_and_a_stray_one_is_flagged() {
     let r = evaluate(&o, NOW);
     assert_eq!(finding(&r, "kvm.vm_disks").status, Status::Warn);
     assert_eq!(r.vms[0].disks[0].format, "unknown");
-    assert_eq!(r.vms[0].disks[0].volume, "");
+    assert_eq!(r.vms[0].disks[0].volume.as_deref(), Some(""));
 
     o.vms.clear();
     assert_eq!(
         finding(&evaluate(&o, NOW), "kvm.vm_disks").status,
         Status::NotApplicable
     );
+}
+
+#[test]
+fn missing_identity_and_unknown_ssh_are_inconclusive() {
+    for (model, build) in [("", "1"), ("DXP", " "), ("", "")] {
+        let mut o = good();
+        o.machine = Ok(from(machine_json(model, build, false)));
+        o.terminal.as_mut().unwrap().ssh.enable = 0;
+        let r = evaluate(&o, NOW);
+        for id in [
+            "system.identity",
+            "ssh.service",
+            "ssh.key_permissions",
+            "ssh.access_policy",
+        ] {
+            assert_eq!(finding(&r, id).status, Status::Unknown, "{id}");
+        }
+    }
+}
+
+#[test]
+fn disk_reads_keep_the_reason_for_missing_evidence() {
+    for (miss, status) in [
+        (Miss::Denied, Status::Unavailable),
+        (Miss::AppMissing, Status::Unavailable),
+        (Miss::AppFailing("down".into()), Status::Fail),
+        (Miss::Other("timeout".into()), Status::Unknown),
+    ] {
+        for storage in [true, false] {
+            let mut o = good();
+            if storage {
+                o.kvm_storage = Err(miss.clone());
+            } else {
+                o.vms[0].detail = Err(miss.clone());
+            }
+            let r = evaluate(&o, NOW);
+            let f = finding(&r, "kvm.vm_disks");
+            assert_eq!(f.status, status);
+            if miss == Miss::Denied {
+                assert_eq!(f.missing.as_deref(), Some("an administrator account"));
+            }
+            if storage {
+                assert!(r.vms[0].disks[0].volume.is_none());
+            }
+        }
+    }
 }
 
 #[test]
@@ -303,6 +352,7 @@ fn meta(role: SshPath, mode: u32) -> PathMeta {
         role,
         mode,
         owned_by_account: true,
+        owned_by_root: false,
     }
 }
 
@@ -329,6 +379,12 @@ fn ssh_permission_drift_is_judged_from_metadata() {
 
     let mut foreign = tidy.clone();
     foreign[1].owned_by_account = false;
+    let denied = key_permissions(&foreign, NOW);
+    assert_eq!(denied.status, Status::Fail);
+    assert!(denied.next_step.unwrap().contains("ownership"));
+    foreign[1].owned_by_root = true;
+    assert_eq!(key_permissions(&foreign, NOW).status, Status::Pass);
+    foreign[1].mode = 0o777;
     assert_eq!(key_permissions(&foreign, NOW).status, Status::Fail);
 
     let f = key_permissions(&tidy[..2], NOW);
@@ -432,7 +488,7 @@ mod wire {
         }
     }
 
-    fn routes() -> Vec<Route> {
+    fn routes(overview: Value) -> Vec<Route> {
         vec![
             route(
                 "sysinfo/machine/common",
@@ -444,7 +500,7 @@ mod wire {
                 200,
                 json!({"cores": 4, "memory": 17_179_869_184_i64}),
             ),
-            route("kvm/manager/ShowOverview", 200, overview_json("running")),
+            route("kvm/manager/ShowOverview", 200, overview),
             route(
                 "kvm/storage/ShowLocalStorageList",
                 200,
@@ -475,6 +531,13 @@ mod wire {
 
     #[tokio::test]
     async fn the_report_sends_only_the_listed_reads() {
+        check_reads(1).await;
+        check_reads(33).await;
+    }
+
+    async fn check_reads(count: usize) {
+        let mut overview = overview_json("running");
+        overview["vmList"] = Value::Array(vec![overview["vmList"][0].clone(); count]);
         let _guard = lock().await;
         let mock = Mock::spawn_with(
             Script {
@@ -485,7 +548,7 @@ mod wire {
                 expire_once: false,
                 advance_clock_to: None,
             },
-            routes(),
+            routes(overview),
         );
         let client = UgosClient::connect_for_test(
             mock.base_url(),
@@ -512,11 +575,19 @@ mod wire {
             let endpoint = hit.path.trim_start_matches("/ugreen/v1/");
             assert!(READS.contains(&endpoint), "unlisted request {}", hit.path);
         }
-        // One request per read, and one detail for the one VM.
-        assert_eq!(api.len(), READS.len());
-
+        let checked = count.min(super::super::MAX_VM_DETAILS);
+        assert_eq!(api.len(), READS.len() - 1 + checked);
+        assert_eq!(r.vms.len(), checked);
+        assert_eq!(r.omitted_vms, count - checked);
         assert_eq!(finding(&r, "firmware.validated").status, Status::Pass);
-        assert_eq!(finding(&r, "kvm.vm_disks").status, Status::Pass);
+        assert_eq!(
+            finding(&r, "kvm.vm_disks").status,
+            if checked < count {
+                Status::Unknown
+            } else {
+                Status::Pass
+            }
+        );
         let docker = finding(&r, "docker.engine");
         assert_eq!(docker.status, Status::Unavailable);
         assert_eq!(docker.missing.as_deref(), Some("the Docker app"));

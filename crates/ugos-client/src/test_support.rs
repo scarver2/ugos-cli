@@ -196,6 +196,7 @@ fn serve(
         let Some(request) = read_request(&mut stream) else {
             continue;
         };
+        record(log, &request);
         if script.expire_once && !expired && is_api(&request.path) {
             if let Some(instant) = script.advance_clock_to {
                 totp::force_unix_time(instant);
@@ -206,7 +207,6 @@ fn serve(
                 "",
                 &envelope(1024, "login expired", &serde_json::json!({})),
             );
-            record(log, &request);
             continue;
         }
         let (extra, body) = routes
@@ -217,7 +217,6 @@ fn serve(
                 |route| (String::new(), envelope(route.code, "scripted", &route.data)),
             );
         let _ = write_json(&mut stream, &extra, &body);
-        record(log, &request);
     }
 }
 

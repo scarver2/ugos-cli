@@ -33,6 +33,9 @@ report sends anything else, any other method, or a request body.
 The report leaves out the serial number, the NAS name, the owner, addresses
 and MAC addresses. VM disks appear as metadata only: device, bus, size, the
 format implied by the file name, and which KVM volume holds the file.
+A disk's `volume` is null if storage could not be read and empty if no volume
+matched. The report counts VMs beyond the 32-detail limit in `omitted_vms`.
+An incomplete disk check cannot pass.
 
 ## Reading a finding
 
@@ -157,7 +160,7 @@ owners, `ugos_client::ops::doctor::ssh::key_permissions` judges it:
 
 | Result | When |
 |--------|------|
-| `fail` | group- or other-writable, or owned by someone else: sshd refuses the key |
+| `fail` | group- or other-writable, or owned by neither the account nor root |
 | `warn` | `~/.ssh` or `authorized_keys` readable by others: accepted, but looser than `700`/`600` |
 | `pass` | neither |
 | `unavailable` | a path was not given |
@@ -165,9 +168,11 @@ owners, `ugos_client::ops::doctor::ssh::key_permissions` judges it:
 Collect `stat -c '%a %U'` of the three paths and nothing else: never the key
 files' content, never a listing of the home folder.
 
-**Fix, only for a verified `fail`:** it is a change on the NAS. Agree it with
-the owner, write down the current modes so they can be put back, then set the
-home folder and `~/.ssh` to `700` and `authorized_keys` to `600`. If the modes
+**Fix only a verified failure.** Get owner approval and record the current
+owners and modes for rollback. For incorrect ownership, restore the intended
+account or root as owner. Changing permissions alone cannot fix ownership.
+For unsafe modes, set the home folder and `~/.ssh` to `700` and
+`authorized_keys` to `600`. If the modes
 drift again, report it with the UGOS build rather than adding a monitor.
 
 ## Tailscale and DNS
