@@ -148,18 +148,30 @@ impl NonceStore {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
-    fn save(&self, spent: &Spent) -> std::io::Result<()> {
-        // Backfill intact legacy stores before committing a new spend.
+    /// Preserve evidence of an intact legacy store under the caller's state lock.
+    ///
+    /// # Errors
+    /// Refuses missing or unreadable state and never creates a nonce ledger.
+    pub fn migrate(&self) -> std::io::Result<()> {
+        let _ = self.load()?;
+        self.ensure_record()
+    }
+
+    fn ensure_record(&self) -> std::io::Result<()> {
         let record = self.provisioning_path();
         match fs::symlink_metadata(&record) {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => return Err(std::io::ErrorKind::InvalidData.into()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 fs::File::create_new(&record)?.sync_all()?;
-                sync_parent(&record)?;
             }
             Err(e) => return Err(e),
         }
+        sync_parent(&record)
+    }
+
+    fn save(&self, spent: &Spent) -> std::io::Result<()> {
+        self.ensure_record()?;
         write_atomic(&self.path, &serde_json::to_vec_pretty(spent)?)
     }
 

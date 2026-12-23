@@ -194,8 +194,16 @@ list. Run `ugos-guard --config <config> init-grants` once before serving.
 This also applies to existing pre-grant state. The command keeps ownership
 and receipts intact. It creates `provisioned-grant-nonces.json` (an empty
 presence record) before the marker and ledger. It never overwrites these
-files. Preserve all three. An intact older store gains this record on its
-next ledger write. Loss of both nonce files before that upgrade without a
+files. Preserve all three.
+
+For an existing grant installation, stop admission and back up the complete
+state. Before resuming, even with grants disabled, run
+`ugos-guard --config <config> migrate-grants` and then `verify-audit`.
+Migration takes the state lock, verifies the chain and ownership state,
+requires the existing marker and readable ledger, and records provisioning
+without rewriting any spends. It is safe to repeat. On failure keep admission
+stopped and recover from a consistent backup; never substitute `init-grants`.
+Loss of both nonce files before that upgrade without a
 use receipt, or loss of all independent evidence, cannot be distinguished
 from a fresh installation. Never run initialization after state loss. If state
 is lost or a prior experimental ledger has an incompatible schema, keep

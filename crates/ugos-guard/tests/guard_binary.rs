@@ -84,6 +84,39 @@ fn run(args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
     child.wait_with_output().unwrap()
 }
 
+#[test]
+fn migrate_legacy_spend_before_resuming_admission() {
+    let s = setup("legacy");
+    let command = |name| run(&["--config", s.config.to_str().unwrap(), name], "", &[]);
+    let store = ugos_guard::grant::NonceStore::new(
+        s.dir
+            .join("state")
+            .join(ugos_guard::config::GRANT_NONCE_FILE),
+    );
+    assert!(!command("migrate-grants").status.success());
+    store.initialize().unwrap();
+    store.spend("nonce", "pending", 600, 1).unwrap();
+    fs::remove_file(store.provisioning_path()).unwrap();
+    let before = fs::read(store.path()).unwrap();
+    assert!(command("migrate-grants").status.success());
+    assert!(command("migrate-grants").status.success());
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+    assert!(store.provisioning_path().is_file());
+    fs::remove_file(store.path()).unwrap();
+    fs::remove_file(store.marker_path()).unwrap();
+    assert!(!command("migrate-grants").status.success());
+    assert!(store.initialize().is_err());
+    let out = command("verify-audit");
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["receipts"], 0);
+    assert_eq!(report.get("spends_without_intent"), Some(&Value::Null));
+    for field in ["unfinished", "pending_vms", "pending_projects"] {
+        assert_eq!(report[field], json!([]));
+    }
+}
+
 fn ask(setup: &Setup, identity: &str, request: &Value) -> Value {
     let config = setup.config.to_str().unwrap();
     let out = run(

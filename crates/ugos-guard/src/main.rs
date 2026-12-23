@@ -71,6 +71,8 @@ enum Command {
     InitState,
     /// Provision a fresh replay ledger under the state lock, before first use.
     InitGrants,
+    /// Record prior provisioning without changing an intact legacy ledger.
+    MigrateGrants,
     /// Add a cumulative owner snapshot under the state lock.
     InstallRevocations { snapshot: PathBuf },
     /// Verify the receipt chain and list unfinished intents.
@@ -97,9 +99,18 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some(Command::InitGrants) => update_grants(cli.config.as_deref(), None),
+        Some(Command::InitGrants) => {
+            update_grants(cli.config.as_deref(), |cfg| provision_grants(cfg, None))
+        }
+        Some(Command::MigrateGrants) => update_grants(cli.config.as_deref(), |cfg| {
+            let (dir, _loaded) = load_state(cfg, LOCK_WAIT)?;
+            NonceStore::new(dir.file(GRANT_NONCE_FILE)?).migrate()?;
+            Ok(())
+        }),
         Some(Command::InstallRevocations { snapshot }) => {
-            update_grants(cli.config.as_deref(), Some(&snapshot))
+            update_grants(cli.config.as_deref(), |cfg| {
+                provision_grants(cfg, Some(&snapshot))
+            })
         }
         Some(Command::VerifyAudit) => verify_audit(cli.config.as_deref()),
         None => serve_stdio(cli.config.as_deref(), cli.identity.as_deref()),
@@ -253,11 +264,14 @@ fn load_state(config: &GuardConfig, wait: Duration) -> Result<(StateDir, Loaded)
     Ok((dir, loaded))
 }
 
-fn update_grants(path: Option<&Path>, snapshot: Option<&Path>) -> ExitCode {
+fn update_grants(
+    path: Option<&Path>,
+    update: impl FnOnce(&GuardConfig) -> Result<(), StateError>,
+) -> ExitCode {
     let Some(config) = path.and_then(|p| GuardConfig::load(p).ok()) else {
         return ExitCode::from(2);
     };
-    match provision_grants(&config, snapshot) {
+    match update(&config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "grant state update refused: {e}");
