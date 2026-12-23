@@ -178,6 +178,14 @@ async fn guarded_dispatch_checks_inputs_and_preserves_decisions() {
     assert!(response["error"].is_object() || response["result"]["isError"] == true);
     assert!(!tokio::fs::try_exists(&log).await.unwrap());
 
+    // Direct-mode tools must not be callable by name behind the guard.
+    for action in ["start", "stop", "reboot", "delete", "create", "update"] {
+        let params = json!({"name":format!("ugos_vm_{action}"), "arguments":{"name":"dev-1"}});
+        let response = session.request("tools/call", params).await;
+        assert!(response["error"].is_object() || response["result"]["isError"] == true);
+    }
+    assert!(!tokio::fs::try_exists(&log).await.unwrap());
+
     let cases = [
         ("create", json!({"id": "dev-1", "template": "base"})),
         ("start", json!({"id": "dev-1"})),
@@ -214,4 +222,228 @@ async fn guarded_dispatch_checks_inputs_and_preserves_decisions() {
     }
     session.finish().await;
     tokio::fs::remove_dir_all(dir).await.unwrap();
+}
+
+// The direct client always uses HTTPS and pins the first certificate. Keep both
+// the ephemeral key and TOFU store in a private, disposable home.
+struct Home(std::path::PathBuf);
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn expect_hits(dir: &std::path::Path, expected: Value) {
+    let path = dir.join("hits");
+    let log = tokio::fs::read_to_string(&path).await.unwrap();
+    let actual: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(json!(actual), expected);
+    tokio::fs::remove_file(path).await.unwrap();
+}
+
+async fn start_backend(dir: &std::path::Path) -> (Child, Session) {
+    // Apple's system Python can be linked to LibreSSL without TLS 1.3.
+    let path = std::env::var_os("PATH").unwrap();
+    let python = std::env::split_paths(&path)
+        .map(|dir| dir.join("python3"))
+        .find(|exe| {
+            exe.is_absolute()
+                && exe.is_file()
+                && !(cfg!(target_os = "macos") && exe == std::path::Path::new("/usr/bin/python3"))
+        })
+        .unwrap_or_else(|| "python3".into());
+    let mut backend = Command::new(python)
+        .args([
+            "-I",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kvm_https.py"),
+        ])
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", dir)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(backend.stdout.take().unwrap()).lines();
+    let port = timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut command = binary();
+    let _ = command
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .env("UGOS_HOST", "127.0.0.1")
+        .env("UGOS_PORT", port)
+        .env("UGOS_USER", "fixture")
+        .env("UGOS_PASSWORD", "fixture-secret-password");
+    (backend, Session::start(&mut command).await)
+}
+
+async fn check_refusals(session: &mut Session, dir: &std::path::Path) {
+    let reject = dir.join("reject-login");
+    tokio::fs::write(&reject, b"").await.unwrap();
+    let output = session.call("ugos_vm_delete", json!({"name":"Lab"})).await;
+    assert_eq!(
+        output,
+        "auth failed for 127.0.0.1: incorrect account or password"
+    );
+    tokio::fs::remove_file(reject).await.unwrap();
+    for tool in ["ugos_vm_create", "ugos_vm_update"] {
+        let output = session
+            .call(tool, json!({"spec":{"virtualMachineName":"guest"}}))
+            .await;
+        assert!(output.starts_with("error parsing spec: missing field"));
+    }
+    assert!(!tokio::fs::try_exists(dir.join("hits")).await.unwrap());
+}
+
+#[tokio::test]
+async fn direct_vm_dispatch_over_loopback_https() {
+    use std::os::unix::fs::DirBuilderExt;
+    let path = std::env::temp_dir().join(format!("ugos-kvm-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .unwrap();
+    let home = Home(path);
+    let dir = &home.0;
+    let (mut backend, mut session) = start_backend(dir).await;
+    check_refusals(&mut session, dir).await;
+    let catalog = session.request("tools/list", json!({})).await;
+    let tools = catalog["result"]["tools"].as_array().unwrap();
+    for action in [
+        "list", "show", "start", "stop", "reboot", "create", "update", "delete",
+    ] {
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == format!("ugos_vm_{action}"))
+        );
+    }
+    let list = json!(["GET", "ShowLocalVirtualList", null, null]);
+    let output = session.call("ugos_vm_list", json!({})).await;
+    let guests: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(guests[1]["virName"], "guest");
+    assert_eq!(guests[1]["virDisplayName"], "Lab");
+    assert_eq!(guests[1]["storageName"], "pool");
+    let output = session.call("ugos_storage_list", json!({})).await;
+    let storage: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(storage[0]["availableCapacity"], 3072);
+    assert_eq!(storage[0]["virCount"], 1);
+    let guest = json!({"name":"Lab"});
+    let output = session.call("ugos_vm_show", guest.clone()).await;
+    let spec: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(spec["virtualMachineName"], "guest");
+    assert_eq!(spec["virtualMachineDisplayName"], "Lab");
+    assert_eq!(spec["storageUUID"], "vol");
+    assert_eq!(spec["storageUUID"], storage[0]["uuid"]);
+    expect_hits(
+        dir,
+        json!([
+            list,
+            ["GET", "ShowLocalStorageList", null, null],
+            list,
+            ["GET", "ShowLocalVirtualMachine", ["guest"], null]
+        ]),
+    )
+    .await;
+
+    for action in ["show", "start", "stop", "reboot", "delete"] {
+        let output = session
+            .call(&format!("ugos_vm_{action}"), json!({"name":"Missing"}))
+            .await;
+        assert_eq!(output, "error: VM not found: Missing");
+        expect_hits(dir, json!([list])).await;
+    }
+    for (action, route, force, reply) in [
+        ("start", "PowerOn", false, "Started Lab"),
+        ("stop", "Shutdown", false, "Stopped Lab"),
+        ("stop", "ForcedShutdown", true, "Stopped Lab"),
+        ("reboot", "Reboot", false, "Rebooted Lab"),
+        ("reboot", "ForcedRestart", true, "Rebooted Lab"),
+        ("delete", "DeleteVirtualMachine", false, "Deleted Lab"),
+    ] {
+        let args = if force {
+            json!({"name":"Lab","force":true})
+        } else {
+            guest.clone()
+        };
+        assert_eq!(
+            session.call(&format!("ugos_vm_{action}"), args).await,
+            reply
+        );
+        expect_hits(dir, json!([list, ["GET", route, ["guest"], null]])).await;
+    }
+    check_specs(&mut session, dir, &spec, &list).await;
+    session.finish().await;
+    backend.kill().await.unwrap();
+}
+
+async fn check_specs(session: &mut Session, dir: &std::path::Path, spec: &Value, list: &Value) {
+    for tool in ["ugos_vm_create", "ugos_vm_update"] {
+        let output = session
+            .call(tool, json!({"target":"missing", "spec":spec}))
+            .await;
+        assert!(output.contains("unknown target 'missing'"));
+    }
+    assert!(!tokio::fs::try_exists(dir.join("hits")).await.unwrap());
+    let mut new = spec.clone();
+    new["virtualMachineDisplayName"] = json!("New");
+    new["virtualMachineName"] = json!("");
+    assert_eq!(
+        session.call("ugos_vm_create", json!({"spec":new})).await,
+        "Created VM assigned"
+    );
+    expect_hits(
+        dir,
+        json!([["POST", "CreateVirtualMachine", null, new], list]),
+    )
+    .await;
+    let mut updated = spec.clone();
+    updated["core"]["value"] = json!(4);
+    assert_eq!(
+        session
+            .call("ugos_vm_update", json!({"spec":updated}))
+            .await,
+        "Updated VM Lab"
+    );
+    expect_hits(
+        dir,
+        json!([["POST", "UpdateVirtualMachine", null, updated]]),
+    )
+    .await;
+    tokio::fs::write(dir.join("fail"), b"").await.unwrap();
+    for action in [
+        "list", "show", "start", "stop", "reboot", "delete", "create", "update",
+    ] {
+        let (args, hit) = match action {
+            "create" => (
+                json!({"spec":new}),
+                json!(["POST", "CreateVirtualMachine", null, new]),
+            ),
+            "update" => (
+                json!({"spec":updated}),
+                json!(["POST", "UpdateVirtualMachine", null, updated]),
+            ),
+            "list" => (json!({}), list.clone()),
+            _ => (json!({"name":"Lab"}), list.clone()),
+        };
+        let output = session.call(&format!("ugos_vm_{action}"), args).await;
+        assert_eq!(output, "error: API error 7777: scripted", "{action}");
+        let expected = if action == "create" {
+            // Create diagnoses a rejection with two read-only checks, not a retry.
+            json!([hit,["POST","CheckVirName",null,{"name":"","virtualMachineDisplayName":"New"}],["GET","CheckResource",null,null]])
+        } else {
+            json!([hit])
+        };
+        expect_hits(dir, expected).await;
+    }
 }
