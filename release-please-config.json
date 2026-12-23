@@ -13,13 +13,18 @@
         },
         {
           "type": "toml",
-          "path": "crates/ugos-cli/Cargo.toml",
-          "jsonpath": "$.dependencies.ugos-client.version"
+          "path": "Cargo.toml",
+          "jsonpath": "$.workspace.dependencies.ugos-client.version"
         },
         {
           "type": "toml",
-          "path": "crates/ugos-mcp/Cargo.toml",
-          "jsonpath": "$.dependencies.ugos-client.version"
+          "path": "Cargo.toml",
+          "jsonpath": "$.workspace.dependencies.ugos-guard.version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.toml",
+          "jsonpath": "$.workspace.dependencies.ugos-mcp.version"
         }
       ],
       "package-name": "ugos-cli",

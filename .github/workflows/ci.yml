@@ -19,15 +19,16 @@ env:
 
 jobs:
   quality:
-    name: Format, Clippy, Lizenzen
+    name: Workspace, Clippy, licenses
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       # No dtolnay/rust-toolchain: the version stands in rust-toolchain.toml and
       # rustup installs it from there. Two sources would be one source of error.
       - run: rustup show
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-      - run: cargo fmt --all -- --check
       # The lefthook repository has no install.sh. The binary comes from the
       # release asset, pinned like any other dependency.
       - name: Check the hook configuration
@@ -37,14 +38,15 @@ jobs:
           set -euo pipefail
           curl -sSfL \
             "https://github.com/evilmartians/lefthook/releases/download/v${LEFTHOOK_VERSION}/lefthook_${LEFTHOOK_VERSION}_Linux_x86_64.gz" \
-            | gzip -d > "$RUNNER_TEMP/lefthook"
+            -o "$RUNNER_TEMP/lefthook.gz"
+          echo "dad908593c859d139b886c14913a44401d95288aa7642d9bdf6f3bd36bd788ff  $RUNNER_TEMP/lefthook.gz" | sha256sum -c -
+          gzip -dc "$RUNNER_TEMP/lefthook.gz" > "$RUNNER_TEMP/lefthook"
           chmod +x "$RUNNER_TEMP/lefthook"
           "$RUNNER_TEMP/lefthook" validate
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-deny
-      - run: cargo deny check
+          tool: cargo-deny@0.22.1
+      - run: bin/rust-baseline --locked
 
   test:
     name: Tests (${{ matrix.name }})
@@ -55,15 +57,17 @@ jobs:
           - { name: linux-x86_64,  runner: ubuntu-24.04 }
           - { name: linux-aarch64, runner: ubuntu-24.04-arm }
           - { name: macos-x86_64,  runner: macos-15-intel }
-          - { name: macos-aarch64, runner: macos-15 }
+          - { name: macos-aarch64, runner: macos-26 }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - run: rustup show
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-nextest,cargo-llvm-cov
+          tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.2
       - run: cargo nextest run --workspace --all-features --locked
       - name: Exercise certificate rotation over HTTPS
         if: matrix.name == 'linux-x86_64'
@@ -83,6 +87,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       # Deliberately not rust-toolchain.toml: this job checks the floor declared
       # in Cargo.toml, not the development toolchain.
       - name: Read the floor from Cargo.toml and install it
@@ -91,9 +97,10 @@ jobs:
           msrv=$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)
           echo "MSRV according to Cargo.toml: $msrv"
           rustup toolchain install "$msrv" --profile minimal
-          rustup default "$msrv"
+          # A directory toolchain overrides rustup default.
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-      - run: cargo build --workspace --locked
+      - run: rustc -Vv && cargo build --workspace --locked
 
   commit-hygiene:
     name: Commit-Hygiene
@@ -102,6 +109,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: Check the title, the body and every commit
         # Title and body reach the script through env only, never by
@@ -157,6 +165,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
       # The pre-push hook scans only the new commits. The full scan over the
       # history belongs here, or the reasoning in commits.md is hollow.
