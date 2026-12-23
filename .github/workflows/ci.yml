@@ -77,11 +77,11 @@ jobs:
         if: matrix.name == 'linux-x86_64'
         run: cargo llvm-cov --workspace --all-features --locked --fail-under-lines 31
 
-  # Keep Intel runner queues and failures outside CI Success.
+  # Set the repository variable ENABLE_INTEL_MAC_TESTS to true to restore required Intel coverage.
   intel-mac:
-    name: Tests (macos-x86_64, advisory)
+    name: Tests (macos-x86_64)
+    if: vars.ENABLE_INTEL_MAC_TESTS == 'true'
     runs-on: macos-15-intel
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -189,7 +189,7 @@ jobs:
   ci-success:
     name: CI Success
     if: always()
-    needs: [quality, test, msrv, secrets, commit-hygiene]
+    needs: [quality, test, intel-mac, msrv, secrets, commit-hygiene]
     runs-on: ubuntu-24.04
     steps:
       - name: Every required job must have succeeded or been skipped
