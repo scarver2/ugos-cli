@@ -674,16 +674,8 @@ async fn prepare<'a, A: ProjectApi + Sync>(
         .values()
         .filter(|m| !ports.is_empty() && m.resource.kind == ResourceKind::ComposeProject)
     {
-        // An unresolved project can only have requested ports in its owner's
-        // range. Never infer disjointness after that range was withdrawn.
-        if existing.backend_id.is_none()
-            && config
-                .quotas
-                .get(&existing.owner)
-                .is_some_and(|other| !other.ports.overlaps(quota.ports))
-        {
-            continue;
-        }
+        // Current ranges cannot prove which ports a pending create used.
+        // A published port requires evidence from every prior reservation.
         let binding = Binding::read(existing)?;
         if ports
             .values()

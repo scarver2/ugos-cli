@@ -940,7 +940,7 @@ fn crash_between_intent_and_outcome_is_unfinished_and_never_adopted() {
 }
 
 #[test]
-fn unrelated_workers_can_provision_while_another_create_is_pending() {
+fn pending_create_allows_portless_work_but_blocks_reassigned_ports() {
     let mut ex = executor();
     ex.backend.api.fail_create = true;
     assert_eq!(
@@ -955,8 +955,19 @@ fn unrelated_workers_can_provision_while_another_create_is_pending() {
         "p2",
         json!({"action":"compose.create","params":{"template":"batch"}}),
     ));
-    let _ = result(create(&mut ex, "key-b", "disjoint", "p3", 20_101));
-    assert_eq!(ex.ownership.managed.len(), 3);
+    let mut updated = config_json();
+    updated["quotas"]["worker-a"]["ports"] = json!({"first":20200,"last":20299});
+    updated["quotas"]["worker-b"]["ports"] = json!({"first":20000,"last":20099});
+    ex.backend.config = load(updated).unwrap();
+    let out = create(&mut ex, "key-b", "reassigned", "p3", 20_001);
+    assert_eq!(code(&out), Some(RefusalCode::Conflict));
+    let same_owner = create(&mut ex, "key-a", "more", "p4", 20_201);
+    assert_eq!(code(&same_owner), Some(RefusalCode::QuotaExceeded));
+    assert_eq!(
+        ex.backend.api.mutations(),
+        ["create guard-p1", "create guard-p2"]
+    );
+    assert_eq!(ex.ownership.managed.len(), 2);
     assert!(
         ex.ownership
             .get(&ResourceRef::new(ResourceKind::ComposeProject, id("p1")))

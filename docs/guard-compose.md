@@ -158,8 +158,9 @@ or independently reconciles the projects. Editing the template in place
 also blocks operations and further allocations for that owner. The ledger
 retains a hash of the original template and reserves host ports even while
 a project is stopped. A pending create blocks further allocations by that owner. Other workers
-can still use portless templates and disjoint ranges. Keep ranges fixed
-until every pending creation is reconciled.
+can still use portless templates. Port publishing requires a complete
+record of earlier allocations. Current quota ranges cannot establish which
+ports an unresolved request claimed before a configuration change.
 
 Storage is a budget, not a hard cap: Docker's local volume driver does not
 enforce a size. The quota stops a worker from creating more budgeted storage
