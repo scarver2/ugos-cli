@@ -89,6 +89,15 @@ impl Mock {
     /// Start listening, answering the paths in `routes` as scripted and every
     /// other API path with `{"ok": true}`.
     pub fn spawn_with(script: Script, routes: Vec<Route>) -> Self {
+        Self::spawn_with_stall(script, routes, None)
+    }
+
+    /// Record matching requests but keep their sockets open without replying.
+    pub fn spawn_with_stall(
+        script: Script,
+        routes: Vec<Route>,
+        stall: Option<&'static str>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -102,6 +111,7 @@ impl Mock {
                 &pem,
                 &script,
                 &routes,
+                stall,
                 &log_thread,
                 &shutdown_thread,
             );
@@ -179,9 +189,11 @@ fn serve(
     rsa_pem: &str,
     script: &Script,
     routes: &[Route],
+    stall: Option<&str>,
     log: &Mutex<Vec<Hit>>,
     shutdown: &AtomicBool,
 ) {
+    let mut pending = Vec::new();
     let mut expired = false;
     let mut codes = 0u32;
     while !shutdown.load(Ordering::SeqCst) {
@@ -197,6 +209,10 @@ fn serve(
             continue;
         };
         record(log, &request);
+        if stall.is_some_and(|suffix| request.path.ends_with(suffix)) {
+            pending.push(stream);
+            continue;
+        }
         if script.expire_once && !expired && is_api(&request.path) {
             if let Some(instant) = script.advance_clock_to {
                 totp::force_unix_time(instant);
@@ -218,6 +234,7 @@ fn serve(
             );
         let _ = write_json(&mut stream, &extra, &body);
     }
+    drop(pending);
 }
 
 fn is_api(path: &str) -> bool {
