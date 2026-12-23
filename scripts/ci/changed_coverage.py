@@ -19,7 +19,11 @@ def load_report(report):
                 lines = {}
                 found = hit = None
             elif tag == 'DA':
-                number, count = map(int, value.split(','))
+                fields = value.split(',')
+                if len(fields) not in (2, 3) or not fields[-1]:
+                    raise ValueError('invalid LCOV line fields')
+                # LCOV permits an optional checksum after the execution count.
+                number, count = map(int, fields[:2])
                 if name is None or number <= 0 or count < 0 or number in lines:
                     raise ValueError('invalid LCOV line')
                 lines[number] = count > 0
@@ -88,6 +92,8 @@ def check(report, base):
 
 if __name__ == '__main__':
     try:
+        if len(sys.argv) != 3:
+            raise ValueError('usage: changed_coverage.py REPORT BASE_SHA')
         sys.exit(check(Path(sys.argv[1]), sys.argv[2]))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f'Coverage unavailable: {error}', file=sys.stderr)

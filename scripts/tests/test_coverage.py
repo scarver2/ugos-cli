@@ -63,6 +63,21 @@ class Coverage(unittest.TestCase):
         self.report.write_text('SF:old.rs\nDA:1,1\nLF:2\nLH:1\nend_of_record\n')
         self.check(0, '1/1')
 
+    def test_checksum_and_extra_fields(self):
+        self.source.write_text('fn changed() {}\n')
+        self.commit()
+        self.record('old.rs', {1: 1})
+        report = self.report.read_text()
+        self.report.write_text(report.replace('DA:1,1', 'DA:1,1,abc'))
+        self.check(0, '1/1')
+        self.report.write_text(report.replace('DA:1,1', 'DA:1,1,abc,extra'))
+        self.check(2, 'Coverage unavailable')
+
+    def test_missing_arguments(self):
+        run = subprocess.run([sys.executable, GATE], cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn('usage:', run.stderr)
+
     def test_comment_only(self):
         self.source.write_text(self.source.read_text() + '// note\n')
         self.commit()
