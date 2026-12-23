@@ -270,7 +270,9 @@ async fn start_backend(dir: &std::path::Path) -> (Child, Session) {
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(backend.stdout.take().unwrap()).lines();
-    let port = timeout(Duration::from_secs(10), lines.next_line())
+    // Cold Python startup and ephemeral certificate generation on hosted
+    // Intel macOS runners can exceed the RPC timeout. Bound startup separately.
+    let port = timeout(Duration::from_secs(60), lines.next_line())
         .await
         .unwrap()
         .unwrap()
