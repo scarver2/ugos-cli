@@ -348,12 +348,13 @@ fn kvm_capacity(obs: &Observations) -> F {
     match &obs.kvm_overview {
         Ok(ov) => {
             let s = &ov.host_stats;
-            if s.host_total_mem <= 0 {
+            if s.host_total_mem <= 0 || s.total_used_mem <= 0 || s.total_used_mem > s.host_total_mem
+            {
                 return F::new(
                     id,
                     Status::Unknown,
                     Evidence::Observed,
-                    "UGOS sent no host memory figures",
+                    "UGOS sent missing or inconsistent host memory figures",
                 );
             }
             let free = s.host_total_mem - s.total_used_mem;

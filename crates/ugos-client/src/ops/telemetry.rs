@@ -62,20 +62,40 @@ pub struct Readings {
 /// Never fails as a whole: a provider that cannot be read is recorded as such,
 /// and the others are still read.
 pub async fn collect(client: &UgosClient) -> Readings {
+    collect_with(client, super::ReportBudget::default()).await
+}
+
+async fn collect_with(client: &UgosClient, budget: super::ReportBudget) -> Readings {
     let page = json!({"pageNum": 1, "pageSize": CONTAINER_PAGE});
     Readings {
-        task_manager: read(client.get(Provider::TaskManager.path())).await,
-        kvm: read(client.get(Provider::KvmOverview.path())).await,
-        pools: read(client.get(Provider::StoragePools.path())).await,
-        volumes: read(client.get(Provider::StorageVolumes.path())).await,
-        containers: read(client.post(Provider::DockerContainers.path(), &page)).await,
-        container_stats: read(client.post(Provider::DockerContainerStats.path(), &page)).await,
+        task_manager: read(budget, client.get(Provider::TaskManager.path())).await,
+        kvm: read(budget, client.get(Provider::KvmOverview.path())).await,
+        pools: read(budget, client.get(Provider::StoragePools.path())).await,
+        volumes: read(budget, client.get(Provider::StorageVolumes.path())).await,
+        containers: read(
+            budget,
+            client.post(Provider::DockerContainers.path(), &page),
+        )
+        .await,
+        container_stats: read(
+            budget,
+            client.post(Provider::DockerContainerStats.path(), &page),
+        )
+        .await,
     }
 }
 
 /// Read every provider and interpret the answers.
 pub async fn snapshot(client: &UgosClient, stale_after: u64) -> CapacitySnapshot {
     build(&collect(client).await, stale_after)
+}
+
+/// Gather a partial snapshot within the guard's shared report deadline.
+pub async fn guarded_snapshot(client: &UgosClient, stale_after: u64) -> CapacitySnapshot {
+    build(
+        &collect_with(client, super::ReportBudget::guarded()).await,
+        stale_after,
+    )
 }
 
 /// The snapshot as the JSON both `ugos-cli` and `ugos-mcp` print, so the two
@@ -85,8 +105,8 @@ pub fn to_json(snapshot: &CapacitySnapshot) -> String {
     serde_json::to_string_pretty(snapshot).unwrap_or_default()
 }
 
-async fn read(answer: impl Future<Output = Result<Value>>) -> Reading {
-    let answer = answer.await;
+async fn read(budget: super::ReportBudget, answer: impl Future<Output = Result<Value>>) -> Reading {
+    let answer = budget.read(answer).await;
     Reading {
         observed_at: unix_now(),
         answer,
@@ -530,26 +550,14 @@ fn kvm(reading: &Reading) -> (HostMemory, Vec<VmTelemetry>, ProviderHealth) {
         }
     };
 
-    let mut skipped = 0_usize;
-    let vms: Vec<VmTelemetry> = entries
-        .iter()
-        .filter_map(|entry| {
-            let vm = vm(entry);
-            if vm.is_none() {
-                skipped += 1;
-            }
-            vm
-        })
+    let vms: Vec<VmTelemetry> = identified(entries, "virName")
+        .into_iter()
+        .filter_map(vm)
         .collect();
-
-    let mut entry = health(provider, reading, Ok(Some(vms.len())));
+    let mut entry = identity_health(provider, reading, entries.len(), vms.len());
     if memory.iter().any(|m| m.availability == Availability::Error) {
         entry.availability = Availability::Error;
         entry.note = Some("malformed host memory reading".into());
-    }
-    if skipped > 0 {
-        entry.availability = Availability::Error;
-        entry.note = Some(format!("{skipped} entries without an id left out"));
     }
     (memory, vms, entry)
 }
@@ -625,6 +633,38 @@ fn guest_memory(used: Measurement, assigned: &Measurement) -> Measurement {
     used
 }
 
+// Missing and repeated identities cannot establish unique workload rows.
+fn identified<'a>(entries: &'a [Value], key: &str) -> Vec<&'a Value> {
+    let mut counts = HashMap::new();
+    for entry in entries {
+        *counts.entry(text(entry, key)).or_insert(0_usize) += 1;
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            let id = text(entry, key);
+            !id.trim().is_empty() && counts.get(id) == Some(&1)
+        })
+        .collect()
+}
+
+fn identity_health(
+    provider: Provider,
+    reading: &Reading,
+    total: usize,
+    kept: usize,
+) -> ProviderHealth {
+    let mut result = health(provider, reading, Ok(Some(kept)));
+    if kept < total {
+        result.availability = Availability::Error;
+        result.note = Some(format!(
+            "{} entries without an id or with duplicate ids left out",
+            total - kept
+        ));
+    }
+    result
+}
+
 fn bounded_bytes(spec: Spec, entry: &Value, key: &str, total: &Measurement) -> Measurement {
     let value = spec.read(entry, key);
     if let Some((part, capacity)) = value
@@ -646,9 +686,8 @@ fn pools(reading: &Reading) -> (Vec<PoolCapacity>, ProviderHealth) {
     };
     let bytes = Spec::new(Unit::Bytes, MeasurementKind::Actual, provider);
     let percent = Spec::new(Unit::Percent, MeasurementKind::Derived, provider);
-    let pools: Vec<PoolCapacity> = entries
-        .iter()
-        .filter(|entry| !text(entry, "name").is_empty())
+    let pools: Vec<PoolCapacity> = identified(entries, "name")
+        .into_iter()
         .map(|entry| {
             let total = positive(bytes.read(entry, "total"), "so the pool has no capacity");
             let used = bounded_bytes(bytes, entry, "used", &total);
@@ -664,7 +703,7 @@ fn pools(reading: &Reading) -> (Vec<PoolCapacity>, ProviderHealth) {
             }
         })
         .collect();
-    let entry = health(provider, reading, Ok(Some(pools.len())));
+    let entry = identity_health(provider, reading, entries.len(), pools.len());
     (pools, entry)
 }
 
@@ -677,9 +716,8 @@ fn volumes(reading: &Reading) -> (Vec<VolumeCapacity>, ProviderHealth) {
     let bytes = Spec::new(Unit::Bytes, MeasurementKind::Actual, provider);
     let percent = Spec::new(Unit::Percent, MeasurementKind::Derived, provider);
     let setting = Spec::new(Unit::Percent, MeasurementKind::Configured, provider);
-    let volumes: Vec<VolumeCapacity> = entries
-        .iter()
-        .filter(|entry| !text(entry, "name").is_empty())
+    let volumes: Vec<VolumeCapacity> = identified(entries, "name")
+        .into_iter()
         .map(|entry| {
             let total = positive(bytes.read(entry, "total"), "so the volume has no capacity");
             let available = bounded_bytes(bytes, entry, "available", &total);
@@ -705,7 +743,7 @@ fn volumes(reading: &Reading) -> (Vec<VolumeCapacity>, ProviderHealth) {
             }
         })
         .collect();
-    let entry = health(provider, reading, Ok(Some(volumes.len())));
+    let entry = identity_health(provider, reading, entries.len(), volumes.len());
     (volumes, entry)
 }
 
@@ -754,18 +792,19 @@ fn containers(
         .then(|| malformed("unusable container statistics"));
     let failure = stats_outcome.as_ref().err().or(malformed_stats.as_ref());
 
-    let containers: Vec<ContainerTelemetry> = entries
-        .iter()
-        .filter(|entry| !text(entry, "containerId").is_empty())
+    let containers: Vec<ContainerTelemetry> = identified(entries, "containerId")
+        .into_iter()
         .map(|entry| container(entry, failure, &by_id))
         .collect();
 
-    let mut entry = health(
+    let mut entry = identity_health(
         Provider::DockerContainers,
         list_reading,
-        Ok(Some(containers.len())),
+        entries.len(),
+        containers.len(),
     );
-    if let Some(total) = object.get("total").and_then(Value::as_u64)
+    if entry.availability == Availability::Ok
+        && let Some(total) = object.get("total").and_then(Value::as_u64)
         && usize::try_from(total).is_ok_and(|t| t > entries.len())
     {
         entry.availability = Availability::Unavailable;

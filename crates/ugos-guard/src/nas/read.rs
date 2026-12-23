@@ -4,7 +4,7 @@
 //! `system capacity` use. Guarded workload rows require a private ownership
 //! binding and an exact NAS identifier match.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::backend::Context;
 use crate::id::{CanonicalId, ResourceKind, ResourceRef};
@@ -46,15 +46,22 @@ struct Project {
 impl Scope {
     fn new(ownership: &Ownership, owner: &CanonicalId) -> Self {
         let mut scope = Self::default();
-        for item in ownership.owned_by(owner) {
+        let mut seen_vms = BTreeSet::new();
+        let mut seen_containers = BTreeSet::new();
+        for item in ownership.managed.values() {
             let Some(id) = item.backend_id.as_deref().filter(|id| !id.is_empty()) else {
                 continue;
             };
-            if ownership.is_protected(&item.resource) {
-                continue;
-            }
+            let allowed = &item.owner == owner && !ownership.is_protected(&item.resource);
             match item.resource.kind {
                 ResourceKind::Vm => {
+                    if !seen_vms.insert(id) {
+                        let _ = scope.vms.remove(id);
+                        continue;
+                    }
+                    if !allowed {
+                        continue;
+                    }
                     let _ = scope
                         .vms
                         .insert(id.to_owned(), item.resource.id.to_string());
@@ -62,14 +69,20 @@ impl Scope {
                 ResourceKind::ComposeProject => {
                     if let Ok(project) = serde_json::from_str::<Project>(id) {
                         for (name, key) in project.containers {
-                            if [&name, &key].iter().all(|raw| {
-                                CanonicalId::parse(raw).is_ok_and(|value| {
-                                    !ownership.is_protected(&ResourceRef::new(
-                                        ResourceKind::Container,
-                                        value,
-                                    ))
+                            if !seen_containers.insert(key.clone()) {
+                                let _ = scope.containers.remove(&key);
+                                continue;
+                            }
+                            if allowed
+                                && [&name, &key].iter().all(|raw| {
+                                    CanonicalId::parse(raw).is_ok_and(|value| {
+                                        !ownership.is_protected(&ResourceRef::new(
+                                            ResourceKind::Container,
+                                            value,
+                                        ))
+                                    })
                                 })
-                            }) {
+                            {
                                 let _ = scope.containers.insert(key, name);
                             }
                         }
@@ -122,14 +135,7 @@ impl Scope {
 /// Refuses with [`RefusalCode::BackendError`] when serialisation fails.
 pub async fn diagnostics(client: &UgosClient, ctx: Context<'_>) -> Result<Value, Refusal> {
     let scope = Scope::new(ctx.ownership, &ctx.principal.id);
-    let mut observations = doctor::gather_scoped(client, |id| scope.vms.contains_key(id)).await;
-    for vm in &mut observations.vms {
-        if let Some(name) = scope.vms.get(&vm.id) {
-            vm.id.clone_from(name);
-            vm.name.clone_from(name);
-        }
-    }
-    to_value(&doctor::evaluate(&observations, now()))
+    to_value(&doctor::scoped_report(client, now(), &scope.vms).await)
 }
 
 /// The capacity snapshot, with the default staleness threshold.
@@ -140,7 +146,7 @@ pub async fn diagnostics(client: &UgosClient, ctx: Context<'_>) -> Result<Value,
 ///
 /// Refuses with [`RefusalCode::BackendError`] when serialisation fails.
 pub async fn telemetry(client: &UgosClient, ctx: Context<'_>) -> Result<Value, Refusal> {
-    let mut snapshot = telemetry::snapshot(client, DEFAULT_STALE_AFTER).await;
+    let mut snapshot = telemetry::guarded_snapshot(client, DEFAULT_STALE_AFTER).await;
     Scope::new(ctx.ownership, &ctx.principal.id).restrict(&mut snapshot);
     to_value(&snapshot)
 }
@@ -161,6 +167,8 @@ mod tests {
             ("vm", "keep", "worker", json!("nas-2")),
             ("vm", "other", "another", json!("nas-3")),
             ("vm", "pending", "worker", Value::Null),
+            ("vm", "dupe-a", "worker", json!("nas-4")),
+            ("vm", "dupe-b", "another", json!("nas-4")),
             (
                 "compose_project",
                 "web",
@@ -193,7 +201,7 @@ mod tests {
                 pools: ok(json!({"result":[]})),
                 volumes: ok(json!({"result":[]})),
                 kvm: ok(
-                    json!({"vmList":[{"virName":"nas-1"},{"virName":"nas-2"},{"virName":"nas-3"},{"virName":"dev"}]}),
+                    json!({"vmList":[{"virName":"nas-1"},{"virName":"nas-2"},{"virName":"nas-3"},{"virName":"nas-4"},{"virName":"dev"}]}),
                 ),
                 containers: ok(
                     json!({"result":[{"containerId":"backend-1"},{"containerId":"foreign","name":"web-app-1"}]}),

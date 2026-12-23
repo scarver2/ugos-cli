@@ -266,6 +266,27 @@ fn vm_disks_carry_format_and_volume_and_a_stray_one_is_flagged() {
 }
 
 #[test]
+fn missing_host_usage_and_private_error_details_do_not_escape() {
+    let mut o = good();
+    o.kvm_overview = Ok(from(
+        json!({"hostStats":{"hostTotalMem":8_589_934_592_i64},"vmList":[]}),
+    ));
+    o.machine = Err(Miss::from(crate::error::UgosError::Socket(
+        "https://nas.invalid:9443/private".into(),
+    )));
+    o.docker_engine = Err(Miss::from(crate::error::UgosError::AppServiceError(
+        "nas.invalid".into(),
+    )));
+    let report = evaluate(&o, NOW);
+    assert_eq!(finding(&report, "kvm.capacity").status, Status::Unknown);
+    assert!(
+        !serde_json::to_string(&report)
+            .unwrap()
+            .contains("nas.invalid")
+    );
+}
+
+#[test]
 fn low_host_memory_is_a_warning() {
     let mut o = good();
     o.kvm_overview = Ok(from(json!({
@@ -471,6 +492,92 @@ mod wire {
                 json!({"result": [{"name": "SMB"}]}),
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn scoped_diagnostics_only_requests_the_unique_owned_detail() {
+        let _guard = lock().await;
+        let mut overview = overview_json("running");
+        overview["vmList"] = Value::Array(
+            [
+                "foreign",
+                "pending",
+                "protected",
+                "ambiguous",
+                "nas-owned",
+                "ambiguous",
+            ]
+            .iter()
+            .map(|id| {
+                json!({
+                    "virName": id, "virDisplayName": "private-display",
+                    "status": "running", "storageName": "volume1"
+                })
+            })
+            .collect(),
+        );
+        let scripted = vec![
+            route("kvm/manager/ShowOverview", 200, overview),
+            route(
+                "kvm/manager/ShowLocalVirtualMachine",
+                200,
+                vm_detail("/volume1/@kvm/example-vm/disk1.qcow2"),
+            ),
+        ];
+        let mock = Mock::spawn_with(
+            Script {
+                requires_otp: false,
+                first_public_key: crate::test_support::rsa_pem().to_owned(),
+                second_public_key: SecondKey::Omit,
+                token_id: String::new(),
+                expire_once: false,
+                advance_clock_to: None,
+            },
+            scripted,
+        );
+        let client = UgosClient::connect_for_test(
+            mock.base_url(),
+            Credentials {
+                username: "example".into(),
+                password: "example".into(),
+                otp: None,
+                otp_secret: None,
+            },
+        )
+        .await
+        .unwrap();
+        let allowed = std::collections::BTreeMap::from([
+            ("nas-owned".to_owned(), "dev".to_owned()),
+            ("ambiguous".to_owned(), "duplicate".to_owned()),
+        ]);
+        let report = crate::ops::doctor::scoped_report(&client, NOW, &allowed).await;
+        let empty =
+            crate::ops::doctor::scoped_report(&client, NOW, &std::collections::BTreeMap::new())
+                .await;
+        assert!(finding(&empty, "kvm.vm_disks").detail.contains("scope"));
+        let hits = mock.ending_with("/kvm/manager/ShowLocalVirtualMachine");
+        assert_eq!(hits.len(), 1);
+        assert!(
+            hits[0]
+                .headers
+                .lines()
+                .next()
+                .unwrap()
+                .contains("name=nas-owned")
+        );
+        assert_eq!(report.vms.len(), 1);
+        assert_eq!(report.vms[0].id, "dev");
+        let rendered = serde_json::to_string(&report).unwrap();
+        for private in [
+            "nas-owned",
+            "private-display",
+            "ambiguous",
+            "foreign",
+            "protected",
+            "pending",
+        ] {
+            assert!(!rendered.contains(private), "{private}");
+        }
     }
 
     #[tokio::test]

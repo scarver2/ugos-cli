@@ -74,8 +74,8 @@ impl From<UgosError> for Miss {
         match e {
             UgosError::Api { code: 1008, .. } => Self::Denied,
             UgosError::AppNotFound(_) => Self::AppMissing,
-            UgosError::AppServiceError(msg) => Self::AppFailing(msg),
-            other => Self::Other(other.to_string()),
+            UgosError::AppServiceError(_) => Self::AppFailing("app service failed".into()),
+            _ => Self::Other("diagnostic read failed".into()),
         }
     }
 }
@@ -126,29 +126,43 @@ pub struct Observations {
 /// Make the reads. A read that fails is kept as a [`Miss`]; gathering
 /// itself does not fail.
 pub async fn gather(client: &UgosClient) -> Observations {
-    gather_scoped(client, |_| true).await
+    gather_scoped(client, None).await
 }
 
 /// Limit VM observations before issuing any individual detail requests.
 /// Host-level checks are still collected for the whole NAS.
-pub async fn gather_scoped(client: &UgosClient, include: impl Fn(&str) -> bool) -> Observations {
-    let machine = client.machine_info().await.map_err(Miss::from);
-    let kvm_host = client.host_info().await.map_err(Miss::from);
-    let mut kvm_overview = client.overview().await.map_err(Miss::from);
-    if let Ok(overview) = &mut kvm_overview {
-        overview.vm_list.retain(|vm| include(&vm.vir_name));
+async fn gather_scoped(
+    client: &UgosClient,
+    scope: Option<&std::collections::BTreeMap<String, String>>,
+) -> Observations {
+    let budget = if scope.is_some() {
+        super::ReportBudget::guarded()
+    } else {
+        super::ReportBudget::default()
+    };
+    let machine = budget.read(client.machine_info()).await.map_err(Miss::from);
+    let kvm_host = budget.read(client.host_info()).await.map_err(Miss::from);
+    let mut kvm_overview = budget.read(client.overview()).await.map_err(Miss::from);
+    if let (Ok(overview), Some(allowed)) = (&mut kvm_overview, scope) {
+        let mut counts = std::collections::BTreeMap::new();
+        for vm in &overview.vm_list {
+            *counts.entry(vm.vir_name.clone()).or_insert(0_usize) += 1;
+        }
+        overview.vm_list.retain(|vm| {
+            allowed.contains_key(&vm.vir_name) && counts.get(&vm.vir_name) == Some(&1)
+        });
     }
-    let kvm_storage = client.storage_list().await.map_err(Miss::from);
+    let kvm_storage = budget.read(client.storage_list()).await.map_err(Miss::from);
     let mut vms = Vec::new();
     if let Ok(overview) = &kvm_overview {
         for vm in overview.vm_list.iter().take(MAX_VM_DETAILS) {
             // Straight to the detail by UUID: `vm_show` would list every VM
             // again to resolve the name.
-            let detail = client
-                .get_with_params::<VmDetail>(
+            let detail = budget
+                .read(client.get_with_params::<VmDetail>(
                     "kvm/manager/ShowLocalVirtualMachine",
                     &[("name", &vm.vir_name)],
-                )
+                ))
                 .await
                 .map_err(Miss::from);
             vms.push(VmRead {
@@ -160,13 +174,18 @@ pub async fn gather_scoped(client: &UgosClient, include: impl Fn(&str) -> bool) 
             });
         }
     }
-    let docker_engine = client.docker_engine_status().await.map_err(Miss::from);
-    let terminal = super::hw::terminal::terminal(client)
+    let docker_engine = budget
+        .read(client.docker_engine_status())
         .await
         .map_err(Miss::from);
-    let ifaces = client.net_ifaces().await.map_err(Miss::from);
-    let net_settings = client.net_settings().await.map_err(Miss::from);
-    let services = super::update::about::ports(client)
+    let terminal = budget
+        .read(super::hw::terminal::terminal(client))
+        .await
+        .map_err(Miss::from);
+    let ifaces = budget.read(client.net_ifaces()).await.map_err(Miss::from);
+    let net_settings = budget.read(client.net_settings()).await.map_err(Miss::from);
+    let services = budget
+        .read(super::update::about::ports(client))
         .await
         .map_err(Miss::from);
     Observations {
@@ -187,4 +206,28 @@ pub async fn gather_scoped(client: &UgosClient, include: impl Fn(&str) -> bool) 
 /// every finding.
 pub async fn report(client: &UgosClient, now: i64) -> Report {
     evaluate(&gather(client).await, now)
+}
+
+/// Gather details only for uniquely identified VMs in the guard's ownership
+/// map. Canonical labels replace NAS IDs and display names before evaluation.
+pub async fn scoped_report(
+    client: &UgosClient,
+    now: i64,
+    scope: &std::collections::BTreeMap<String, String>,
+) -> Report {
+    let mut observations = gather_scoped(client, Some(scope)).await;
+    for vm in &mut observations.vms {
+        if let Some(name) = scope.get(&vm.id) {
+            vm.id.clone_from(name);
+            vm.name.clone_from(name);
+        }
+    }
+    let mut report = evaluate(&observations, now);
+    if observations.vms.is_empty()
+        && observations.kvm_overview.is_ok()
+        && let Some(finding) = report.findings.iter_mut().find(|f| f.id == "kvm.vm_disks")
+    {
+        finding.detail = "no VM details are visible in this request's scope".into();
+    }
+    report
 }

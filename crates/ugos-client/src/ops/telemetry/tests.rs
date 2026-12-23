@@ -582,3 +582,29 @@ fn duplicate_stats_or_state_changes_cannot_report_healthy_idle_containers() {
         Availability::Error
     );
 }
+
+#[test]
+fn missing_or_duplicate_identities_mark_incomplete_providers() {
+    let mut r = healthy();
+    r.pools = ok(json!({"result":[{"total":100}]}));
+    r.volumes = ok(json!({"result":[{"name":"v"},{"name":"v"}]}));
+    r.containers = ok(json!({"result":[{"containerId":""}]}));
+    r.kvm = ok(kvm(&[
+        kvm_vm("duplicate", "one", "running", 1),
+        kvm_vm("duplicate", "two", "running", 1),
+    ]));
+    let s = snap(&r);
+    assert!(
+        s.pools.is_empty() && s.volumes.is_empty() && s.containers.is_empty() && s.vms.is_empty()
+    );
+    for source in [
+        Provider::StoragePools,
+        Provider::StorageVolumes,
+        Provider::DockerContainers,
+        Provider::KvmOverview,
+    ] {
+        let p = provider(&s, source);
+        assert_eq!(p.availability, Availability::Error);
+        assert_eq!(p.records, Some(0));
+    }
+}
