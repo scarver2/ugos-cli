@@ -8,6 +8,7 @@ mod dockernet;
 mod dockershell;
 mod doctor;
 mod fileserver;
+pub mod guard;
 mod hw;
 mod hw_power;
 mod logcenter;
@@ -105,7 +106,7 @@ pub async fn run(
         Resource::Index { action } => update::index(client, action, fmt, w).await,
         Resource::Rsync { action } => fileserver::rsync(client, action, fmt, w).await,
         // Handled in `main` before any connection is made.
-        Resource::Skill(_) => Ok(()),
+        Resource::Skill(_) | Resource::Guard(_) => Ok(()),
     }
 }
 

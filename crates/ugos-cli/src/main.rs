@@ -24,6 +24,10 @@ async fn main() -> Result<()> {
     let matches = cli::Cli::command().get_matches();
     let cli = cli::Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
+    if let cli::Resource::Guard(args) = &cli.command {
+        return run_guard(args, cli.output).await;
+    }
+
     if run_offline(&cli)? {
         return Ok(());
     }
@@ -180,6 +184,28 @@ fn run_offline(cli: &cli::Cli) -> Result<bool> {
     output::print_json(&mut stdout, &spec)?;
     stdout.flush().context("flushing stdout")?;
     Ok(true)
+}
+
+/// Run `ugos-cli guard`: no sign-in, no session cache, no certificate pin. The
+/// guard holds all of that; this process only sends it a request.
+///
+/// A refusal or a failed action ends the process with the status
+/// [`commands::guard::run`] returned, after the output is flushed.
+async fn run_guard(args: &cli::GuardArgs, fmt: cli::OutputFormat) -> Result<()> {
+    // Buffered here and written once the answer is in: the stdout lock is
+    // not held across the wait for the guard.
+    let mut buf = Vec::new();
+    let code = commands::guard::run(args, fmt, &mut buf).await?;
+    let mut stdout = std::io::stdout().lock();
+    let written = stdout.write_all(&buf).and_then(|()| stdout.flush());
+    if is_broken_pipe_io(&written) {
+        std::process::exit(0);
+    }
+    written.context("writing stdout")?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 /// Write a notice to stderr, so it stays out of piped output.

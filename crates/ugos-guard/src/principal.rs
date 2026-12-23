@@ -9,7 +9,7 @@
 //!
 //! - For an SSH forced command the operator puts one line per key into the
 //!   guard account's `authorized_keys`, for example
-//!   `command="ugos-guard serve --identity worker-1",restrict ssh-ed25519 ...`.
+//!   `restrict,command="ugos-guard --config <file> --identity worker-1" ssh-ed25519 ...`.
 //!   sshd runs exactly that command for that key, whatever the client typed,
 //!   so the `--identity` argument is the operator's statement of which key
 //!   connected. The guard binary reads it from its own command line.

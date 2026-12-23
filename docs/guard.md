@@ -117,7 +117,7 @@ The operator gives each key its own line in the guard account's
 `authorized_keys`:
 
 ```text
-command="ugos-guard serve --identity worker-1",restrict ssh-ed25519 AAAA... worker-1
+restrict,command="/usr/local/bin/ugos-guard --config /etc/ugos-guard/config.json --identity worker-1" ssh-ed25519 AAAA... worker-1
 ```
 
 sshd runs exactly that command for that key, whatever the client asked to run,
