@@ -28,6 +28,16 @@ use crate::refusal::{Refusal, RefusalCode};
 
 // ── A scripted NAS ──────────────────────────────────────────────────
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum CreateCase {
+    #[default]
+    Normal,
+    Error,
+    Empty,
+    Foreign,
+    Unreadable,
+}
+
 #[derive(Default)]
 struct State {
     vms: Vec<VmSummary>,
@@ -38,12 +48,11 @@ struct State {
     created: Vec<VmDetail>,
     calls: Vec<String>,
     next: u32,
-    /// `create` fails after leaving a half-made VM behind.
-    create_fails_leaving_vm: bool,
-    /// `create` succeeds but reports no internal name.
-    create_reports_nothing: bool,
+    create_case: CreateCase,
     /// `stop` is accepted but the VM keeps running.
     stop_ignored: bool,
+    delete_fails: bool,
+    fail_after_delete: bool,
 }
 
 #[derive(Default)]
@@ -106,6 +115,12 @@ impl FakeNas {
 impl Hypervisor for FakeNas {
     async fn vms(&self) -> Result<Vec<VmSummary>, Refusal> {
         self.call("read vms");
+        if self.with(|s| s.create_case == CreateCase::Unreadable && !s.created.is_empty()) {
+            return Err(Refusal::new(
+                RefusalCode::BackendError,
+                "readback unavailable",
+            ));
+        }
         Ok(self.with(|s| s.vms.clone()))
     }
     async fn name_taken(&self, display: &str) -> Result<bool, Refusal> {
@@ -135,27 +150,36 @@ impl Hypervisor for FakeNas {
             let name = format!("uuid-{}", s.next);
             s.created.push(spec.clone());
             s.vms.push(summary(
-                &name,
+                if matches!(
+                    s.create_case,
+                    CreateCase::Error | CreateCase::Empty | CreateCase::Foreign
+                ) {
+                    "foreign-id"
+                } else {
+                    &name
+                },
                 &spec.virtual_machine_display_name,
                 "shutoff",
             ));
-            if s.create_fails_leaving_vm {
+            if s.create_case == CreateCase::Error {
                 return Err(Refusal::new(
                     RefusalCode::BackendError,
                     "the NAS failed: 3000",
                 ));
             }
-            if s.create_reports_nothing {
+            if s.create_case == CreateCase::Empty {
                 return Ok(String::new());
             }
             Ok(name)
         })
     }
-    async fn start(&self, vm: &str) -> Result<(), Refusal> {
+    async fn start(&self, target: &VmSummary) -> Result<(), Refusal> {
+        let vm = target.vir_name.as_str();
         self.call(format!("start {vm}"));
         self.with(|s| set_status(s, vm, "running"))
     }
-    async fn stop(&self, vm: &str, force: bool) -> Result<(), Refusal> {
+    async fn stop(&self, target: &VmSummary, force: bool) -> Result<(), Refusal> {
+        let vm = target.vir_name.as_str();
         self.call(format!("stop {vm} force={force}"));
         self.with(|s| {
             if s.stop_ignored {
@@ -165,11 +189,18 @@ impl Hypervisor for FakeNas {
             }
         })
     }
-    async fn delete(&self, vm: &str) -> Result<(), Refusal> {
+    async fn delete(&self, target: &VmSummary) -> Result<(), Refusal> {
+        let vm = target.vir_name.as_str();
         self.call(format!("delete {vm}"));
+        if self.with(|s| s.delete_fails) {
+            return Err(Refusal::new(RefusalCode::BackendError, "delete failed"));
+        }
         self.with(|s| {
             s.vms.retain(|v| v.vir_name != vm);
             let _ = s.snapshots.remove(vm);
+            if s.fail_after_delete {
+                s.create_case = CreateCase::Unreadable;
+            }
         });
         Ok(())
     }
@@ -177,15 +208,18 @@ impl Hypervisor for FakeNas {
         self.call("read snapshots");
         Ok(self.with(|s| s.snapshots.get(vm).cloned().unwrap_or_default()))
     }
-    async fn snapshot(&self, vm: &str) -> Result<String, Refusal> {
+    async fn snapshot(&self, target: &VmSummary) -> Result<String, Refusal> {
+        let vm = target.vir_name.as_str();
         self.call(format!("snapshot {vm}"));
         Ok(self.with(|s| {
             s.next += 1;
             let name = format!("{vm}_{}", 1_700_000_000 + s.next);
+            let display = format!("2026-08-18 08:40:{:02}", s.next);
             let snap: Snapshot =
-                serde_json::from_value(json!({"name": name, "virName": vm})).unwrap();
+                serde_json::from_value(json!({"name": name, "virName": vm, "displayName":display}))
+                    .unwrap();
             s.snapshots.entry(vm.to_owned()).or_default().push(snap);
-            name
+            display
         }))
     }
     async fn revert(&self, vm: &str, snapshot: &str, first: bool) -> Result<(), Refusal> {
@@ -493,6 +527,35 @@ fn quota_is_enforced_from_the_record() {
 }
 
 #[test]
+fn smaller_template_does_not_reduce_existing_quota() {
+    let mut ex = executor(FakeNas::standard(), config());
+    let _ = ok(&create(&mut ex, "key-a", "lab-1"));
+    ex.ownership = serde_json::from_value(serde_json::to_value(&ex.ownership).unwrap()).unwrap();
+    ex.backend
+        .config
+        .templates
+        .get_mut(&id("lab-small"))
+        .unwrap()
+        .memory_mib = 1024;
+    ex.backend
+        .config
+        .quotas
+        .get_mut(&id("worker-a"))
+        .unwrap()
+        .max_memory_mib = 2048;
+    assert_eq!(
+        code(&create(&mut ex, "key-a", "lab-2")),
+        Some(RefusalCode::QuotaExceeded)
+    );
+}
+
+#[test]
+fn spec_field_names_in_values_are_allowed() {
+    let mut ex = executor(FakeNas::standard(), config());
+    let _ = ok(&create(&mut ex, "key-a", "cpuMode"));
+}
+
+#[test]
 fn host_memory_is_checked() {
     let nas = FakeNas::standard();
     nas.with(|s| s.memory = Some(MemoryStatus::Tight));
@@ -613,26 +676,118 @@ fn snapshots_are_limited_per_vm() {
 }
 
 #[test]
-fn failed_create_leaves_no_record_and_rolls_back() {
-    let nas = FakeNas::standard();
-    nas.with(|s| s.create_fails_leaving_vm = true);
-    let mut ex = executor(nas, config());
-    let r = create(&mut ex, "key-a", "lab-1");
+fn uncertain_create_never_deletes_or_adopts_by_display_name() {
+    for case in [
+        CreateCase::Error,
+        CreateCase::Empty,
+        CreateCase::Foreign,
+        CreateCase::Unreadable,
+    ] {
+        let nas = FakeNas::standard();
+        nas.with(|s| s.create_case = case);
+        let mut ex = executor(nas, config());
+        let r = create(&mut ex, "key-a", "lab-1");
+        assert!(matches!(r, Outcome::Failed { .. }), "{case:?}");
+        assert!(
+            ex.ownership
+                .get(&vm_ref("lab-1"))
+                .unwrap()
+                .backend_id
+                .is_none()
+        );
+        assert!(code(&create(&mut ex, "key-a", "lab-1")).is_some());
+        let retire = send(&mut ex, "key-a", "lab-1", json!({"action":"vm.retire"}));
+        assert_eq!(code(&retire), Some(RefusalCode::Conflict));
+        assert_eq!(ex.backend.nas.mutations(), ["create guard-lab-1"]);
+        assert_eq!(ex.backend.nas.with(|s| s.vms.len()), 1);
+    }
+}
+
+#[test]
+fn retirement_recovers_after_lost_readback_without_deleting_a_replacement() {
+    let mut ex = executor(FakeNas::standard(), config());
+    let _ = ok(&create(&mut ex, "key-a", "lab-1"));
+    ex.backend.nas.with(|s| s.fail_after_delete = true);
+    let r = send(&mut ex, "key-a", "lab-1", json!({"action":"vm.retire"}));
     assert_eq!(code(&r), Some(RefusalCode::BackendError));
+    ex.ownership = serde_json::from_value(serde_json::to_value(&ex.ownership).unwrap()).unwrap();
+    ex.backend.nas.with(|s| {
+        s.create_case = CreateCase::Normal;
+        s.vms.push(summary("foreign", "guard-lab-1", "shutoff"));
+    });
+    let r = send(&mut ex, "key-a", "lab-1", json!({"action":"vm.retire"}));
+    assert_eq!(ok(&r)["reconciled_absence"], true);
     assert!(ex.ownership.managed.is_empty());
-    assert!(ex.backend.nas.with(|s| s.vms.is_empty()));
+    assert!(ex.ownership.vm_allocations.is_empty());
+    assert!(ex.ownership.retiring_vms.is_empty());
     assert_eq!(
         ex.backend.nas.mutations(),
         ["create guard-lab-1", "delete uuid-1"]
     );
+}
 
-    let nas = FakeNas::standard();
-    nas.with(|s| s.create_reports_nothing = true);
-    let mut ex = executor(nas, config());
-    let r = create(&mut ex, "key-a", "lab-1");
+#[test]
+fn failed_verified_delete_keeps_custody() {
+    let mut ex = executor(FakeNas::standard(), config());
+    let _ = ok(&create(&mut ex, "key-a", "lab-1"));
+    ex.backend.nas.with(|s| s.delete_fails = true);
+    let r = send(&mut ex, "key-a", "lab-1", json!({"action":"vm.retire"}));
     assert_eq!(code(&r), Some(RefusalCode::BackendError));
-    assert!(ex.ownership.managed.is_empty());
-    assert!(ex.backend.nas.with(|s| s.vms.is_empty()));
+    assert_eq!(
+        ex.ownership
+            .get(&vm_ref("lab-1"))
+            .unwrap()
+            .backend_id
+            .as_deref(),
+        Some("uuid-1")
+    );
+}
+
+#[test]
+fn retiring_vm_rejects_every_other_mutation_across_restart() {
+    let mut ex = executor(FakeNas::standard(), config());
+    let _ = ok(&create(&mut ex, "key-a", "lab-1"));
+    ex.backend.nas.with(|s| s.delete_fails = true);
+    let failure = send(&mut ex, "key-a", "lab-1", json!({"action":"vm.retire"}));
+    assert_eq!(code(&failure), Some(RefusalCode::BackendError));
+    for _ in 0..2 {
+        let calls = ex.backend.nas.with(|s| s.calls.len());
+        for op in [
+            json!({"action":"vm.start"}),
+            json!({"action":"vm.stop","params":{}}),
+            json!({"action":"vm.snapshot"}),
+            json!({"action":"vm.revert","params":{"snapshot":"uuid-1_1"}}),
+        ] {
+            assert_eq!(
+                code(&send(&mut ex, "key-a", "lab-1", op)),
+                Some(RefusalCode::Conflict)
+            );
+        }
+        assert_eq!(
+            code(&send(
+                &mut ex,
+                "key-b",
+                "lab-1",
+                json!({"action":"vm.retire"})
+            )),
+            Some(RefusalCode::ForeignResource)
+        );
+        assert_eq!(ex.backend.nas.with(|s| s.calls.len()), calls);
+        ex.ownership =
+            serde_json::from_value(serde_json::to_value(&ex.ownership).unwrap()).unwrap();
+    }
+    assert_eq!(
+        ex.backend.nas.mutations(),
+        ["create guard-lab-1", "delete uuid-1"]
+    );
+    ex.backend.nas.with(|s| s.delete_fails = false);
+    let _ = ok(&send(
+        &mut ex,
+        "key-a",
+        "lab-1",
+        json!({"action":"vm.retire"}),
+    ));
+    assert!(ex.ownership.retiring_vms.is_empty());
 }
 
 #[test]
@@ -806,6 +961,15 @@ fn quota_math_counts_only_vms_and_refuses_unknown_templates() {
     .unwrap();
     own.insert(entry(ResourceKind::Vm, "b1", "worker-b", Some("lab-small")))
         .unwrap();
+    assert!(quota::check(&cfg, &own, &id("worker-a"), t).is_err());
+    let _ = own.vm_allocations.insert(
+        id("a1"),
+        crate::ownership::VmAllocation {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+        },
+    );
     let u = quota::check(&cfg, &own, &id("worker-a"), t).unwrap();
     assert_eq!((u.vms, u.vcpus, u.memory_mib, u.disk_gib), (2, 4, 4096, 40));
     assert_eq!(
