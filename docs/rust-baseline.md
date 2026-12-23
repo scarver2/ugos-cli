@@ -90,6 +90,13 @@ through RUSTUP_TOOLCHAIN because rustup default loses to the repository
 file. Commit hygiene runs on PRs. The history scan uses the GitHub token
 and optional Gitleaks license. Keep publishing secrets out of CI.
 
+The [first full-history run](https://github.com/scarver2/ugos-cli/actions/runs/51349841882)
+flagged a generic API key in [historical TLS documentation](https://github.com/scarver2/ugos-cli/blob/246de018ed35ab9d347465f4929dab85ec5634cd/docs/api-tls.md#L47-L48).
+The matched text names the rustls function `verify_tls13_signature_with_raw_key`.
+Gitleaks 8.24.3 reproduced exactly one finding over 260 commits.
+[The exception](../.gitleaksignore) matches that historical fingerprint only.
+Future commits and the rest of the document remain in scope.
+
 No hosted run was recorded for the starting SHA. For evidence on a specific
 commit, dispatch **CI** on the reviewed branch, compare the run head and
 quality log checkout to `git rev-parse HEAD`, then record the run URL and
