@@ -92,6 +92,35 @@ through RUSTUP_TOOLCHAIN because rustup default loses to the repository
 file. Commit hygiene runs on PRs. The history scan uses the GitHub token
 and optional Gitleaks license. Keep publishing secrets out of CI.
 
+### Reproduce the coverage gates (#20)
+
+Run from the repository root with Git history and the pinned tools on Linux
+x86-64. For PRs check out the head, not GitHub’s synthetic merge commit;
+set `BASE_SHA` to the target commit from the PR event. For a main baseline
+use a clean main checkout and stop after the workspace command.
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p test_coverage.py
+cargo llvm-cov --workspace --all-features --locked --fail-under-lines 31 \
+  --json --summary-only --output-path workspace.json
+cargo llvm-cov report --workspace --lcov --no-default-ignore-filename-regex \
+  --output-path changes.info
+python3 scripts/ci/changed_coverage.py changes.info "${BASE_SHA:?}"
+```
+
+CI saves `workspace.json` and `lines.tsv` (path, covered, total; final row
+`TOTAL`) in `coverage-linux-x86_64`. Compare two clean runs at the same main
+SHA before raising 31 to 47, then ratchet to 60, 75 and 90 as earned.
+Require `100 * covered >= floor * total`, not a rounded display:
+15,689/33,382 does not meet 47%. Never shrink the workspace denominator.
+
+The second export reuses the profiles without default filename filters so
+changed Rust tests count too. The gate intersects new-side Git hunks since
+the merge base with LCOV DA lines, using rename detection. It lists misses,
+passes 9/10 and fails 8/10. No executable changes is N/A. Missing history,
+report or changed-file records fail closed: even an uninstrumented new
+Rust file needs investigation rather than an assumed pass.
+
 The [first full-history run](https://github.com/scarver2/ugos-cli/actions/runs/51349841882)
 flagged a generic API key in [historical TLS documentation](https://github.com/scarver2/ugos-cli/blob/246de018ed35ab9d347465f4929dab85ec5634cd/docs/api-tls.md#L47-L48).
 The matched text names the rustls function `verify_tls13_signature_with_raw_key`.
