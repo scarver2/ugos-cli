@@ -10,6 +10,8 @@ permissions:
 
 jobs:
   release-please:
+    # A fork merging to main must not initiate the upstream publication chain.
+    if: github.repository == 'metaneutrons/ugos-cli'
     runs-on: ubuntu-latest
     environment: release
     timeout-minutes: 15

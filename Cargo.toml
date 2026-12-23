@@ -41,6 +41,11 @@ print_stdout = "warn"
 print_stderr = "warn"
 
 [workspace.dependencies]
+# Keep local crate requirements in sync through release-please-config.json.
+ugos-client = { path = "crates/ugos-client", version = "0.29.0" }
+ugos-guard = { path = "crates/ugos-guard", version = "0.29.0" }
+ugos-mcp = { path = "crates/ugos-mcp", version = "0.29.0" }
+
 anyhow = "1"
 # Installs the agent skill into the skill folders of AI tools, only after the
 # user agreed. LGPL-3.0-or-later, so it may sit under this GPL-3.0-or-later
