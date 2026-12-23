@@ -538,6 +538,30 @@ fn create_is_on_record_before_the_nas_is_asked() {
 }
 
 #[test]
+fn project_intent_failure_restores_the_previous_ledger() {
+    let dir = std::env::temp_dir().join(format!("ugos-project-intent-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut ex = executor(Fake::default());
+    let path = dir.join("ownership.json");
+    ex.ownership_file = Some(OwnershipFile::new(&path));
+    let audit = dir.join("audit.jsonl");
+    ex.audit = AuditLog::open(&audit).unwrap();
+    std::fs::create_dir(&audit).unwrap();
+    let body = req(
+        "r1",
+        "compose_project",
+        "test",
+        json!({"action":"compose.create","params":{"template":"web"}}),
+    );
+    let out = futures_block(ex.handle(&who("key-a"), &body));
+    assert!(matches!(out.outcome, Outcome::Refused { .. }));
+    assert!(ex.ownership.managed.is_empty());
+    assert_eq!(OwnershipFile::new(&path).load().unwrap(), ex.ownership);
+    assert!(ex.backend.calls.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn intent_write_failure_keeps_reservation_in_memory_and_on_disk() {
     let dir = std::env::temp_dir().join(format!("ugos-guard-intent-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

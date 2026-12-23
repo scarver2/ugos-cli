@@ -240,7 +240,13 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             ..base.clone()
         };
         if let Err(r) = self.record(intent) {
-            // Without an intent receipt nothing is attempted.
+            // No project mutation reached the NAS. A failed restoration
+            // leaves the pending record in place for operator review.
+            if matches!(request.op, crate::action::Action::ComposeCreate(_))
+                && let Some(snapshot) = previous
+            {
+                let _ = self.replace_ownership(snapshot);
+            }
             return Response {
                 schema: SCHEMA_VERSION,
                 request_id: base.request_id,
