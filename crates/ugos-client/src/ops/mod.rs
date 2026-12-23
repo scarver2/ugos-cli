@@ -22,6 +22,7 @@ pub mod dockerstream;
 pub mod dockerterm;
 pub mod dockerupdates;
 pub mod dockerview;
+pub mod doctor;
 pub mod fileserver;
 pub mod hw;
 pub mod logcenter;

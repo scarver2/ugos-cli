@@ -37,7 +37,7 @@ Everything that lists or shows (`vm list`, `docker ps`, `fs ls`, `system stat`,
 `user list`, `user show`, `user permissions`, `user otp-status`, `group list`, `net list`,
 `pool list`, `disk smart`, `hw fan show`, `time show`, `san lun list`,
 `recycle list`, `version folders`, `logcenter modules`, `update status`,
-`system about`, `log`, `docker logs`, `docker project-logs`, `docker oplog`,
+`system about`, `doctor`, `log`, `docker logs`, `docker project-logs`, `docker oplog`,
 `docker network-ls`, `docker network-show`, `docker network-check`,
 `docker updates`, `docker images`,
 `docker terminal-ls`) changes nothing and can be run freely. A few commands
@@ -175,3 +175,8 @@ The rules above hold for the tools as they do for the CLI.
   container.
 - An edit to an account must send its email address back, or UGOS blanks it.
   The CLI does that; if it says it cannot read the address, give `--email`.
+- `doctor` is the place to start when something does not work. A check that
+  is `unavailable` could not run (a refused read, a missing app, or something
+  the UGOS API does not expose) and is not a failure; do not look for more
+  access than the user gave to turn it into one. Its next steps are advice:
+  each one that changes something needs the user's yes like any other change.

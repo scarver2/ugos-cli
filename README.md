@@ -71,6 +71,10 @@ ugos-cli vm create debian --cores 4 --memory 8g --disk 50g --dry-run
 ugos-cli image upload ~/Downloads/debian.iso
 ugos-cli image upload https://example.org/debian.iso --name debian-13
 
+# Read-only diagnostics: model, firmware, what is known to work, and which
+# checks could not run and why (see docs/diagnostics.md)
+ugos-cli doctor
+
 # Host load and all VMs in one call
 ugos-cli overview
 
@@ -582,6 +586,7 @@ notes are kept because the reasoning is easy to lose and expensive to redo.
 | [api-versions.md](docs/api-versions.md) | The File Version Explorer |
 | [api-logcenter.md](docs/api-logcenter.md) | The event and transfer log, archiving, notifications |
 | [api-update.md](docs/api-update.md) | Firmware, configuration backup, resets, about, thumbnails |
+| [diagnostics.md](docs/diagnostics.md) | The `doctor` report, what it reads, model and firmware runbooks, recovery checklist |
 | [packaging.md](docs/packaging.md) | Release channels, signing and reproducibility |
 | [api-backup.md](docs/api-backup.md) | There is no data backup app; the configuration backup is in api-update.md |
 
@@ -606,6 +611,7 @@ notes are kept because the reasoning is easy to lose and expensive to redo.
 | **Group** | list, create, edit, delete, share permissions |
 | **Host** (`info`, `overview`) | CPU cores and memory; load plus every VM at once |
 | **System** | hardware and firmware info, live CPU/memory/disk/network/fan readings, processes, services |
+| **Diagnostics** (`doctor`) | read-only report: model, firmware and architecture, supported/unsupported/unknown capabilities, VM disk metadata, checks that tell a failed check from one that could not run, with evidence and advice; model runbooks in [docs/diagnostics.md](docs/diagnostics.md) |
 | **Download** | queue a URL for the NAS to fetch, list, check, status, remove |
 | **Files** (`fs`) | list a directory, list volumes, upload, download, create, rename, delete |
 | **Filesystem snapshots** (`snapshot`) | list folders, list, create, edit, delete, clone |

@@ -359,6 +359,12 @@ Change the image update settings of the Docker app: the reminder, the scheduled 
 - `target`: Target NAS name or host. Required when multiple targets are configured.
 - `time`: Time of day of the schedule, `HH:MM`.
 
+## ugos_doctor
+
+Read-only diagnostics: model, firmware and architecture, what is known to work on this NAS (supported, unsupported or unknown), VM disk metadata, and checks with pass, warn, fail, unavailable (could not run: access denied, app missing, not exposed by the API), unknown or not_applicable, each with its evidence and advice. Changes nothing
+
+- `target`: Target NAS name or host. Required when multiple targets are configured.
+
 ## ugos_fileservice_set
 
 Change the settings of a file service that runs. Refused if it is off: start it with the settings instead
