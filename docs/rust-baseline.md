@@ -109,8 +109,18 @@ restricted to the upstream repository. The [release workflow](../.github/workflo
 also accepts manual tags. It defaults to contents read, with job-level
 OIDC, attestation and contents writes, inherited secrets, channel App
 tokens and AUR SSH credentials. Protect the release environment and review
-tag provenance separately. Release builds use the lock. Archives include
-CLI and MCP, excluding the guard and owner tool. No release was exercised.
+tag provenance separately. Archives include CLI and MCP, excluding the
+guard and owner tool. No release was exercised.
+
+CI uses locked resolution. The existing release archive build can still
+resolve a stale tag lockfile, while crates publication uses `--locked`.
+This preserves recovery of existing staged tags. A branch fix cannot
+change a tag's lockfile. Before creating a release tag, run
+`cargo metadata --locked --format-version 1 > /dev/null` and the locked
+baseline on the intended commit. If the lock is stale, correct it in a
+reviewed PR first. For an old tag, compare its resolved graph to the
+recorded build inputs before resuming. If they differ, stop promotion and
+prepare a corrected version. Never move a published tag.
 
 Release Please tracks the workspace version and three shared path versions.
 A disposable 0.30.0 manifest simulation followed by
