@@ -32,6 +32,51 @@ pub mod policy;
 pub mod recycle;
 pub mod san;
 pub mod shares;
+pub mod telemetry;
 pub mod update;
 pub mod users;
 pub mod versions;
+
+/// Bound guarded reports while the request holds the ownership lock.
+/// Direct clients keep their existing transport timeout.
+#[derive(Clone, Copy, Default)]
+struct ReportBudget(Option<tokio::time::Instant>);
+
+impl ReportBudget {
+    fn guarded() -> Self {
+        Self(Some(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(6),
+        ))
+    }
+
+    async fn read<T>(
+        self,
+        work: impl Future<Output = crate::error::Result<T>>,
+    ) -> crate::error::Result<T> {
+        let Some(end) = self.0 else { return work.await };
+        let now = tokio::time::Instant::now();
+        let timeout = || crate::error::UgosError::Refused("report read timed out".into());
+        if now >= end {
+            return Err(timeout());
+        }
+        let deadline = end.min(now + std::time::Duration::from_secs(1));
+        tokio::time::timeout_at(deadline, work)
+            .await
+            .map_err(|_| timeout())?
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::ReportBudget;
+    use tokio::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn a_slow_read_does_not_discard_prior_results_or_start_overdue_work() {
+        let budget = ReportBudget(Some(Instant::now() + Duration::from_millis(50)));
+        let first = budget.read(async { Ok(1) }).await;
+        assert!(budget.read::<()>(std::future::pending()).await.is_err());
+        assert!(budget.read(async { Ok(2) }).await.is_err());
+        assert_eq!(first.ok(), Some(1));
+    }
+}

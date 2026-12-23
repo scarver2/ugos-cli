@@ -1769,6 +1769,13 @@ Show name, model, serial, version, run time, hardware and warranty of the NAS
 
 - `target`: Target NAS name or host. Required when multiple targets are configured.
 
+## ugos_system_capacity
+
+Capacity snapshot, read only: host CPU and memory, storage pressure per pool and volume, CPU and memory per VM and container, each figure with its unit, source endpoint, sample age, kind (actual, assigned, configured, derived) and availability (ok, stale, unavailable, denied, unsupported, error). Unknown values are null, never 0; assigned memory is not free capacity. `providers` says which sources could be read
+
+- `stale_after`: Seconds after which a time-stamped sample counts as stale. Default 120.
+- `target`: Target NAS name or host. Required when multiple targets are configured.
+
 ## ugos_system_finder
 
 Show the finder switches: improvement plan and findable from the web

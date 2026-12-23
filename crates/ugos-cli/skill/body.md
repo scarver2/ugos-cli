@@ -33,7 +33,8 @@ the user asked for exactly that.
 ## Reading is safe, writing is not
 
 Everything that lists or shows (`vm list`, `docker ps`, `fs ls`, `system stat`,
-`snapshot list`, `share list`, `share acl show`, `smb status`, `ftp status`,
+`system capacity`, `snapshot list`,
+`share list`, `share acl show`, `smb status`, `ftp status`,
 `user list`, `user show`, `user permissions`, `user otp-status`, `group list`, `net list`,
 `pool list`, `disk smart`, `hw fan show`, `time show`, `san lun list`,
 `recycle list`, `version folders`, `logcenter modules`, `update status`,
@@ -45,6 +46,12 @@ that read also write when given arguments: `user password-rules`,
 `user password-expiry`, `update config`, `smb discovery`, `logcenter filemgr`
 show without arguments and change with them. Use `-o json` when you are going
 to parse the output.
+
+For whether a VM or container still fits, read `system capacity -o json`. Each
+figure says where it came from, how old it is, whether it is `actual`,
+`assigned`, `configured` or `derived`, and whether it could be read. A `null`
+value is unknown, not zero; memory assigned to a guest is not free capacity;
+and a source in `providers` that is not `ok` means the lists may be incomplete.
 
 Ask the user before running any command that changes or removes something:
 

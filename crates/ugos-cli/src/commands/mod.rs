@@ -20,6 +20,7 @@ mod recycle;
 mod san;
 mod secret;
 mod share;
+mod telemetry;
 mod update;
 mod user;
 mod versions;
@@ -394,6 +395,9 @@ async fn system(
                 }
                 OutputFormat::Json => output::print_json(w, &svcs)?,
             }
+        }
+        SystemAction::Capacity { stale_after } => {
+            telemetry::capacity(client, *stale_after, fmt, w).await?;
         }
         SystemAction::About => update::about_cmd(client, fmt, w).await?,
         SystemAction::Ports => update::ports_cmd(client, fmt, w).await?,
