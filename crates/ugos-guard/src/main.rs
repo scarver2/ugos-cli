@@ -414,6 +414,7 @@ fn spends_without_intent(
     if config.grants.is_none()
         && absent(store.path())
         && absent(&store.marker_path())
+        && absent(&store.provisioning_path())
         && !log
             .receipts()
             .iter()
@@ -485,12 +486,7 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
         Ok(log) => log,
         Err(e) => return report(json!({"ok": false, "error": e.to_string()}), EXIT_BROKEN),
     };
-    let Ok(unrecorded) = spends_without_intent(&config, &log) else {
-        return report(
-            json!({"ok":false,"error":"grant ledger unavailable"}),
-            EXIT_BROKEN,
-        );
-    };
+
     let unfinished = unfinished_intents(&log);
     let Ok(ownership) = config.ownership_file().load() else {
         return report(
@@ -512,6 +508,21 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
     };
     let pending_vms = pending(ugos_guard::ResourceKind::Vm);
     let pending_projects = pending(ugos_guard::ResourceKind::ComposeProject);
+    let Ok(unrecorded) = spends_without_intent(&config, &log) else {
+        return report(
+            json!({
+                "ok": false,
+                "error": "grant ledger unavailable",
+                "receipts": receipts.len(),
+                "head": receipts.last().map(|r| &r.hash),
+                "unfinished": unfinished,
+                "pending_vms": pending_vms,
+                "pending_projects": pending_projects,
+                "spends_without_intent": null,
+            }),
+            EXIT_BROKEN,
+        );
+    };
     let code = if unrecorded.is_empty()
         && unfinished.is_empty()
         && pending_vms.is_empty()
@@ -666,6 +677,31 @@ mod tests {
         assert!(!store.path().exists());
         assert_eq!(fs::read(marker).unwrap(), evidence);
         assert_eq!(fs::read(cfg.audit_path()).unwrap(), audit);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn interrupted_spend_survives_loss_of_both_nonce_files() {
+        let state = temp_state("audit-both");
+        let mut cfg = config(&state);
+        let path = state.join("disabled.json");
+        fs::write(&path, config_json(&state).to_string()).unwrap();
+        cfg.grants = Some(ugos_guard::grant::GrantConfig {
+            trusted_keys: vec![],
+            max_ttl_secs: 600,
+            clock_skew_secs: 30,
+            revocation_file: None,
+        });
+        provision_grants(&cfg, None).unwrap();
+        let store = NonceStore::new(state.join(GRANT_NONCE_FILE));
+        store.spend("nonce", "r-1", 600, 1).unwrap();
+        fs::remove_file(store.path()).unwrap();
+        fs::remove_file(store.marker_path()).unwrap();
+        let result = verify_audit(Some(&path));
+        let reset = provision_grants(&cfg, None);
+        assert_eq!(result, ExitCode::from(EXIT_BROKEN));
+        assert!(reset.is_err());
+        assert!(!store.path().exists() && !store.marker_path().exists());
         fs::remove_dir_all(state).unwrap();
     }
 

@@ -94,6 +94,14 @@ impl NonceStore {
         PathBuf::from(marker)
     }
 
+    /// Independent provisioning record retained across nonce-file loss.
+    #[must_use]
+    pub fn provisioning_path(&self) -> PathBuf {
+        let mut name = std::ffi::OsString::from("provisioned-");
+        name.push(self.path.file_name().unwrap_or_default());
+        self.path.with_file_name(name)
+    }
+
     /// Create an empty ledger exactly once, under the operator's state lock.
     ///
     /// # Errors
@@ -116,6 +124,8 @@ impl NonceStore {
         }
         // Keep a separate, durable first-use marker even for an interruption
         // before the first intent. Losing the ledger must never look fresh.
+        opts.open(self.provisioning_path())?.sync_all()?;
+        sync_parent(&self.path)?;
         opts.open(self.marker_path())?.sync_all()?;
         sync_parent(&self.path)?;
         let mut file = opts.open(&self.path)?;
@@ -139,6 +149,17 @@ impl NonceStore {
     }
 
     fn save(&self, spent: &Spent) -> std::io::Result<()> {
+        // Backfill intact legacy stores before committing a new spend.
+        let record = self.provisioning_path();
+        match fs::symlink_metadata(&record) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(std::io::ErrorKind::InvalidData.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::File::create_new(&record)?.sync_all()?;
+                sync_parent(&record)?;
+            }
+            Err(e) => return Err(e),
+        }
         write_atomic(&self.path, &serde_json::to_vec_pretty(spent)?)
     }
 
