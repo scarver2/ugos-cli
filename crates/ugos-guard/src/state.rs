@@ -6,6 +6,9 @@
 //! - The directory path is made canonical once, when it is opened, and every
 //!   file is addressed as a single name inside it. A name with a separator,
 //!   `..` or anything else outside the [`CanonicalId`] rules is refused.
+//! - On Unix each canonical ancestor must be controlled by root or the
+//!   guard account. Shared writable ancestors must have the sticky bit.
+//!   The open directory handle pins its identity across lock waits.
 //! - The directory and each file must not be a symbolic link. A file is
 //!   checked before it is used and again after every lock is taken.
 //! - On Unix the directory and each file must belong to the account the
@@ -74,6 +77,8 @@ pub struct StateDir {
     root: PathBuf,
     #[cfg(unix)]
     uid: u32,
+    #[cfg(unix)]
+    directory: std::sync::Arc<File>,
 }
 
 /// The exclusive state lock. Dropping it releases the lock.
@@ -102,8 +107,15 @@ impl StateDir {
     ///
     /// Returns a [`StateError`] when the path is a link, not a directory, not
     /// the guard account's own, writable by others, or when the guard runs as
-    /// root.
+    /// root. Non-Unix systems lack the required file identity checks.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StateError> {
+        if !cfg!(unix) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "persistent guard state requires Unix ownership and file identity checks",
+            )
+            .into());
+        }
         let given = path.as_ref();
         let meta = fs::symlink_metadata(given)?;
         if meta.file_type().is_symlink() {
@@ -120,6 +132,11 @@ impl StateDir {
             if meta.mode() & 0o022 != 0 {
                 return Err(StateError::Writable(root));
             }
+            check_ancestors(&root, meta.uid())?;
+            let directory = std::sync::Arc::new(File::open(&root)?);
+            if !same_file(&meta, &directory.metadata()?) {
+                return Err(StateError::Swapped(root));
+            }
             let uid = match current_uid(&root) {
                 Ok(uid) => uid,
                 Err(StateError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -130,14 +147,33 @@ impl StateDir {
             if uid == 0 {
                 return Err(StateError::Root);
             }
-            let dir = Self { root, uid };
-            dir.check_meta(&dir.root, &meta)?;
+            let dir = Self {
+                root,
+                uid,
+                directory,
+            };
+            dir.check_root()?;
             Ok(dir)
         }
         #[cfg(not(unix))]
         {
             Ok(Self { root })
         }
+    }
+
+    fn check_root(&self) -> Result<(), StateError> {
+        let current = fs::symlink_metadata(&self.root)?;
+        if !current.is_dir() {
+            return Err(StateError::Swapped(self.root.clone()));
+        }
+        #[cfg(unix)]
+        {
+            check_ancestors(&self.root, self.uid)?;
+            if !same_file(&current, &self.directory.metadata()?) {
+                return Err(StateError::Swapped(self.root.clone()));
+            }
+        }
+        self.check_meta(&self.root, &current)
     }
 
     /// The canonical directory path.
@@ -158,6 +194,7 @@ impl StateDir {
         if CanonicalId::parse(name).is_err() {
             return Err(StateError::BadName(name.to_owned()));
         }
+        self.check_root()?;
         let path = self.root.join(name);
         let _ = self.check_file(&path)?;
         Ok(path)
@@ -218,6 +255,14 @@ impl StateDir {
         Ok(file)
     }
 
+    fn checked_lock(&self, file: File) -> Result<StateLock, StateError> {
+        let path = self.file(LOCK_FILE)?;
+        if !same_file(&file.metadata()?, &self.required(&path)?) {
+            return Err(StateError::Swapped(path));
+        }
+        Ok(StateLock { _file: file })
+    }
+
     /// Take the exclusive lock, waiting for another holder to let go.
     ///
     /// # Errors
@@ -227,7 +272,7 @@ impl StateDir {
     pub fn lock(&self) -> Result<StateLock, StateError> {
         let file = self.open_lock_file()?;
         file.lock()?;
-        Ok(StateLock { _file: file })
+        self.checked_lock(file)
     }
 
     /// Take the exclusive lock if nobody holds it.
@@ -239,7 +284,7 @@ impl StateDir {
     pub fn try_lock(&self) -> Result<StateLock, StateError> {
         let file = self.open_lock_file()?;
         match file.try_lock() {
-            Ok(()) => Ok(StateLock { _file: file }),
+            Ok(()) => self.checked_lock(file),
             Err(fs::TryLockError::WouldBlock) => Err(StateError::Locked),
             Err(fs::TryLockError::Error(e)) => Err(e.into()),
         }
@@ -267,17 +312,52 @@ impl StateDir {
         self.load_under(lock)
     }
 
+    /// Initialize a fresh directory once, as a separate owner operation.
+    /// Never run during a request or to recover lost state.
+    ///
+    /// # Errors
+    ///
+    /// Refuses existing data, including an interrupted initialization.
+    pub fn initialize(&self) -> Result<(), StateError> {
+        let _lock = self.lock()?;
+        for entry in fs::read_dir(&self.root)? {
+            if entry?.file_name() != LOCK_FILE {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "state directory is not empty",
+                )
+                .into());
+            }
+        }
+        let audit = self.file(AUDIT_FILE)?;
+        create_private(&audit)?;
+        OwnershipFile::new(self.file(OWNERSHIP_FILE)?).save(&Ownership::default())?;
+        Ok(())
+    }
+
+    fn required(&self, path: &Path) -> Result<Metadata, StateError> {
+        self.check_file(path)?.ok_or_else(|| {
+            StateError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("required state missing: {}", path.display()),
+            ))
+        })
+    }
+
     fn load_under(&self, lock: StateLock) -> Result<Loaded, StateError> {
-        // Checked again now that the lock is held: what was true before
-        // waiting may not be true after.
-        let ownership_file = OwnershipFile::new(self.file(OWNERSHIP_FILE)?);
-        let ownership = ownership_file.load()?;
+        let record_path = self.file(OWNERSHIP_FILE)?;
         let audit_path = self.file(AUDIT_FILE)?;
-        create_private(&audit_path)?;
-        let audit = AuditLog::open(audit_path)?;
-        // Check again that nothing replaced either file while it was read.
-        let _ = self.file(OWNERSHIP_FILE)?;
-        let _ = self.file(AUDIT_FILE)?;
+        let record_meta = self.required(&record_path)?;
+        let audit_meta = self.required(&audit_path)?;
+        let ownership_file = OwnershipFile::new(&record_path);
+        let ownership = ownership_file.load()?;
+        let audit = AuditLog::open(&audit_path)?;
+        self.check_root()?;
+        for (path, original) in [(record_path, record_meta), (audit_path, audit_meta)] {
+            if !same_file(&original, &self.required(&path)?) {
+                return Err(StateError::Swapped(path));
+            }
+        }
         Ok(Loaded {
             lock,
             ownership,
@@ -287,7 +367,7 @@ impl StateDir {
     }
 }
 
-/// Create `path` empty and readable by its owner alone, unless it exists.
+/// Create a new empty file readable by its owner alone.
 /// The audit log appends to an existing file and keeps its mode, so this is
 /// what keeps it private whatever the process umask.
 fn create_private(path: &Path) -> Result<(), StateError> {
@@ -298,11 +378,8 @@ fn create_private(path: &Path) -> Result<(), StateError> {
         use std::os::unix::fs::OpenOptionsExt;
         let _ = options.mode(0o600);
     }
-    match options.open(path) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    options.open(path)?.sync_all()?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -314,6 +391,26 @@ fn same_file(a: &Metadata, b: &Metadata) -> bool {
 #[cfg(not(unix))]
 const fn same_file(_: &Metadata, _: &Metadata) -> bool {
     true
+}
+
+/// A writable non-sticky parent lets another account replace the path
+/// between checks. Only the guard account and root may own an ancestor.
+#[cfg(unix)]
+fn check_ancestors(root: &Path, uid: u32) -> Result<(), StateError> {
+    use std::os::unix::fs::MetadataExt;
+    for path in root.ancestors().skip(1) {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() {
+            return Err(StateError::Swapped(path.to_owned()));
+        }
+        if meta.uid() != 0 && meta.uid() != uid {
+            return Err(StateError::NotOwned(path.to_owned()));
+        }
+        if meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0 {
+            return Err(StateError::Writable(path.to_owned()));
+        }
+    }
+    Ok(())
 }
 
 /// The uid the guard runs as, learnt without `unsafe` or a new dependency:

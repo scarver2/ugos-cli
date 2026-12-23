@@ -25,6 +25,7 @@ struct Fake {
     existing: Mutex<BTreeSet<String>>,
     calls: Mutex<Vec<String>>,
     fail: bool,
+    disrupt_audit: Option<std::path::PathBuf>,
 }
 
 impl Backend for Fake {
@@ -42,6 +43,10 @@ impl Backend for Fake {
             ctx.request.op.name(),
             ctx.request.resource
         ));
+        if let Some(path) = &self.disrupt_audit {
+            std::fs::rename(path, path.with_extension("saved")).unwrap();
+            std::fs::create_dir(path).unwrap();
+        }
         if self.fail {
             return Err(crate::Refusal::new(
                 RefusalCode::BackendError,
@@ -354,7 +359,31 @@ fn administrator_needs_a_grant_for_foreign_resources() {
 }
 
 #[test]
-fn backend_failure_is_recorded_and_changes_no_ownership() {
+fn failed_project_create_needs_positive_evidence_to_release_custody() {
+    let mut ex = executor(Fake {
+        fail: true,
+        ..Fake::default()
+    });
+    let body = req(
+        "r1",
+        "compose_project",
+        "test",
+        json!({"action":"compose.create","params":{"template":"web"}}),
+    );
+    let out = futures_block(ex.handle(&who("key-a"), &body));
+    assert_eq!(code(&out.outcome), Some(RefusalCode::BackendError));
+    let pending = ex.ownership.managed.values().next().unwrap();
+    assert!(pending.backend_id.is_none());
+    let retry = body.replace("r1", "r2");
+    assert_eq!(
+        code(&futures_block(ex.handle(&who("key-a"), &retry)).outcome),
+        Some(RefusalCode::AlreadyExists)
+    );
+    assert_eq!(ex.backend.calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn backend_failure_is_recorded_and_retains_pending_custody() {
     let mut ex = executor(Fake {
         fail: true,
         ..Fake::default()
@@ -362,7 +391,13 @@ fn backend_failure_is_recorded_and_changes_no_ownership() {
     let out = create_vm(&mut ex, "key-a", "r1", "vm-a");
     assert_eq!(code(&out), Some(RefusalCode::BackendError));
     assert!(matches!(out, Outcome::Failed { .. }));
-    assert!(ex.ownership.managed.is_empty());
+    assert_eq!(ex.ownership.managed.len(), 1);
+    assert!(
+        ex.ownership
+            .managed
+            .values()
+            .all(|m| m.backend_id.is_none())
+    );
     let phases: Vec<Phase> = ex.audit.receipts().iter().map(|r| r.entry.phase).collect();
     assert_eq!(phases, [Phase::Intent, Phase::Outcome]);
     assert_eq!(ex.audit.unfinished().len(), 0);
@@ -478,7 +513,115 @@ fn create_is_on_record_before_the_nas_is_asked() {
     let r = futures_block(ex.handle(&who("key-a"), &body));
     assert_eq!(code(&r.outcome), Some(RefusalCode::BackendError));
     assert_eq!(*ex.backend.seen.lock().unwrap(), Some(true));
-    // The failed create took the reservation back off the record.
-    assert!(OwnershipFile::new(&path).load().unwrap().managed.is_empty());
+    let pending = OwnershipFile::new(&path).load().unwrap();
+    assert_eq!(pending, ex.ownership);
+    assert!(pending.pending_vm_creates(&ex.audit).next().unwrap().1);
+    assert_eq!(pending.managed.len(), 1);
+    assert!(pending.managed.values().all(|m| m.backend_id.is_none()));
+    let retry = body.replace("r1", "r2");
+    assert_eq!(
+        code(&futures_block(ex.handle(&who("key-a"), &retry)).outcome),
+        Some(RefusalCode::AlreadyExists)
+    );
+    let mut restarted = executor(Fake::default());
+    restarted.ownership = pending;
+    restarted.ownership_file = Some(OwnershipFile::new(&path));
+    assert_eq!(
+        code(&create_vm(&mut restarted, "key-a", "r3", "vm-a")),
+        Some(RefusalCode::AlreadyExists)
+    );
+    assert_eq!(
+        code(&create_vm(&mut restarted, "key-a", "r4", "vm-b")),
+        None
+    );
+    assert_eq!(OwnershipFile::new(&path).load().unwrap().managed.len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn project_intent_failure_restores_the_previous_ledger() {
+    let dir = std::env::temp_dir().join(format!("ugos-project-intent-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut ex = executor(Fake::default());
+    let path = dir.join("ownership.json");
+    ex.ownership_file = Some(OwnershipFile::new(&path));
+    let audit = dir.join("audit.jsonl");
+    ex.audit = AuditLog::open(&audit).unwrap();
+    std::fs::create_dir(&audit).unwrap();
+    let body = req(
+        "r1",
+        "compose_project",
+        "test",
+        json!({"action":"compose.create","params":{"template":"web"}}),
+    );
+    let out = futures_block(ex.handle(&who("key-a"), &body));
+    assert!(matches!(out.outcome, Outcome::Refused { .. }));
+    assert!(ex.ownership.managed.is_empty());
+    assert_eq!(OwnershipFile::new(&path).load().unwrap(), ex.ownership);
+    assert!(ex.backend.calls.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn intent_write_failure_keeps_reservation_in_memory_and_on_disk() {
+    let dir = std::env::temp_dir().join(format!("ugos-guard-intent-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ownership.json");
+    let mut ex = executor(Fake::default());
+    ex.ownership_file = Some(OwnershipFile::new(&path));
+    ex.audit = AuditLog::open(dir.join("absent").join("audit.jsonl")).unwrap();
+    std::fs::create_dir(dir.join("absent").join("audit.jsonl")).unwrap();
+    assert!(matches!(
+        create_vm(&mut ex, "key-a", "r1", "vm-a"),
+        Outcome::Refused { .. }
+    ));
+    assert!(ex.backend.calls.lock().unwrap().is_empty());
+    assert_eq!(ex.ownership.managed.len(), 1);
+    assert_eq!(OwnershipFile::new(&path).load().unwrap(), ex.ownership);
+    assert!(!ex.ownership.pending_vm_creates(&ex.audit).next().unwrap().1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parser_values_stay_out_of_refusals_and_audit() {
+    let mut ex = executor(Fake::default());
+    let response = futures_block(ex.handle(&who("key-a"), r#"{"schema":"private-marker"}"#));
+    assert_eq!(code(&response.outcome), Some(RefusalCode::InvalidRequest));
+    assert!(
+        !serde_json::to_string(&response)
+            .unwrap()
+            .contains("private-marker")
+    );
+    assert!(
+        !serde_json::to_string(ex.audit.receipts())
+            .unwrap()
+            .contains("private-marker")
+    );
+}
+
+#[test]
+fn missing_outcome_fails_closed_until_audit_is_reopened() {
+    let dir = std::env::temp_dir().join(format!("ugos-guard-outcome-{}", std::process::id()));
+    let path = dir.join("audit.jsonl");
+    let mut ex = executor(Fake {
+        disrupt_audit: Some(path.clone()),
+        ..Fake::default()
+    });
+    ex.audit = AuditLog::open(&path).unwrap();
+    let out = create_vm(&mut ex, "key-a", "r1", "vm-a");
+    assert!(matches!(out, Outcome::Failed { .. }));
+    assert_eq!(ex.audit.unfinished().len(), 1);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(path.with_extension("saved"), &path).unwrap();
+    ex.backend.disrupt_audit = None;
+    assert!(matches!(
+        create_vm(&mut ex, "key-a", "r2", "vm-b"),
+        Outcome::Refused { .. }
+    ));
+    assert_eq!(ex.backend.calls.lock().unwrap().len(), 1);
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.pop(), Some(b'\n'));
+    std::fs::write(&path, bytes).unwrap();
+    assert!(AuditLog::open(&path).is_err());
+    let _ = std::fs::remove_dir_all(dir);
 }

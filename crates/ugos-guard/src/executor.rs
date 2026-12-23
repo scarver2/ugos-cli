@@ -174,6 +174,30 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             Ok(a) => a,
             Err(r) => return Err(self.refuse(base, r)),
         };
+        if request.resource.kind == crate::id::ResourceKind::Vm
+            && let Some(record) = self.ownership.get(&request.resource)
+        {
+            let Some(id) = &record.backend_id else {
+                return Err(self.refuse(
+                    base,
+                    Refusal::new(
+                        RefusalCode::Conflict,
+                        "VM creation is unresolved; reconcile ownership before acting",
+                    ),
+                ));
+            };
+            if self.ownership.retiring_vms.contains(id)
+                && !matches!(request.op, crate::action::Action::VmRetire)
+            {
+                return Err(self.refuse(
+                    base,
+                    Refusal::new(
+                        RefusalCode::Conflict,
+                        "VM retirement is unresolved; only retirement reconciliation is permitted",
+                    ),
+                ));
+            }
+        }
         if allowance == Allowance::NeedsGrant {
             let grant = request.grant.clone().unwrap_or_default();
             if let Err(r) = self.grants.verify(&grant, &request, principal.id.as_str()) {
@@ -204,19 +228,11 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         };
         let class = request.op.class();
 
-        // A create is written down before the NAS is asked, so a crash or a
-        // failed save after the NAS made the resource can never leave it on
-        // the NAS with no owner on record. The reservation has no backend id
-        // until the create succeeds; it lives on disk only, so quota checks
-        // in the backend do not count the new resource twice.
-        let reservation = if class == ActionClass::Create {
-            let pending = self.new_record(&request, principal.id.clone(), None);
-            if let Err(r) = self.save_reservation(&pending) {
-                return self.refuse(base, r);
-            }
-            Some(pending)
-        } else {
-            None
+        // Reserve before dispatch. Only the backend's quota calculation
+        // sees the previous snapshot, so cancellation cannot lose custody.
+        let previous = match self.prepare_ownership(&request, &principal.id) {
+            Ok(view) => view,
+            Err(r) => return self.refuse(base, r),
         };
 
         let cleanup_volumes = if matches!(request.op, crate::action::Action::ComposeRemove) {
@@ -233,12 +249,12 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             ..base.clone()
         };
         if let Err(r) = self.record(intent) {
-            // No NAS mutation was dispatched. Undo only this unstarted create.
-            if let (Some(pending), Some(file)) = (reservation, &self.ownership_file)
-                && file.save(&self.ownership).is_err()
+            // No project mutation reached the NAS. A failed restoration
+            // leaves the pending record in place for operator review.
+            if matches!(request.op, crate::action::Action::ComposeCreate(_))
+                && let Some(snapshot) = previous
             {
-                // A failed rollback must not free the ID in memory.
-                let _ = self.ownership.insert(pending);
+                let _ = self.replace_ownership(snapshot);
             }
             return Response {
                 schema: SCHEMA_VERSION,
@@ -248,16 +264,24 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             };
         }
 
-        let managed = self.ownership.get(&request.resource).cloned();
-        let result = self
+        let view = previous.as_ref().unwrap_or(&self.ownership);
+        let managed = view.get(&request.resource).cloned();
+        let mut result = self
             .backend
             .execute(Context {
                 principal: &principal,
                 request: &request,
                 managed: managed.as_ref(),
-                ownership: &self.ownership,
+                ownership: view,
             })
             .await;
+
+        if let (Some(previous), Err(r)) = (previous, &result)
+            && r.create_not_sent
+            && let Err(save_error) = self.replace_ownership(previous)
+        {
+            result = Err(save_error);
+        }
 
         let result = result.and_then(|done| {
             self.apply_ownership(
@@ -270,31 +294,31 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             Ok(done.result)
         });
 
-        if let (Err(refusal), Some(pending)) = (&result, reservation) {
-            if matches!(request.op, crate::action::Action::ComposeCreate(_))
-                && !refusal.create_not_sent
-            {
-                // The durable reservation already exists. Preserve it in this
-                // process as well if dispatch or final persistence was uncertain.
-                let _ = self.ownership.remove(&request.resource);
-                let _ = self.ownership.insert(pending);
-            } else if let Some(file) = &self.ownership_file {
-                let _ = file.save(&self.ownership);
-            }
-        }
-
         let (outcome, ok, refusal) = match result {
             Ok(value) => (Outcome::Ok { result: value }, true, None),
             Err(r) => (Outcome::Failed { refusal: r.clone() }, false, Some(r)),
         };
-        let receipt = self
-            .record(Entry {
-                phase: Phase::Outcome,
-                ok,
-                refusal,
-                ..base.clone()
-            })
-            .ok();
+        let receipt = match self.record(Entry {
+            phase: Phase::Outcome,
+            ok,
+            refusal,
+            ..base.clone()
+        }) {
+            Ok(hash) => Some(hash),
+            Err(_) => {
+                return Response {
+                    schema: SCHEMA_VERSION,
+                    request_id: base.request_id,
+                    outcome: Outcome::Failed {
+                        refusal: Refusal::new(
+                            RefusalCode::BackendError,
+                            "outcome audit failed; action may have completed, reconcile before retrying",
+                        ),
+                    },
+                    receipt: None,
+                };
+            }
+        };
         Response {
             schema: SCHEMA_VERSION,
             request_id: base.request_id,
@@ -324,18 +348,39 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         }
     }
 
-    fn save_reservation(&self, pending: &Managed) -> Result<(), Refusal> {
-        let Some(file) = &self.ownership_file else {
-            return Ok(());
-        };
-        let mut reserved = self.ownership.clone();
-        reserved.insert(pending.clone())?;
-        file.save(&reserved).map_err(|e| {
-            Refusal::new(
-                RefusalCode::BackendError,
-                format!("the ownership record could not be saved, so nothing was created: {e}"),
-            )
-        })
+    fn prepare_ownership(
+        &mut self,
+        request: &Request,
+        owner: &crate::principal::PrincipalId,
+    ) -> Result<Option<Ownership>, Refusal> {
+        if request.op.class() == ActionClass::Create {
+            let mut reserved = self.ownership.clone();
+            reserved.insert(self.new_record(request, owner.clone(), None))?;
+            return self.replace_ownership(reserved).map(Some);
+        }
+        if matches!(request.op, crate::action::Action::VmRetire)
+            && let Some(id) = self
+                .ownership
+                .get(&request.resource)
+                .and_then(|m| m.backend_id.clone())
+        {
+            let mut next = self.ownership.clone();
+            let _ = next.retiring_vms.insert(id);
+            return self.replace_ownership(next).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn replace_ownership(&mut self, next: Ownership) -> Result<Ownership, Refusal> {
+        if let Some(file) = &self.ownership_file {
+            file.save(&next).map_err(|e| {
+                Refusal::new(
+                    RefusalCode::BackendError,
+                    format!("the ownership record could not be saved: {e}"),
+                )
+            })?;
+        }
+        Ok(std::mem::replace(&mut self.ownership, next))
     }
 
     fn apply_ownership(
@@ -350,23 +395,23 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             request.op,
             crate::action::Action::VmRetire | crate::action::Action::ComposeRemove
         );
-        let changed = if class == ActionClass::Create {
-            let record = self.new_record(request, owner, done.backend_id.clone());
-            self.ownership.insert(record)?;
-            true
+        if class == ActionClass::Create {
+            let mut next = self.ownership.clone();
+            let _ = next.remove(&request.resource);
+            next.insert(self.new_record(request, owner, done.backend_id.clone()))?;
+            if matches!(request.op, crate::action::Action::VmCreate(_))
+                && let Ok(size) =
+                    serde_json::from_value::<crate::ownership::VmAllocation>(done.result.clone())
+            {
+                let _ = next
+                    .vm_allocations
+                    .insert(request.resource.id.clone(), size);
+            }
+            let _ = self.replace_ownership(next)?;
         } else if removes && managed.is_some() {
-            let _ = self.ownership.remove(&request.resource);
-            true
-        } else {
-            false
-        };
-        if changed && let Some(file) = &self.ownership_file {
-            file.save(&self.ownership).map_err(|e| {
-                Refusal::new(
-                    RefusalCode::BackendError,
-                    format!("the ownership record could not be saved: {e}"),
-                )
-            })?;
+            let mut next = self.ownership.clone();
+            let _ = next.remove(&request.resource);
+            let _ = self.replace_ownership(next)?;
         }
         Ok(())
     }

@@ -6,8 +6,8 @@
 mod common;
 
 use serde_json::json;
-use ugos_client::types::syslog::User;
 use ugos_guard::RefusalCode;
+use ugos_guard::principal::SessionAccount;
 use ugos_guard::principal::{IdentityMap, NasAccountExpectation, NasRole, TransportIdentity};
 
 use common::{identities, who};
@@ -117,7 +117,7 @@ fn transport_identity_parse_follows_the_id_rules() {
 // --- the NAS account ---------------------------------------------------------
 
 /// A `user/current/user` answer, shaped as UGOS sends it, with synthetic values.
-fn account(over: &serde_json::Value) -> User {
+fn account(over: &serde_json::Value) -> SessionAccount {
     let mut v = json!({
         "username": "guard-svc",
         "uid": 1007,
@@ -200,4 +200,37 @@ fn the_expectation_refuses_unknown_fields() {
         json!({"username": "guard-svc", "role": "admin", "skip_check": true}),
     );
     assert!(r.is_err());
+}
+
+#[test]
+fn duplicate_transport_keys_cannot_replace_the_original_principal() {
+    let raw = r#"{"principals":{"key-a":{"id":"a","roles":["observer"]},"key-a":{"id":"b","roles":["administrator"]}}}"#;
+    assert!(IdentityMap::from_json(raw).is_err());
+}
+
+#[test]
+fn missing_or_ambiguous_account_status_is_not_approval() {
+    for key in [
+        "uid",
+        "username",
+        "role",
+        "disabled",
+        "expire_time",
+        "is_expired",
+    ] {
+        let mut v = json!({"username":"guard-svc","role":"admin","uid":1007,
+                           "disabled":false,"expire_time":-1,"is_expired":false});
+        let _ = v.as_object_mut().unwrap().remove(key);
+        assert!(
+            serde_json::from_value::<SessionAccount>(v).is_err(),
+            "{key}"
+        );
+    }
+    for time in [0, -2] {
+        assert!(
+            expect()
+                .check(&account(&json!({"expire_time":time})), NOW)
+                .is_err()
+        );
+    }
 }
