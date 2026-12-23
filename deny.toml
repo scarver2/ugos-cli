@@ -8,8 +8,10 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# Include maintenance notices in transitive dependencies.
+unmaintained = "all"
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono maintenance notice; required transitively by rmcp and its schemars feature; remove when rmcp drops chrono or RustSec withdraws the notice" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono maintenance notice; required transitively by rmcp and its schemars feature; remove when rmcp and schemars no longer pull in chrono or RustSec withdraws the notice" },
 ]
 
 [licenses]
@@ -19,13 +21,12 @@ allow = [
     "GPL-3.0-or-later",  # this project itself
     "LGPL-3.0-or-later", # agent-skill-installer; weaker copyleft, GPL-3.0 compatible
     "MPL-2.0",           # option-ext, through dirs; MPL 2.0 is GPL-3.0 compatible
-    # webpki-roots. Permissive in substance, but there is no FSF statement on
+    # webpki-root-certs. Permissive in substance, but there is no FSF statement on
     # GPL compatibility. Its content is a certificate list, not code.
     "CDLA-Permissive-2.0",
     "MIT",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
-    "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",

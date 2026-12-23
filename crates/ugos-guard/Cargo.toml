@@ -36,6 +36,4 @@ thiserror.workspace = true
 # The guard binary's runtime, the lazy NAS connection and the front ends'
 # transport process with its timeout.
 tokio.workspace = true
-# Path only: the guard is not published, and a pinned version here would
-# have to follow every release.
-ugos-client = { path = "../ugos-client" }
+ugos-client.workspace = true
