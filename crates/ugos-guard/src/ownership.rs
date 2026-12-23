@@ -17,6 +17,7 @@ use crate::refusal::{Refusal, RefusalCode};
 
 /// One managed resource.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Managed {
     /// The resource.
     pub resource: ResourceRef,
@@ -47,12 +48,12 @@ pub struct VmAllocation {
 
 /// Managed and protected resources.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ownership {
     /// Managed resources by reference.
-    #[serde(default)]
+    #[serde(deserialize_with = "crate::unique_map::deserialize")]
     pub managed: BTreeMap<String, Managed>,
     /// Resources no action may touch, whoever asks.
-    #[serde(default)]
     pub protected: BTreeSet<ResourceRef>,
     /// Allocations keyed by canonical VM id, independent of later template edits.
     #[serde(default)]
@@ -147,6 +148,31 @@ pub struct OwnershipFile {
     path: PathBuf,
 }
 
+/// Keep the handle until the rename is durable. A failed save may remove
+/// only the file created by this call, never another writer's replacement.
+struct StagedRecord<'a> {
+    path: &'a Path,
+    file: fs::File,
+}
+
+impl StagedRecord<'_> {
+    #[cfg(unix)]
+    fn still_owned(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        matches!((self.file.metadata(), fs::symlink_metadata(self.path)),
+            (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino() && b.nlink() == 1)
+    }
+}
+
+impl Drop for StagedRecord<'_> {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.still_owned() {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
 impl OwnershipFile {
     /// The record at `path`.
     #[must_use]
@@ -160,7 +186,7 @@ impl OwnershipFile {
         &self.path
     }
 
-    /// Read the record. A missing file is an empty record.
+    /// Read the record. Missing state requires operator recovery.
     ///
     /// # Errors
     ///
@@ -171,7 +197,6 @@ impl OwnershipFile {
         match fs::read_to_string(&self.path) {
             Ok(text) => serde_json::from_str(&text)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ownership::default()),
             Err(e) => Err(e),
         }
     }
@@ -188,10 +213,25 @@ impl OwnershipFile {
         let tmp = PathBuf::from(tmp);
         let text = serde_json::to_string_pretty(ownership)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut options = fs::OpenOptions::new();
+        let _ = options.write(true).create_new(true);
+        #[cfg(unix)]
         {
-            let mut file = fs::File::create(&tmp)?;
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = options.mode(0o600);
+        }
+        let mut staged = StagedRecord {
+            path: &tmp,
+            file: options.open(&tmp)?,
+        };
+        {
+            let file = &mut staged.file;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
+            #[cfg(unix)]
+            if !staged.still_owned() {
+                return Err(std::io::Error::other("ownership staging file changed"));
+            }
         }
         fs::rename(&tmp, &self.path)?;
         let parent = self

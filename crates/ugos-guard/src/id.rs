@@ -92,7 +92,11 @@ pub enum ResourceKind {
 }
 
 /// One resource: its kind and canonical id.
+///
+/// Unknown fields are rejected, so an `owner` beside the id fails to parse
+/// instead of being silently dropped.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceRef {
     /// The kind.
     pub kind: ResourceKind,
