@@ -1,0 +1,205 @@
+//! The fixed list of actions the guard knows.
+//!
+//! Nothing outside this enum can reach the NAS through the guard: there is no
+//! passthrough variant, no raw API path and no free-form flag list. Each
+//! variant carries typed parameters that reject unknown fields, so a hidden
+//! `privileged: true` fails to parse instead of being ignored.
+
+use serde::{Deserialize, Serialize};
+
+use crate::id::{CanonicalId, ResourceKind};
+use crate::refusal::{Refusal, RefusalCode};
+
+/// How much an action changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionClass {
+    /// Reads only.
+    Read,
+    /// Makes a new resource.
+    Create,
+    /// Changes the state of an existing resource without losing data.
+    Operate,
+    /// Loses data or removes a resource: revert, retire, remove.
+    Destroy,
+}
+
+/// Parameters of [`Action::VmCreate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmCreate {
+    /// The approved template to clone.
+    pub template: CanonicalId,
+}
+
+/// Parameters of [`Action::VmStop`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmStop {
+    /// Pull the plug instead of asking the guest to shut down.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Parameters of [`Action::VmRevert`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmRevert {
+    /// The snapshot to return to, by its UGOS name.
+    pub snapshot: CanonicalId,
+}
+
+/// Parameters of [`Action::ComposeCreate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeCreate {
+    /// The approved project template to instantiate.
+    pub template: CanonicalId,
+}
+
+/// Parameters of [`Action::InventoryList`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryList {
+    /// Which kind to list.
+    pub kind: ResourceKind,
+}
+
+/// Every action, with its parameters.
+///
+/// The wire form is `{"action": "vm.start"}` for an action without
+/// parameters and `{"action": "vm.stop", "params": {...}}` for one with them.
+/// An action that has parameters needs `params`, even if only `{}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "params", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum Action {
+    /// The caller's own managed resources of one kind.
+    #[serde(rename = "inventory.list")]
+    InventoryList(InventoryList),
+    /// The read-only compatibility and access report.
+    #[serde(rename = "diagnostics.run")]
+    DiagnosticsRun,
+    /// A capacity and telemetry snapshot.
+    #[serde(rename = "telemetry.snapshot")]
+    TelemetrySnapshot,
+
+    /// Clone an approved template into a new disposable VM.
+    #[serde(rename = "vm.create")]
+    VmCreate(VmCreate),
+    /// Power on.
+    #[serde(rename = "vm.start")]
+    VmStart,
+    /// Shut down. Takes `params`, even if only `{}`.
+    #[serde(rename = "vm.stop")]
+    VmStop(VmStop),
+    /// Take a snapshot.
+    #[serde(rename = "vm.snapshot")]
+    VmSnapshot,
+    /// Return to a snapshot, losing what changed since.
+    #[serde(rename = "vm.revert")]
+    VmRevert(VmRevert),
+    /// Shut down and delete the VM and its disks.
+    #[serde(rename = "vm.retire")]
+    VmRetire,
+
+    /// Instantiate an approved Compose template.
+    #[serde(rename = "compose.create")]
+    ComposeCreate(ComposeCreate),
+    /// Start the project.
+    #[serde(rename = "compose.start")]
+    ComposeStart,
+    /// Stop the project.
+    #[serde(rename = "compose.stop")]
+    ComposeStop,
+    /// Restart the project.
+    #[serde(rename = "compose.restart")]
+    ComposeRestart,
+    /// The project's state.
+    #[serde(rename = "compose.status")]
+    ComposeStatus,
+    /// Stop and remove the project, its containers and its volumes.
+    #[serde(rename = "compose.remove")]
+    ComposeRemove,
+}
+
+impl Action {
+    /// The stable wire name, such as `vm.start`.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::InventoryList(_) => "inventory.list",
+            Self::DiagnosticsRun => "diagnostics.run",
+            Self::TelemetrySnapshot => "telemetry.snapshot",
+            Self::VmCreate(_) => "vm.create",
+            Self::VmStart => "vm.start",
+            Self::VmStop(_) => "vm.stop",
+            Self::VmSnapshot => "vm.snapshot",
+            Self::VmRevert(_) => "vm.revert",
+            Self::VmRetire => "vm.retire",
+            Self::ComposeCreate(_) => "compose.create",
+            Self::ComposeStart => "compose.start",
+            Self::ComposeStop => "compose.stop",
+            Self::ComposeRestart => "compose.restart",
+            Self::ComposeStatus => "compose.status",
+            Self::ComposeRemove => "compose.remove",
+        }
+    }
+
+    /// How much the action changes.
+    #[must_use]
+    pub const fn class(&self) -> ActionClass {
+        match self {
+            Self::InventoryList(_)
+            | Self::DiagnosticsRun
+            | Self::TelemetrySnapshot
+            | Self::ComposeStatus => ActionClass::Read,
+            Self::VmCreate(_) | Self::ComposeCreate(_) => ActionClass::Create,
+            Self::VmStart
+            | Self::VmStop(_)
+            | Self::VmSnapshot
+            | Self::ComposeStart
+            | Self::ComposeStop
+            | Self::ComposeRestart => ActionClass::Operate,
+            Self::VmRevert(_) | Self::VmRetire | Self::ComposeRemove => ActionClass::Destroy,
+        }
+    }
+
+    /// The only resource kind the action may name.
+    #[must_use]
+    pub const fn resource_kind(&self) -> ResourceKind {
+        match self {
+            Self::InventoryList(_) | Self::DiagnosticsRun | Self::TelemetrySnapshot => {
+                ResourceKind::Host
+            }
+            Self::VmCreate(_)
+            | Self::VmStart
+            | Self::VmStop(_)
+            | Self::VmSnapshot
+            | Self::VmRevert(_)
+            | Self::VmRetire => ResourceKind::Vm,
+            Self::ComposeCreate(_)
+            | Self::ComposeStart
+            | Self::ComposeStop
+            | Self::ComposeRestart
+            | Self::ComposeStatus
+            | Self::ComposeRemove => ResourceKind::ComposeProject,
+        }
+    }
+
+    /// Check the action against the resource kind it names.
+    ///
+    /// # Errors
+    ///
+    /// Refuses with [`RefusalCode::InvalidRequest`] when the kinds disagree.
+    pub fn check_kind(&self, kind: ResourceKind) -> Result<(), Refusal> {
+        if kind == self.resource_kind() {
+            Ok(())
+        } else {
+            Err(Refusal::new(
+                RefusalCode::InvalidRequest,
+                format!("{} does not apply to that kind of resource", self.name()),
+            ))
+        }
+    }
+}

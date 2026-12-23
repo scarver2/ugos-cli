@@ -2486,6 +2486,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ugos-guard"
+version = "0.29.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "ugos-client",
+]
+
+[[package]]
 name = "ugos-mcp"
 version = "0.29.0"
 dependencies = [

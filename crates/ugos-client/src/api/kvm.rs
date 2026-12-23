@@ -362,6 +362,129 @@ async fn resolve_vm(client: &UgosClient, name: &str) -> Result<(String, String)>
 
 // ── Implementation ──────────────────────────────────────────────────
 
+impl UgosClient {
+    /// Use the supplied internal VM ID without resolving display names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the NAS request fails.
+    pub async fn vm_start_by_id(&self, uuid: &str, display: &str) -> Result<()> {
+        let started: Result<ResultWrapper<String>> = self
+            .do_get(
+                "kvm/manager/PowerOn",
+                &[("name", uuid), ("virtualMachineDisplayName", display)],
+            )
+            .await;
+        started.map(|_| ())
+    }
+
+    /// Use the supplied internal VM ID without resolving display names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the NAS request fails.
+    pub async fn vm_stop_by_id(&self, uuid: &str, display: &str, force: bool) -> Result<()> {
+        let endpoint = if force {
+            "kvm/manager/ForcedShutdown"
+        } else {
+            "kvm/manager/Shutdown"
+        };
+        let _: ResultWrapper<String> = self
+            .do_get(
+                endpoint,
+                &[("name", uuid), ("virtualMachineDisplayName", display)],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Use the supplied internal VM ID without resolving display names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the NAS request fails.
+    pub async fn vm_delete_by_id(&self, uuid: &str, display: &str) -> Result<()> {
+        let _: ResultWrapper<String> = self
+            .do_get(
+                "kvm/manager/DeleteVirtualMachine",
+                &[("name", uuid), ("virtualMachineDisplayName", display)],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Use the supplied internal VM ID without resolving display names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the NAS request fails.
+    pub async fn snapshot_list_by_id(&self, uuid: &str) -> Result<Vec<Snapshot>> {
+        let resp: ResultWrapper<Vec<Snapshot>> = self
+            .get_with_params("kvm/manager/ShowListSnapshot", &[("name", uuid)])
+            .await?;
+        Ok(resp.result)
+    }
+
+    /// Use the supplied internal VM ID without resolving display names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the NAS request fails.
+    pub async fn snapshot_create_by_id(&self, uuid: &str, display: &str) -> Result<String> {
+        let resp: SnapshotCreated = self
+            .do_get(
+                "kvm/manager/GenerateSnapshot",
+                &[("name", uuid), ("virtualMachineDisplayName", display)],
+            )
+            .await?;
+        Ok(resp.snapshot_display_name)
+    }
+
+    /// Use the supplied internal VM ID without resolving display names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the NAS request fails.
+    pub async fn snapshot_revert_by_id(
+        &self,
+        uuid: &str,
+        name: &str,
+        snapshot_first: bool,
+    ) -> Result<()> {
+        let _: ResultWrapper<String> = self
+            .do_get(
+                "kvm/manager/RevertSnapshot",
+                &[
+                    ("virtualMachineName", uuid),
+                    ("snapshotName", name),
+                    (
+                        "createSnapshot",
+                        if snapshot_first { "true" } else { "false" },
+                    ),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Send a single VM create and return only the provider's response.
+    /// Unlike the interactive command, never look up a UUID by display name.
+    /// An empty result does not prove that no guest was created.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage resolution, transport or response errors without
+    /// replaying the create, including when the session expires.
+    pub async fn vm_create_once(&self, spec: &VmDetail) -> Result<String> {
+        let mut spec = spec.clone();
+        resolve_storage_uuid(self, &mut spec).await?;
+        let created: ResultWrapper<String> = self
+            .do_post("kvm/manager/CreateVirtualMachine", &spec)
+            .await?;
+        Ok(created.result)
+    }
+}
+
 impl KvmApi for UgosClient {
     // ── VM ──────────────────────────────────────────────────────────
 
@@ -379,16 +502,7 @@ impl KvmApi for UgosClient {
 
     async fn vm_start(&self, name: &str) -> Result<()> {
         let (uuid, display) = resolve_vm(self, name).await?;
-        let started: Result<ResultWrapper<String>> = self
-            .get_with_params(
-                "kvm/manager/PowerOn",
-                &[
-                    ("name", uuid.as_str()),
-                    ("virtualMachineDisplayName", display.as_str()),
-                ],
-            )
-            .await;
-        if let Err(e) = started {
+        if let Err(e) = self.vm_start_by_id(&uuid, &display).await {
             return Err(explain_start_failure(self, name, e).await);
         }
         Ok(())
@@ -396,21 +510,7 @@ impl KvmApi for UgosClient {
 
     async fn vm_stop(&self, name: &str, force: bool) -> Result<()> {
         let (uuid, display) = resolve_vm(self, name).await?;
-        let endpoint = if force {
-            "kvm/manager/ForcedShutdown"
-        } else {
-            "kvm/manager/Shutdown"
-        };
-        let _: ResultWrapper<String> = self
-            .get_with_params(
-                endpoint,
-                &[
-                    ("name", uuid.as_str()),
-                    ("virtualMachineDisplayName", display.as_str()),
-                ],
-            )
-            .await?;
-        Ok(())
+        self.vm_stop_by_id(&uuid, &display, force).await
     }
 
     async fn vm_reboot(&self, name: &str, force: bool) -> Result<()> {
@@ -435,16 +535,7 @@ impl KvmApi for UgosClient {
 
     async fn vm_delete(&self, name: &str) -> Result<()> {
         let (uuid, display) = resolve_vm(self, name).await?;
-        let _: ResultWrapper<String> = self
-            .get_with_params(
-                "kvm/manager/DeleteVirtualMachine",
-                &[
-                    ("name", uuid.as_str()),
-                    ("virtualMachineDisplayName", display.as_str()),
-                ],
-            )
-            .await?;
-        Ok(())
+        self.vm_delete_by_id(&uuid, &display).await
     }
 
     async fn vm_create(&self, spec: &VmDetail) -> Result<String> {
@@ -508,26 +599,14 @@ impl KvmApi for UgosClient {
 
     async fn snapshot_list(&self, vm: &str) -> Result<Vec<Snapshot>> {
         let (uuid, _) = resolve_vm(self, vm).await?;
-        let resp: ResultWrapper<Vec<Snapshot>> = self
-            .get_with_params("kvm/manager/ShowListSnapshot", &[("name", uuid.as_str())])
-            .await?;
-        Ok(resp.result)
+        self.snapshot_list_by_id(&uuid).await
     }
 
     async fn snapshot_create(&self, vm: &str) -> Result<String> {
         // `name` is the VM's UUID here, not a snapshot name: UGOS picks the
         // snapshot name itself and reports it back.
         let (uuid, display) = resolve_vm(self, vm).await?;
-        let resp: SnapshotCreated = self
-            .get_with_params(
-                "kvm/manager/GenerateSnapshot",
-                &[
-                    ("name", uuid.as_str()),
-                    ("virtualMachineDisplayName", display.as_str()),
-                ],
-            )
-            .await?;
-        Ok(resp.snapshot_display_name)
+        self.snapshot_create_by_id(&uuid, &display).await
     }
 
     async fn snapshot_delete(&self, vm: &str, name: &str) -> Result<()> {
@@ -548,20 +627,8 @@ impl KvmApi for UgosClient {
 
     async fn snapshot_revert(&self, vm: &str, name: &str, snapshot_first: bool) -> Result<()> {
         let (uuid, _) = resolve_vm(self, vm).await?;
-        let _: ResultWrapper<String> = self
-            .get_with_params(
-                "kvm/manager/RevertSnapshot",
-                &[
-                    ("virtualMachineName", uuid.as_str()),
-                    ("snapshotName", name),
-                    (
-                        "createSnapshot",
-                        if snapshot_first { "true" } else { "false" },
-                    ),
-                ],
-            )
-            .await?;
-        Ok(())
+        self.snapshot_revert_by_id(&uuid, name, snapshot_first)
+            .await
     }
 
     async fn snapshot_describe(&self, vm: &str, name: &str, description: &str) -> Result<()> {
