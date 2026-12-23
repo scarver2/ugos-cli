@@ -144,9 +144,8 @@ async fn lifecycle_requests_target_the_resolved_guest_once() {
 
     let log = server.all();
     assert_eq!(log.len(), 2 + 2 * paths.len());
-    for (pair, path) in log[2..].chunks_exact(2).zip(paths) {
-        assert!(pair[0].path.ends_with(LIST));
-        let hit = &pair[1];
+    for ([list, hit], path) in log[2..].as_chunks::<2>().0.iter().zip(paths) {
+        assert!(list.path.ends_with(LIST));
         assert_eq!(hit.method, "GET");
         assert!(hit.path.ends_with(&format!("/kvm/manager/{path}")));
         let request = hit.headers.lines().next().unwrap();
@@ -251,7 +250,7 @@ async fn volume_label_is_resolved_before_sending_guest_writes() {
     let spec = guest();
     assert_eq!(client.vm_create_once(&spec).await.unwrap(), "created-id");
     client.vm_update(&spec).await.unwrap();
-    assert!(spec.storage_uuid.is_empty());
+    assert_eq!(spec.storage_uuid, "");
     assert_eq!(spec.storage_name, "Lab SSD");
     for path in [create, update] {
         let hits = server.ending_with(path);

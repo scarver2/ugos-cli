@@ -157,7 +157,7 @@ async fn guarded_dispatch_checks_inputs_and_preserves_decisions() {
     let mut session = Session::start(&mut command).await;
     let catalog = session.request("tools/list", json!({})).await;
     let tools = catalog["result"]["tools"].as_array().unwrap();
-    assert!(!tools.is_empty());
+    assert_ne!(tools.as_slice(), [] as [Value; 0]);
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         assert!(name.starts_with("ugos_guard_"));
