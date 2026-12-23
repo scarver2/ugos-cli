@@ -302,7 +302,9 @@ fn the_identity_is_never_taken_from_ssh_original_command() {
 #[test]
 fn a_missing_identity_or_config_is_refused_without_detail() {
     let s = setup("missing");
-    let out = run(&["--config", s.config.to_str().unwrap()], "{}", &[]);
+    // Both refusals happen before stdin is read. Avoid racing child exit.
+    let out = run(&["--config", s.config.to_str().unwrap()], "", &[]);
+    assert!(out.status.success());
     let r: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["refusal"]["code"], "unknown_principal", "{r}");
 
@@ -314,7 +316,7 @@ fn a_missing_identity_or_config_is_refused_without_detail() {
             "--identity",
             "key-watcher",
         ],
-        "{}",
+        "",
         &[],
     );
     assert!(out.status.success());
