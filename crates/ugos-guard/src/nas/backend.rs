@@ -130,8 +130,12 @@ impl Backend for UgosBackend {
         check_enabled(area, &self.vm, &self.compose)?;
         match (&ctx.request.op, area) {
             (Action::InventoryList(p), _) => Ok(Done::result(inventory(&ctx, p.kind))),
-            (Action::DiagnosticsRun, _) => read::diagnostics(&self.client).await.map(Done::result),
-            (Action::TelemetrySnapshot, _) => read::telemetry(&self.client).await.map(Done::result),
+            (Action::DiagnosticsRun, _) => {
+                read::diagnostics(&self.client, ctx).await.map(Done::result)
+            }
+            (Action::TelemetrySnapshot, _) => {
+                read::telemetry(&self.client, ctx).await.map(Done::result)
+            }
             (_, Area::Vm) => vm::execute(&self.client, &self.vm, ctx).await,
             (_, _) => compose::execute(&self.client, &self.compose, ctx).await,
         }

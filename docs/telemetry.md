@@ -149,3 +149,19 @@ whether UGOS counts page cache as used memory, still need a check on hardware.
 
 Overhead: each call makes six sequential HTTP requests. The CPU, memory and
 I/O cost on the NAS has not been measured.
+
+## Guarded reads
+
+The guard keeps host and storage capacity visible to principals authorized
+for the host snapshot. It limits workload rows to owned, unprotected VMs
+and Compose containers identified by their recorded NAS IDs. A pending
+reservation or a legacy project name cannot establish a match. The response
+uses guard VM IDs and recorded container names and suppresses workload
+record counts. Diagnostics applies the same VM scope before fetching disk
+details. Direct CLI and MCP capacity reports retain the NAS identifiers.
+
+An invalid timestamp, negative reading, fractional byte count or impossible
+storage value cannot establish spare capacity. A missing VM list does not
+invalidate independent host memory readings. The alert comparison uses
+the full free-space ratio before rounding. Conflicting container states
+between inventory and statistics leave usage unavailable.

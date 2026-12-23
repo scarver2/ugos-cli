@@ -126,9 +126,18 @@ pub struct Observations {
 /// Make the reads. A read that fails is kept as a [`Miss`]; gathering
 /// itself does not fail.
 pub async fn gather(client: &UgosClient) -> Observations {
+    gather_scoped(client, |_| true).await
+}
+
+/// Limit VM observations before issuing any individual detail requests.
+/// Host-level checks are still collected for the whole NAS.
+pub async fn gather_scoped(client: &UgosClient, include: impl Fn(&str) -> bool) -> Observations {
     let machine = client.machine_info().await.map_err(Miss::from);
     let kvm_host = client.host_info().await.map_err(Miss::from);
-    let kvm_overview = client.overview().await.map_err(Miss::from);
+    let mut kvm_overview = client.overview().await.map_err(Miss::from);
+    if let Ok(overview) = &mut kvm_overview {
+        overview.vm_list.retain(|vm| include(&vm.vir_name));
+    }
     let kvm_storage = client.storage_list().await.map_err(Miss::from);
     let mut vms = Vec::new();
     if let Ok(overview) = &kvm_overview {
