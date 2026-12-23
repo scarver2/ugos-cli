@@ -51,6 +51,9 @@ pub struct Refusal {
     pub code: RefusalCode,
     /// A sentence for a person. Never holds secrets.
     pub message: String,
+    /// Local evidence from a read-only preflight. Never accept this from the wire.
+    #[serde(skip)]
+    pub(crate) create_not_sent: bool,
 }
 
 impl Refusal {
@@ -59,6 +62,7 @@ impl Refusal {
         Self {
             code,
             message: message.into(),
+            create_not_sent: false,
         }
     }
 }

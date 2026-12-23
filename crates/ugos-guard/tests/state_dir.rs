@@ -279,3 +279,124 @@ fn replay_is_refused_across_a_restart() {
     assert_eq!(count(&ex.audit, Phase::Intent), 1);
     assert_eq!(count(&ex.audit, Phase::Refused), 6);
 }
+
+#[test]
+fn only_owner_initialization_creates_the_ledger_and_log() {
+    for missing in [OWNERSHIP_FILE, AUDIT_FILE] {
+        let tmp = TempDir::new("lost");
+        let dir = StateDir::open(tmp.path()).unwrap();
+        assert!(dir.try_load().is_err());
+        dir.initialize().unwrap();
+        {
+            let (mut ex, _lock) = executor(dir.load().unwrap());
+            let response = block(ex.handle(&who("key-a"), &req("r1", "vm", "lab", vm_create())));
+            assert_eq!(code(&response.outcome), None);
+        }
+        let lost = dir.root().join(missing);
+        std::fs::remove_file(&lost).unwrap();
+        let reopened = StateDir::open(tmp.path()).unwrap();
+        assert!(reopened.initialize().is_err());
+        assert!(reopened.load().is_err());
+        assert!(reopened.try_load().is_err());
+        assert!(!lost.exists());
+    }
+}
+
+#[test]
+fn an_existing_temp_file_is_never_truncated_or_removed() {
+    let tmp = TempDir::new("stale");
+    let dir = StateDir::open(tmp.path()).unwrap();
+    dir.initialize().unwrap();
+    let loaded = dir.load().unwrap();
+    let stale = dir.root().join("ownership.json.tmp");
+    std::fs::write(&stale, "evidence").unwrap();
+    let (mut ex, _lock) = executor(loaded);
+    let out = block(ex.handle(&who("key-a"), &req("r1", "vm", "lab", vm_create())));
+    assert_eq!(code(&out.outcome), Some(RefusalCode::BackendError));
+    assert_eq!(std::fs::read_to_string(&stale).unwrap(), "evidence");
+    assert!(ex.ownership.managed.is_empty());
+    assert!(
+        ex.ownership_file
+            .as_ref()
+            .unwrap()
+            .load()
+            .unwrap()
+            .managed
+            .is_empty()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_at_scratch_path_never_reaches_its_target() {
+    let tmp = TempDir::new("scratch-link");
+    let dir = StateDir::open(tmp.path()).unwrap();
+    dir.initialize().unwrap();
+    let loaded = dir.load().unwrap();
+    let target = dir.root().join("unrelated");
+    let scratch = dir.root().join("ownership.json.tmp");
+    std::fs::write(&target, "untouched").unwrap();
+    std::os::unix::fs::symlink(&target, &scratch).unwrap();
+    assert!(loaded.ownership_file.save(&loaded.ownership).is_err());
+    assert!(scratch.is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+}
+
+#[test]
+fn failed_rename_removes_only_the_new_temporary_file() {
+    let tmp = TempDir::new("rename");
+    let dest = tmp.path().join(OWNERSHIP_FILE);
+    std::fs::create_dir(&dest).unwrap();
+    let file = ugos_guard::ownership::OwnershipFile::new(&dest);
+    assert!(
+        file.save(&ugos_guard::ownership::Ownership::default())
+            .is_err()
+    );
+    assert!(dest.is_dir());
+    assert!(!tmp.path().join("ownership.json.tmp").exists());
+}
+
+#[test]
+fn damaged_ledger_cannot_default_to_unprotected_state() {
+    let tmp = TempDir::new("missing-fields");
+    let dir = StateDir::open(tmp.path()).unwrap();
+    dir.initialize().unwrap();
+    for text in [
+        "{}",
+        r#"{"managed":{}}"#,
+        r#"{"protected":[]}"#,
+        r#"{"managed":{},"protected":[],"bad":1}"#,
+    ] {
+        std::fs::write(dir.root().join(OWNERSHIP_FILE), text).unwrap();
+        assert!(dir.load().is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unsafe_ancestors_and_replaced_roots_are_refused_before_lock_creation() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new("ancestor");
+    let root = tmp.path().join("state");
+    let replacement = tmp.path().join("other");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&replacement).unwrap();
+    set_mode(&root, 0o700);
+    set_mode(&replacement, 0o700);
+    let dir = StateDir::open(&root).unwrap();
+    set_mode(tmp.path(), 0o777);
+    assert!(matches!(
+        StateDir::open(&root),
+        Err(StateError::Writable(_))
+    ));
+    assert!(dir.try_lock().is_err());
+    set_mode(tmp.path(), 0o700);
+    std::fs::rename(&root, tmp.path().join("moved")).unwrap();
+    symlink(&replacement, &root).unwrap();
+    assert!(dir.try_load().is_err());
+    assert_eq!(std::fs::read_dir(&replacement).unwrap().count(), 0);
+    std::fs::remove_file(&root).unwrap();
+    std::fs::rename(&replacement, &root).unwrap();
+    assert!(matches!(dir.lock(), Err(StateError::Swapped(_))));
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+}

@@ -169,9 +169,8 @@ pub struct VmDiskInventory {
     pub size_kib: i64,
     /// Format, from the file name: `qcow2`, `raw` or `unknown`.
     pub format: String,
-    /// The KVM storage volume the file is on, empty when it is on none of
-    /// them.
-    pub volume: String,
+    /// Volume inferred from the longest mount prefix, empty for no match, or null when storage could not be read.
+    pub volume: Option<String>,
 }
 
 /// A virtual machine, as the KVM app lists it.
@@ -254,6 +253,9 @@ pub struct Report {
     pub capabilities: Vec<Capability>,
     /// Virtual machines, metadata only.
     pub vms: Vec<VmInventory>,
+    /// Number of listed VMs omitted by the detail limit.
+    #[serde(default)]
+    pub omitted_vms: usize,
     /// The checks.
     pub findings: Vec<Finding>,
     /// Counts per status.
@@ -296,4 +298,7 @@ pub struct PathMeta {
     pub mode: u32,
     /// Whether the account the keys are for owns it.
     pub owned_by_account: bool,
+    /// Whether root owns the path.
+    #[serde(default)]
+    pub owned_by_root: bool,
 }
