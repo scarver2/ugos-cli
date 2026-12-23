@@ -24,6 +24,7 @@ pub struct UgosClient {
     session: Arc<RwLock<Session>>,
     /// Cached RSA key, fetched on first use by an encrypted request.
     public_key: Arc<RwLock<Option<rsa::PublicKey>>>,
+    allow_reauth: bool,
     /// Serialises re-authentication so one expiry causes one login.
     reauth: Arc<tokio::sync::Mutex<()>>,
     /// How the certificate is checked, kept for the `WebSocket`s, which do not
@@ -32,6 +33,14 @@ pub struct UgosClient {
 }
 
 impl UgosClient {
+    /// Keep a freshly authenticated client on its original session. Call before
+    /// cloning so no sibling can replace the session after account validation.
+    #[must_use]
+    pub const fn without_reauthentication(mut self) -> Self {
+        self.allow_reauth = false;
+        self
+    }
+
     /// Create a new client and authenticate.
     ///
     /// Builds a reqwest client that enforces `tls`, then performs the full
@@ -58,6 +67,7 @@ impl UgosClient {
             creds,
             session: Arc::new(RwLock::new(session)),
             public_key: Arc::new(RwLock::new(None)),
+            allow_reauth: true,
             reauth: Arc::new(tokio::sync::Mutex::new(())),
             tls: tls.clone(),
         })
@@ -86,6 +96,7 @@ impl UgosClient {
             creds,
             session: Arc::new(RwLock::new(session)),
             public_key: Arc::new(RwLock::new(None)),
+            allow_reauth: true,
             reauth: Arc::new(tokio::sync::Mutex::new(())),
             tls: tls.clone(),
         })
@@ -111,6 +122,7 @@ impl UgosClient {
             creds,
             session: Arc::new(RwLock::new(session)),
             public_key: Arc::new(RwLock::new(None)),
+            allow_reauth: true,
             reauth: Arc::new(tokio::sync::Mutex::new(())),
             tls: crate::tls::TlsPolicy::Insecure,
         })
@@ -423,7 +435,7 @@ impl UgosClient {
     }
 
     /// Internal GET without retry.
-    pub(crate) async fn do_get<T: DeserializeOwned + Send>(
+    async fn do_get<T: DeserializeOwned + Send>(
         &self,
         path: &str,
         params: &[(&str, &str)],
@@ -443,7 +455,7 @@ impl UgosClient {
     }
 
     /// Internal POST without retry.
-    pub(crate) async fn do_post<T: DeserializeOwned + Send, B: serde::Serialize + Sync>(
+    async fn do_post<T: DeserializeOwned + Send, B: serde::Serialize + Sync>(
         &self,
         path: &str,
         body: &B,
@@ -601,7 +613,7 @@ impl UgosClient {
         Fut: Future<Output = Result<T>>,
     {
         match op().await {
-            Err(UgosError::LoginExpired) => {
+            Err(UgosError::LoginExpired) if self.allow_reauth => {
                 self.re_auth().await?;
                 op().await
             }

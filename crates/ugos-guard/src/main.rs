@@ -284,8 +284,11 @@ async fn serve_with<B: Backend>(
 /// Check the receipt chain and report unfinished intents, as JSON.
 fn verify_audit(config: Option<&Path>) -> ExitCode {
     let report = |value: serde_json::Value, code: u8| {
-        let _ = write_json(&value);
-        ExitCode::from(code)
+        if write_json(&value) == ExitCode::SUCCESS {
+            ExitCode::from(code)
+        } else {
+            ExitCode::FAILURE
+        }
     };
     let Some(path) = config else {
         return report(json!({"ok": false, "error": "--config is required"}), 2);
@@ -337,7 +340,27 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
             })
         })
         .collect();
-    let code = if unfinished.is_empty() {
+    let Ok(ownership) = config.ownership_file().load() else {
+        return report(
+            json!({"ok": false, "error": "cannot read ownership"}),
+            EXIT_BROKEN,
+        );
+    };
+    let pending = |kind| {
+        ownership.managed.values()
+        .filter(|m| m.resource.kind == kind && m.backend_id.is_none())
+        .map(|m| {
+            let has_intent = receipts.iter().any(|r| {
+                r.entry.phase == ugos_guard::audit::Phase::Intent
+                    && r.entry.request_id == m.created_by_request.as_str()
+                    && r.entry.resource == m.resource.to_string()
+            });
+            json!({"resource": m.resource, "request_id": m.created_by_request, "has_intent": has_intent})
+        }).collect::<Vec<_>>()
+    };
+    let pending_vms = pending(ugos_guard::ResourceKind::Vm);
+    let pending_projects = pending(ugos_guard::ResourceKind::ComposeProject);
+    let code = if unfinished.is_empty() && pending_vms.is_empty() && pending_projects.is_empty() {
         0
     } else {
         EXIT_UNFINISHED
@@ -348,6 +371,8 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
             "receipts": log.receipts().len(),
             "head": log.receipts().last().map(|r| r.hash.clone()),
             "unfinished": unfinished,
+            "pending_vms": pending_vms,
+            "pending_projects": pending_projects,
         }),
         code,
     )

@@ -908,6 +908,7 @@ fn crash_between_intent_and_outcome_is_unfinished_and_never_adopted() {
                 resource: "compose_project:p1".into(),
                 phase: Phase::Intent,
                 ok: true,
+                cleanup_volumes: Vec::new(),
                 refusal: None,
             })
             .unwrap();
@@ -936,6 +937,83 @@ fn crash_between_intent_and_outcome_is_unfinished_and_never_adopted() {
     // Still listed as unfinished after the later requests, for the operator.
     assert_eq!(ex.audit.unfinished().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unrelated_workers_can_provision_while_another_create_is_pending() {
+    let mut ex = executor();
+    ex.backend.api.fail_create = true;
+    assert_eq!(
+        code(&create(&mut ex, "key-a", "failed", "p1", 20_001)),
+        Some(RefusalCode::BackendError)
+    );
+    ex.backend.api.fail_create = false;
+    let _ = result(send(
+        &mut ex,
+        "key-b",
+        "batch",
+        "p2",
+        json!({"action":"compose.create","params":{"template":"batch"}}),
+    ));
+    let _ = result(create(&mut ex, "key-b", "disjoint", "p3", 20_101));
+    assert_eq!(ex.ownership.managed.len(), 3);
+    assert!(
+        ex.ownership
+            .get(&ResourceRef::new(ResourceKind::ComposeProject, id("p1")))
+            .unwrap()
+            .backend_id
+            .is_none()
+    );
+}
+
+#[test]
+fn removal_manifest_survives_a_lost_response_or_inconclusive_listing() {
+    for retained in [false, true] {
+        let mut ex = executor();
+        let dir =
+            std::env::temp_dir().join(format!("compose-receipt-{}-{retained}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        ex.audit = AuditLog::open(&path).unwrap();
+        ex.backend.api.still_listed = retained;
+        let _ = result(create(&mut ex, "key-a", "original", "p1", 20_001));
+        let _ = send(&mut ex, "key-a", "remove", "p1", simple("compose.remove"));
+        assert_eq!(ex.ownership.managed.is_empty(), !retained);
+        drop(ex);
+        let log = AuditLog::open(&path).unwrap();
+        let intent = log
+            .receipts()
+            .iter()
+            .find(|r| r.entry.phase == Phase::Intent && r.entry.request_id == "remove")
+            .unwrap();
+        assert_eq!(
+            intent.entry.cleanup_volumes,
+            [volume_name("guard-p1", "data", &id("original"))]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn failed_intent_never_leaves_a_phantom_project() {
+    let mut ex = executor();
+    let dir = std::env::temp_dir().join(format!("compose-intent-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("audit.jsonl");
+    ex.audit = AuditLog::open(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    ex.ownership_file = Some(crate::ownership::OwnershipFile::new(
+        dir.join("ledger.json"),
+    ));
+    let out = create(&mut ex, "key-a", "failed", "p1", 20_001);
+    assert!(matches!(out, Outcome::Refused { .. }));
+    assert!(ex.ownership.managed.is_empty());
+    assert_eq!(
+        ex.ownership_file.as_ref().unwrap().load().unwrap(),
+        ex.ownership
+    );
+    assert_eq!(ex.backend.api.mutations(), [] as [&str; 0]);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

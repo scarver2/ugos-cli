@@ -150,6 +150,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             resource: "-".into(),
             phase: Phase::Refused,
             ok: false,
+            cleanup_volumes: Vec::new(),
             refusal: None,
         };
         let principal = match self.identities.resolve(identity) {
@@ -218,13 +219,27 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             None
         };
 
+        let cleanup_volumes = if matches!(request.op, crate::action::Action::ComposeRemove) {
+            self.ownership
+                .get(&request.resource)
+                .map_or_else(Vec::new, crate::nas::compose::cleanup_volumes)
+        } else {
+            Vec::new()
+        };
         let intent = Entry {
+            cleanup_volumes,
             phase: Phase::Intent,
             ok: true,
             ..base.clone()
         };
         if let Err(r) = self.record(intent) {
-            // Without an intent receipt nothing is attempted.
+            // No NAS mutation was dispatched. Undo only this unstarted create.
+            if let (Some(pending), Some(file)) = (reservation, &self.ownership_file)
+                && file.save(&self.ownership).is_err()
+            {
+                // A failed rollback must not free the ID in memory.
+                let _ = self.ownership.insert(pending);
+            }
             return Response {
                 schema: SCHEMA_VERSION,
                 request_id: base.request_id,

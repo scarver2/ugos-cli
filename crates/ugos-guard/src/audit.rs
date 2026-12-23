@@ -55,6 +55,10 @@ pub struct Entry {
     pub phase: Phase,
     /// Whether the step succeeded. Always false for [`Phase::Refused`].
     pub ok: bool,
+    /// Candidate volume names for manual cleanup after a Compose removal.
+    /// An intent alone never proves the project was removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_volumes: Vec<String>,
     /// The refusal, when there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,

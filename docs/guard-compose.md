@@ -157,8 +157,9 @@ the principal may create nothing new until an operator restores the template
 or independently reconciles the projects. Editing the template in place
 also blocks operations and further allocations for that owner. The ledger
 retains a hash of the original template and reserves host ports even while
-a project is stopped. An unresolved reservation can block further creates
-because the guard cannot prove which ports are available.
+a project is stopped. A pending create blocks further allocations by that owner. Other workers
+can still use portless templates and disjoint ranges. Keep ranges fixed
+until every pending creation is reconciled.
 
 Storage is a budget, not a hard cap: Docker's local volume driver does not
 enforce a size. The quota stops a worker from creating more budgeted storage
@@ -209,12 +210,15 @@ checks against the target NAS.
 
 ## Receipts, replay and crash recovery
 
-The guard reserves the name before dispatch. A read-only preflight error
+The guard reserves the name before dispatch. If intent recording fails,
+it restores the prior ownership record before returning. An unsuccessful
+restoration requires local reconciliation. A read-only preflight error
 can release it. Once creation may have reached UGOS, failure leaves the
 reservation pending, including a missing listing, an unexpected start or an
 incomplete identity check. The guard never tears down a project after an
 uncertain create. It excludes pending projects from inventory and refuses
-operations on them. Session expiry does not replay a project mutation.
+operations on them. A guarded session never replays project mutations on expiry. Direct CLI
+commands retain their existing session renewal behavior.
 
 Check the ownership record and the verified audit log together. Inspect
 `pending_projects` and unfinished intents in the updated `verify-audit`
@@ -228,6 +232,12 @@ adopt or remove a project on name or folder evidence alone.
 - **Remove.** `DownProject` keeps shared images. Only a complete listing
   confirming absence releases ownership and quota. A project that is
   still listed, even without containers, requires reconciliation.
+- **Recovery.** A removal intent in `audit.jsonl` preserves the exact
+  `cleanup_volumes` names before dispatch, even if the response is lost,
+  a postcondition check fails or the ownership record is gone. Verify the
+  receipt chain and match the request ID and resource. An intent alone
+  never authorizes deletion. Independently confirm removal and verify
+  each volume belongs to that instance before any operator cleanup.
 - **Volumes.** The UGOS project API has no call that deletes Docker volumes,
   and the guard does not reach past it. `compose.remove` therefore reports
   the exact volume names the project had, for an operator to delete. Because

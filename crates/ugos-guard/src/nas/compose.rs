@@ -12,8 +12,9 @@
 //! Before every call that changes or reads a project, the guard reads the
 //! project list again and checks that the project is still the one it made
 //! (same name, same folder, only the template's services and images). A
-//! project that vanished or was replaced in between is refused with
-//! [`RefusalCode::Conflict`] rather than acted on.
+//! mismatch at verification time produces [`RefusalCode::Conflict`]. UGOS
+//! dispatches by name. The operator must exclude other writers throughout
+//! the operation because UGOS offers no conditional project mutation here.
 
 pub mod render;
 pub mod spec;
@@ -353,6 +354,7 @@ struct Binding {
     template_hash: String,
     containers: BTreeMap<String, String>,
     ports: BTreeMap<String, u16>,
+    volumes: Vec<String>,
 }
 
 fn template_hash(template: &ProjectTemplate) -> Result<String, Refusal> {
@@ -368,6 +370,11 @@ impl Binding {
             .and_then(|text| serde_json::from_str(text).ok())
             .ok_or_else(|| conflict("project ownership is unresolved; reconcile before acting"))
     }
+}
+
+/// Evidence for the operator, written with the removal intent before dispatch.
+pub(crate) fn cleanup_volumes(managed: &Managed) -> Vec<String> {
+    Binding::read(managed).map_or_else(|_| Vec::new(), |b| b.volumes)
 }
 
 fn container_ids(project: &ComposeProject) -> BTreeMap<String, String> {
@@ -505,25 +512,41 @@ impl ProjectApi for UgosClient {
     }
 
     async fn create(&self, name: &str, path: &str, content: &str) -> Result<(), String> {
-        self.project_create(name, path, content, false)
+        self.clone()
+            .without_reauthentication()
+            .project_create(name, path, content, false)
             .await
             .map_err(|e| e.to_string())
     }
 
     async fn start(&self, name: &str) -> Result<(), String> {
-        self.project_start(name).await.map_err(|e| e.to_string())
+        self.clone()
+            .without_reauthentication()
+            .project_start(name)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn stop(&self, name: &str) -> Result<(), String> {
-        self.project_stop(name).await.map_err(|e| e.to_string())
+        self.clone()
+            .without_reauthentication()
+            .project_stop(name)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn restart(&self, name: &str) -> Result<(), String> {
-        self.project_restart(name).await.map_err(|e| e.to_string())
+        self.clone()
+            .without_reauthentication()
+            .project_restart(name)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn remove(&self, name: &str) -> Result<(), String> {
-        self.project_remove(name, false)
+        self.clone()
+            .without_reauthentication()
+            .project_remove(name, false)
             .await
             .map_err(|e| e.to_string())
     }
@@ -649,8 +672,18 @@ async fn prepare<'a, A: ProjectApi + Sync>(
         .ownership
         .managed
         .values()
-        .filter(|m| m.resource.kind == ResourceKind::ComposeProject)
+        .filter(|m| !ports.is_empty() && m.resource.kind == ResourceKind::ComposeProject)
     {
+        // An unresolved project can only have requested ports in its owner's
+        // range. Never infer disjointness after that range was withdrawn.
+        if existing.backend_id.is_none()
+            && config
+                .quotas
+                .get(&existing.owner)
+                .is_some_and(|other| !other.ports.overlaps(quota.ports))
+        {
+            continue;
+        }
         let binding = Binding::read(existing)?;
         if ports
             .values()
@@ -736,6 +769,7 @@ async fn create<A: ProjectApi + Sync>(
         template_hash: template_hash(template)?,
         containers: container_ids(&project),
         ports: ports.clone(),
+        volumes: names.volumes.values().cloned().collect(),
     };
     Ok(Done {
         result: json!({
@@ -788,7 +822,12 @@ async fn operate<A: ProjectApi + Sync>(
         .as_ref()
         .and_then(|t| config.templates.get(t))
         .ok_or_else(|| conflict("the original template is required"))?;
-    if binding.template_hash != template_hash(template)? {
+    let volumes: Vec<_> = template
+        .volumes
+        .keys()
+        .map(|v| volume_name(&name, v, &managed.created_by_request))
+        .collect();
+    if binding.volumes != volumes || binding.template_hash != template_hash(template)? {
         return Err(conflict("the approved project template changed"));
     }
     let root = project_root(api, config).await?;

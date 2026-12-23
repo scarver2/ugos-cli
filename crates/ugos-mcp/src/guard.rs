@@ -409,7 +409,7 @@ impl UgosGuardMcp {
     }
 
     #[tool(
-        description = "Remove a guard-managed Compose project you own, with its containers and volumes. Destructive: ask the user first."
+        description = "Remove a guard-managed Compose project you own, and its containers. Volumes remain for separate operator cleanup. Destructive: ask the user first."
     )]
     async fn ugos_guard_compose_remove(&self, Parameters(p): Parameters<IdParam>) -> String {
         self.send(ops::compose_remove(&p), p.grant.as_deref()).await

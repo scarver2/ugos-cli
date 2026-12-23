@@ -412,7 +412,7 @@ impl DockerApi for UgosClient {
             "cols": 60,
             "latestImages": false,
         });
-        let _: serde_json::Value = self.do_post("docker/compose/CreateProject", &body).await?;
+        let _: serde_json::Value = self.post("docker/compose/CreateProject", &body).await?;
         Ok(())
     }
 
@@ -441,28 +441,28 @@ impl DockerApi for UgosClient {
 
     async fn project_start(&self, name: &str) -> Result<()> {
         let _: serde_json::Value = self
-            .do_get("docker/compose/StartProject", &[("projectName", name)])
+            .get_with_params("docker/compose/StartProject", &[("projectName", name)])
             .await?;
         Ok(())
     }
 
     async fn project_stop(&self, name: &str) -> Result<()> {
         let _: serde_json::Value = self
-            .do_get("docker/compose/StopProject", &[("projectName", name)])
+            .get_with_params("docker/compose/StopProject", &[("projectName", name)])
             .await?;
         Ok(())
     }
 
     async fn project_restart(&self, name: &str) -> Result<()> {
         let _: serde_json::Value = self
-            .do_get("docker/compose/RestartProject", &[("projectName", name)])
+            .get_with_params("docker/compose/RestartProject", &[("projectName", name)])
             .await?;
         Ok(())
     }
 
     async fn project_remove(&self, name: &str, del_images: bool) -> Result<()> {
         let body = serde_json::json!({"projectName": name, "delImages": del_images});
-        let _: serde_json::Value = self.do_post("docker/compose/DownProject", &body).await?;
+        let _: serde_json::Value = self.post("docker/compose/DownProject", &body).await?;
         Ok(())
     }
 
@@ -632,7 +632,37 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::unwrap_used)]
-    async fn project_mutations_are_never_replayed_on_expiry() {
+    async fn direct_project_command_renews_a_rejected_session() {
+        use crate::test_support::{Mock, Script, SecondKey, lock, rsa_pem};
+        let _guard = lock().await;
+        let mock = Mock::spawn(Script {
+            requires_otp: false,
+            first_public_key: rsa_pem().to_owned(),
+            second_public_key: SecondKey::Omit,
+            token_id: String::new(),
+            expire_once: true,
+            advance_clock_to: None,
+        });
+        let client = UgosClient::connect_for_test(
+            mock.base_url(),
+            crate::Credentials {
+                username: "admin".into(),
+                password: "example".into(),
+                otp: None,
+                otp_secret: None,
+            },
+        )
+        .await
+        .unwrap();
+        client.project_start("dev").await.unwrap();
+        let _ = client.get::<serde_json::Value>("test/barrier").await;
+        assert_eq!(mock.ending_with("/docker/compose/StartProject").len(), 2);
+        assert_eq!(mock.ending_with("/verify/login").len(), 2);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn guarded_project_mutations_are_never_replayed_on_expiry() {
         use crate::test_support::{Mock, Script, SecondKey, lock, rsa_pem};
         let _guard = lock().await;
         for endpoint in [
@@ -661,6 +691,7 @@ mod tests {
             )
             .await
             .unwrap();
+            let client = client.without_reauthentication();
             let result = match endpoint {
                 "CreateProject" => client.project_create("dev", "/dev", "{}", false).await,
                 "StartProject" => client.project_start("dev").await,
