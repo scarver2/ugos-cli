@@ -1,53 +1,949 @@
-//! Compose actions. Placeholder until the compose lifecycle lands: every
-//! action is refused.
+//! Compose actions: disposable development projects, made only from
+//! approved templates, through the UGOS Docker app's own project API.
+//!
+//! The guard never takes Compose YAML, images, mounts or flags from a
+//! request. A create names a template from [`ComposeConfig::templates`] and
+//! the host ports it wants; the guard checks the principal's quota, renders
+//! the Compose file itself from the typed template ([`render`]) and hands it
+//! to UGOS's `CreateProject`. Start, stop, restart, status and remove go to
+//! the matching UGOS project calls. Nothing here talks to the Docker socket
+//! or the Docker engine directly.
+//!
+//! Before every call that changes or reads a project, the guard reads the
+//! project list again and checks that the project is still the one it made
+//! (same name, same folder, only the template's services and images). A
+//! mismatch at verification time produces [`RefusalCode::Conflict`]. UGOS
+//! dispatches by name. The operator must exclude other writers throughout
+//! the operation because UGOS offers no conditional project mutation here.
+
+pub mod render;
+pub mod spec;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use ugos_client::UgosClient;
+use ugos_client::api::docker::DockerApi;
+use ugos_client::types::docker::ComposeProject;
 
+use crate::action::{Action, ComposeCreate};
 use crate::backend::{Context, Done};
-use crate::id::CanonicalId;
+use crate::id::{CanonicalId, ResourceKind};
+use crate::ownership::{Managed, Ownership};
+use crate::principal::PrincipalId;
 use crate::refusal::{Refusal, RefusalCode};
 
+use self::render::Names;
+use self::spec::{MIN_HOST_PORT, PrincipalQuota, ProjectTemplate, Usage};
+
+/// Longest Compose project name the guard makes.
+pub const MAX_PROJECT_NAME_LEN: usize = 63;
+
+/// The default prefix for project names.
+pub const DEFAULT_PREFIX: &str = "guard-";
+
 /// Operator configuration for compose actions.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Loading it checks it: a template that names an unpinned or unlisted
+/// image, a forbidden setting, a host path or overlapping port ranges fails
+/// to deserialize, so a bad configuration stops the guard at start rather
+/// than at the first request. [`ComposeConfig::validate`] runs the same
+/// checks for a configuration built in code, and every action runs it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawComposeConfig")]
 pub struct ComposeConfig {
     /// Whether these actions are offered at all. Off unless set.
-    #[serde(default)]
     pub enabled: bool,
+    /// Put in front of every resource id to make the UGOS project name, so
+    /// guard-made projects sort together in the web UI. It is a naming aid,
+    /// not proof of anything. Lowercase letters, digits, `-` and `_`.
+    pub project_prefix: String,
+    /// The NAS folder project folders are made under. Absent means the
+    /// Docker app's own shared folder, as UGOS reports it.
+    pub project_root: Option<String>,
+    /// The images templates may use, each pinned by digest.
+    pub images: BTreeSet<String>,
+    /// The approved templates, by id.
+    pub templates: BTreeMap<CanonicalId, ProjectTemplate>,
+    /// What each principal may hold. A principal not named here may create
+    /// nothing.
+    pub quotas: BTreeMap<PrincipalId, PrincipalQuota>,
 }
 
-fn unavailable() -> Refusal {
-    Refusal::new(
-        RefusalCode::BackendError,
-        "compose actions are not available in this build",
-    )
+impl Default for ComposeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            project_prefix: DEFAULT_PREFIX.to_owned(),
+            project_root: None,
+            images: BTreeSet::new(),
+            templates: BTreeMap::new(),
+            quotas: BTreeMap::new(),
+        }
+    }
 }
 
-/// Whether `id` exists on the NAS.
+fn default_prefix() -> String {
+    DEFAULT_PREFIX.to_owned()
+}
+
+/// [`ComposeConfig`] as written in the file, before it is checked.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawComposeConfig {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_prefix")]
+    project_prefix: String,
+    #[serde(default)]
+    project_root: Option<String>,
+    #[serde(default)]
+    images: BTreeSet<String>,
+    #[serde(default)]
+    templates: BTreeMap<CanonicalId, ProjectTemplate>,
+    #[serde(default)]
+    quotas: BTreeMap<PrincipalId, PrincipalQuota>,
+}
+
+impl TryFrom<RawComposeConfig> for ComposeConfig {
+    type Error = Refusal;
+
+    fn try_from(raw: RawComposeConfig) -> Result<Self, Refusal> {
+        let config = Self {
+            enabled: raw.enabled,
+            project_prefix: raw.project_prefix,
+            project_root: raw.project_root,
+            images: raw.images,
+            templates: raw.templates,
+            quotas: raw.quotas,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+fn forbid(why: impl Into<String>) -> Refusal {
+    Refusal::new(RefusalCode::ForbiddenParameter, why)
+}
+
+fn conflict(why: impl Into<String>) -> Refusal {
+    Refusal::new(RefusalCode::Conflict, why)
+}
+
+fn backend(what: &str, _error: &str) -> Refusal {
+    Refusal::new(RefusalCode::BackendError, format!("UGOS could not {what}"))
+}
+
+/// Check an absolute NAS folder: plain components only, never `/` alone.
 ///
 /// # Errors
 ///
-/// Always refuses in this placeholder.
-#[allow(clippy::unused_async)]
-pub async fn exists(
-    _client: &UgosClient,
-    _config: &ComposeConfig,
-    _id: &CanonicalId,
+/// Refuses with [`RefusalCode::ForbiddenParameter`] when the path breaks a
+/// rule.
+pub fn check_host_folder(path: &str) -> Result<(), Refusal> {
+    let Some(rest) = path.strip_prefix('/') else {
+        return Err(forbid(format!("project root {path:?} is not absolute")));
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.is_empty() {
+        return Err(forbid("the project root cannot be `/`"));
+    }
+    for part in rest.split('/') {
+        let ok = !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if !ok {
+            return Err(forbid(format!(
+                "project root {path:?} has a malformed component"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl ComposeConfig {
+    /// Check the whole configuration.
+    ///
+    /// # Errors
+    ///
+    /// Refuses with [`RefusalCode::ForbiddenParameter`] for the first rule
+    /// broken: a malformed prefix or project root, an image without a
+    /// digest, a template that breaks [`ProjectTemplate::validate`], a port
+    /// range below [`MIN_HOST_PORT`] or backwards, or two principals whose
+    /// port ranges overlap.
+    pub fn validate(&self) -> Result<(), Refusal> {
+        let prefix = &self.project_prefix;
+        if !prefix.is_empty() && !spec::is_simple_name(prefix) {
+            return Err(forbid(format!("project prefix {prefix:?} is malformed")));
+        }
+        if let Some(root) = &self.project_root {
+            check_host_folder(root)?;
+        }
+        for image in &self.images {
+            spec::check_image(image)?;
+        }
+        for (id, template) in &self.templates {
+            template
+                .validate(&self.images)
+                .map_err(|r| forbid(format!("template {id}: {}", r.message)))?;
+        }
+        let quotas: Vec<_> = self.quotas.iter().collect();
+        for (i, (who, quota)) in quotas.iter().enumerate() {
+            let range = quota.ports;
+            if range.first < MIN_HOST_PORT || range.first > range.last {
+                return Err(forbid(format!(
+                    "the port range of {who} must start at {MIN_HOST_PORT} or above and not run backwards"
+                )));
+            }
+            for (other, other_quota) in &quotas[i + 1..] {
+                if range.overlaps(other_quota.ports) {
+                    return Err(forbid(format!(
+                        "the port ranges of {who} and {other} overlap"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The UGOS project name for resource `id`: the prefix, then the id.
+///
+/// Compose project names are lowercase, so an id with capitals or `.` is
+/// refused rather than folded, which would let two ids share one project.
+///
+/// # Errors
+///
+/// Refuses with [`RefusalCode::InvalidRequest`] for such an id or a name
+/// longer than [`MAX_PROJECT_NAME_LEN`].
+pub fn project_name(config: &ComposeConfig, id: &CanonicalId) -> Result<String, Refusal> {
+    let ok = id
+        .as_str()
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+    if !ok {
+        return Err(Refusal::new(
+            RefusalCode::InvalidRequest,
+            "a compose project id may only hold lowercase letters, digits, `-` and `_`",
+        ));
+    }
+    let name = format!("{}{}", config.project_prefix, id);
+    if name.len() > MAX_PROJECT_NAME_LEN {
+        return Err(Refusal::new(
+            RefusalCode::InvalidRequest,
+            "the compose project name would be too long",
+        ));
+    }
+    Ok(name)
+}
+
+/// The Docker network of a project: one per project, named after it and its
+/// owner, so no two workers (and no two projects) ever share a network.
+#[must_use]
+pub fn network_name(project: &str, owner: &PrincipalId) -> String {
+    let suffix = hex::encode(Sha256::digest(format!("{project}\0{owner}")));
+    format!("{project}_{}_net", &suffix[..32])
+}
+
+/// The Docker volume for template volume `volume` of the project created by
+/// `request`.
+///
+/// The request id goes in as a hash, so a project made again under
+/// the same id (by anyone) gets new, empty volumes and never sees what a
+/// removed project left behind.
+#[must_use]
+pub fn volume_name(project: &str, volume: &str, request: &CanonicalId) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"ugos-guard compose volume\0");
+    hash.update(request.as_str().as_bytes());
+    let nonce = hex::encode(hash.finalize());
+    format!("{project}_{volume}_{}", &nonce[..12])
+}
+
+/// Every name an instance of `template` uses.
+#[must_use]
+pub fn names(
+    project: &str,
+    owner: &PrincipalId,
+    template_id: &CanonicalId,
+    template: &ProjectTemplate,
+    request: &CanonicalId,
+) -> Names {
+    Names {
+        project: project.to_owned(),
+        owner: owner.to_string(),
+        template: template_id.to_string(),
+        network: network_name(project, owner),
+        volumes: template
+            .volumes
+            .keys()
+            .map(|v| (v.clone(), volume_name(project, v, request)))
+            .collect(),
+    }
+}
+
+/// Check that a create by `owner` from `template` stays within its quota,
+/// counting every compose project the record says it already owns.
+///
+/// # Errors
+///
+/// Refuses with [`RefusalCode::QuotaExceeded`] when the principal has no
+/// quota, when one of its projects was made from a template that is no
+/// longer approved (so its use cannot be counted), or when a limit would be
+/// passed.
+pub fn check_quota(
+    config: &ComposeConfig,
+    owner: &PrincipalId,
+    template: &ProjectTemplate,
+    ownership: &Ownership,
+) -> Result<(), Refusal> {
+    let over = |why: String| Refusal::new(RefusalCode::QuotaExceeded, why);
+    let Some(quota) = config.quotas.get(owner) else {
+        return Err(over("this principal has no compose quota".into()));
+    };
+    let mut used = Usage::default();
+    for managed in ownership
+        .owned_by(owner)
+        .filter(|m| m.resource.kind == ResourceKind::ComposeProject)
+    {
+        let Some(tpl) = managed
+            .template
+            .as_ref()
+            .and_then(|t| config.templates.get(t))
+        else {
+            return Err(over(format!(
+                "project {} was made from a template that is no longer approved, so its use cannot be counted",
+                managed.resource.id
+            )));
+        };
+        let binding = Binding::read(managed)
+            .map_err(|_| over("a pending project needs operator reconciliation".into()))?;
+        if binding.template_hash != template_hash(tpl)? {
+            return Err(over(
+                "a project template changed; reconcile usage first".into(),
+            ));
+        }
+        used = used.plus(Usage::of(tpl));
+    }
+    used.plus(Usage::of(template))
+        .exceeds(quota)
+        .map_or(Ok(()), |what| {
+            Err(over(format!(
+                "this project would pass the principal's {what} quota"
+            )))
+        })
+}
+
+// Opaque local evidence. A project name alone is reusable and cannot
+// authenticate a replacement. Never return this evidence to a requester.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    name: String,
+    path: String,
+    created: String,
+    template_hash: String,
+    containers: BTreeMap<String, String>,
+    ports: BTreeMap<String, u16>,
+    volumes: Vec<String>,
+}
+
+fn template_hash(template: &ProjectTemplate) -> Result<String, Refusal> {
+    let bytes = serde_json::to_vec(template).map_err(|_| conflict("invalid project template"))?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+impl Binding {
+    fn read(managed: &Managed) -> Result<Self, Refusal> {
+        managed
+            .backend_id
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .ok_or_else(|| conflict("project ownership is unresolved; reconcile before acting"))
+    }
+}
+
+/// Evidence for the operator, written with the removal intent before dispatch.
+pub(crate) fn cleanup_volumes(managed: &Managed) -> Vec<String> {
+    Binding::read(managed).map_or_else(|_| Vec::new(), |b| b.volumes)
+}
+
+fn container_ids(project: &ComposeProject) -> BTreeMap<String, String> {
+    project
+        .container_list
+        .iter()
+        .flatten()
+        .map(|c| (c.container_name.clone(), c.container_id.clone()))
+        .collect()
+}
+
+/// What a project must look like to be the one the guard made.
+#[derive(Debug, Clone, Copy)]
+pub struct Expected<'a> {
+    /// The project name.
+    pub name: &'a str,
+    /// Its folder on the NAS.
+    pub path: &'a str,
+    /// The approved template. Its absence blocks the action.
+    pub template: Option<&'a ProjectTemplate>,
+}
+
+fn image_matches(template_image: &str, listed: &str) -> bool {
+    let repo = spec::image_repository(template_image);
+    !listed.is_empty()
+        && (repo == listed || repo.strip_prefix("docker.io/library/") == Some(listed))
+}
+
+/// Check that `project`, as UGOS lists it, is still the one described by
+/// `expected`.
+///
+/// That means the same name, the same folder, its Compose file present, and every
+/// container one of the template's services running the template's image.
+///
+/// # Errors
+///
+/// Refuses with [`RefusalCode::Conflict`] on any difference.
+pub fn verify_identity(project: &ComposeProject, expected: &Expected<'_>) -> Result<(), Refusal> {
+    if project.name != expected.name {
+        return Err(conflict("the project on the NAS has a different name"));
+    }
+    if project.path.trim_end_matches('/') != expected.path.trim_end_matches('/') {
+        return Err(conflict(
+            "the project on the NAS lives in a different folder; it was moved or replaced",
+        ));
+    }
+    if project.config_file_missing {
+        return Err(conflict("the project's Compose file is missing on the NAS"));
+    }
+    let Some(template) = expected.template else {
+        return Err(conflict("the project template is no longer approved"));
+    };
+    let containers = project.container_list.as_deref().unwrap_or_default();
+    if project.create_time.trim().is_empty()
+        || containers.len() != template.services.len()
+        || usize::try_from(project.container_sum).ok() != Some(containers.len())
+    {
+        return Err(conflict("the project listing is incomplete"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    let prefix = format!("{}-", expected.name);
+    for container in containers {
+        if container.container_id.trim().is_empty() || !ids.insert(&container.container_id) {
+            return Err(conflict("missing or duplicate project container id"));
+        }
+        let service = container
+            .container_name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.rsplit_once('-'))
+            .filter(|(svc, n)| *n == "1" && seen.insert(*svc))
+            .and_then(|(svc, _)| template.services.get(svc));
+        let Some(service) = service else {
+            return Err(conflict(format!(
+                "container {:?} is not a service of the project's template",
+                container.container_name
+            )));
+        };
+        if !image_matches(&service.image, &container.image_name) {
+            return Err(conflict(format!(
+                "container {:?} runs an image the template does not name",
+                container.container_name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The few UGOS Docker project calls the guard uses.
+///
+/// [`UgosClient`] implements it through `ugos-client`'s Docker API. It is a
+/// trait so the decisions in this module can be tested without a NAS.
+/// Errors are plain text: they only ever end up in a refusal message.
+pub trait ProjectApi {
+    /// Every compose project.
+    fn list(&self) -> impl Future<Output = Result<Vec<ComposeProject>, String>> + Send;
+    /// Whether UGOS would accept `name` for a new project.
+    fn name_available(&self, name: &str) -> impl Future<Output = Result<bool, String>> + Send;
+    /// The Docker app's shared folder.
+    fn shared_folder(&self) -> impl Future<Output = Result<String, String>> + Send;
+    /// Create a project from rendered Compose content without starting it.
+    fn create(
+        &self,
+        name: &str,
+        path: &str,
+        content: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    /// Start a project.
+    fn start(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
+    /// Stop a project.
+    fn stop(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
+    /// Restart a project.
+    fn restart(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
+    /// Take a project down, keeping its images (they may be shared).
+    fn remove(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+impl ProjectApi for UgosClient {
+    async fn list(&self) -> Result<Vec<ComposeProject>, String> {
+        self.complete_project_list()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn name_available(&self, name: &str) -> Result<bool, String> {
+        self.project_check_name(name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn shared_folder(&self) -> Result<String, String> {
+        self.project_shared_folder()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn create(&self, name: &str, path: &str, content: &str) -> Result<(), String> {
+        self.clone()
+            .without_reauthentication()
+            .project_create(name, path, content, false)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn start(&self, name: &str) -> Result<(), String> {
+        self.clone()
+            .without_reauthentication()
+            .project_start(name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn stop(&self, name: &str) -> Result<(), String> {
+        self.clone()
+            .without_reauthentication()
+            .project_stop(name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn restart(&self, name: &str) -> Result<(), String> {
+        self.clone()
+            .without_reauthentication()
+            .project_restart(name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn remove(&self, name: &str) -> Result<(), String> {
+        self.clone()
+            .without_reauthentication()
+            .project_remove(name, false)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn ensure_enabled(config: &ComposeConfig) -> Result<(), Refusal> {
+    if config.enabled {
+        config.validate()
+    } else {
+        Err(Refusal::new(
+            RefusalCode::BackendError,
+            "compose actions are turned off in the guard configuration",
+        ))
+    }
+}
+
+async fn find<A: ProjectApi + Sync>(
+    api: &A,
+    name: &str,
+) -> Result<Option<ComposeProject>, Refusal> {
+    let list = api
+        .list()
+        .await
+        .map_err(|e| backend("list compose projects", &e))?;
+    let mut matches = list.into_iter().filter(|p| p.name == name);
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(conflict("multiple projects share a name"));
+    }
+    Ok(first)
+}
+
+async fn project_root<A: ProjectApi + Sync>(
+    api: &A,
+    config: &ComposeConfig,
+) -> Result<String, Refusal> {
+    let root = match &config.project_root {
+        Some(root) => root.clone(),
+        None => api
+            .shared_folder()
+            .await
+            .map_err(|e| backend("report the Docker shared folder", &e))?,
+    };
+    check_host_folder(&root)?;
+    Ok(root.trim_end_matches('/').to_owned())
+}
+
+/// [`exists`] against any [`ProjectApi`].
+///
+/// # Errors
+///
+/// Refuses when compose actions are off, the id cannot name a project, or
+/// UGOS cannot be asked.
+pub async fn exists_with<A: ProjectApi + Sync>(
+    api: &A,
+    config: &ComposeConfig,
+    id: &CanonicalId,
 ) -> Result<bool, Refusal> {
-    Err(unavailable())
+    ensure_enabled(config)?;
+    let name = project_name(config, id)?;
+    if find(api, &name).await?.is_some() {
+        return Ok(true);
+    }
+    // UGOS also refuses a name whose folder is taken; report that as
+    // existing too, so a create is refused before it is attempted.
+    let available = api
+        .name_available(&name)
+        .await
+        .map_err(|e| backend("check the project name", &e))?;
+    Ok(!available)
+}
+
+/// Whether a project with the name for `id` exists on the NAS, managed or
+/// not.
+///
+/// # Errors
+///
+/// Refuses when compose actions are off, the id cannot name a project, or
+/// UGOS cannot be asked.
+pub async fn exists(
+    client: &UgosClient,
+    config: &ComposeConfig,
+    id: &CanonicalId,
+) -> Result<bool, Refusal> {
+    exists_with(client, config, id).await
+}
+
+struct Plan<'a> {
+    template: &'a ProjectTemplate,
+    name: String,
+    path: String,
+    names: Names,
+    ports: BTreeMap<String, u16>,
+}
+
+async fn prepare<'a, A: ProjectApi + Sync>(
+    api: &A,
+    config: &'a ComposeConfig,
+    ctx: Context<'_>,
+    params: &ComposeCreate,
+) -> Result<Plan<'a>, Refusal> {
+    let owner = &ctx.principal.id;
+    let Some(template) = config.templates.get(&params.template) else {
+        return Err(forbid(format!(
+            "template {} is not an approved compose template",
+            params.template
+        )));
+    };
+    let Some(quota) = config.quotas.get(owner) else {
+        return Err(Refusal::new(
+            RefusalCode::QuotaExceeded,
+            "this principal has no compose quota",
+        ));
+    };
+    let requested: BTreeMap<String, u16> = params
+        .ports
+        .iter()
+        .map(|(k, v)| (k.to_string(), *v))
+        .collect();
+    let ports = spec::assign_ports(template, quota.ports, &requested)?;
+    check_quota(config, owner, template, ctx.ownership)?;
+    for existing in ctx
+        .ownership
+        .managed
+        .values()
+        .filter(|m| !ports.is_empty() && m.resource.kind == ResourceKind::ComposeProject)
+    {
+        // Current ranges cannot prove which ports a pending create used.
+        // A published port requires evidence from every prior reservation.
+        let binding = Binding::read(existing)?;
+        if ports
+            .values()
+            .any(|port| binding.ports.values().any(|bound| bound == port))
+        {
+            return Err(conflict("a host port is already reserved"));
+        }
+    }
+
+    let name = project_name(config, &ctx.request.resource.id)?;
+    // The executor asked a moment ago; ask again right before creating.
+    if find(api, &name).await?.is_some() {
+        return Err(conflict("a project with that name appeared on the NAS"));
+    }
+    let root = project_root(api, config).await?;
+    let path = format!("{root}/{name}");
+    let names = names(
+        &name,
+        owner,
+        &params.template,
+        template,
+        &ctx.request.request_id,
+    );
+    Ok(Plan {
+        template,
+        name,
+        path,
+        names,
+        ports,
+    })
+}
+
+async fn create<A: ProjectApi + Sync>(
+    api: &A,
+    config: &ComposeConfig,
+    ctx: Context<'_>,
+    params: &ComposeCreate,
+) -> Result<Done, Refusal> {
+    let Plan {
+        template,
+        name,
+        path,
+        names,
+        ports,
+    } = prepare(api, config, ctx, params).await.map_err(|mut r| {
+        r.create_not_sent = true;
+        r
+    })?;
+    let content = render::render(template, &names, &ports);
+    let expected = Expected {
+        name: &name,
+        path: &path,
+        template: Some(template),
+    };
+
+    api.create(&name, &path, &content).await.map_err(|_| {
+        Refusal::new(
+            RefusalCode::BackendError,
+            "creation is uncertain; reconcile before retrying",
+        )
+    })?;
+    let Some(project) = find(api, &name).await? else {
+        return Err(Refusal::new(
+            RefusalCode::BackendError,
+            "UGOS reported the project created but does not list it",
+        ));
+    };
+    verify_identity(&project, &expected).map_err(|r| {
+        conflict(format!(
+            "the new project does not look like the one created ({}); an operator must check it",
+            r.message
+        ))
+    })?;
+    if project.run_container_sum != 0 || project.status == 1 {
+        return Err(conflict(
+            "the project may already be running; operator reconciliation required",
+        ));
+    }
+    let evidence = Binding {
+        name: name.clone(),
+        path: path.clone(),
+        created: project.create_time.clone(),
+        template_hash: template_hash(template)?,
+        containers: container_ids(&project),
+        ports: ports.clone(),
+        volumes: names.volumes.values().cloned().collect(),
+    };
+    Ok(Done {
+        result: json!({
+            "project": name,
+            "path": path,
+            "template": params.template,
+            "network": names.network,
+            "volumes": names.volumes.values().collect::<Vec<_>>(),
+            "ports": ports,
+            "started": false,
+        }),
+        backend_id: Some(
+            serde_json::to_string(&evidence)
+                .map_err(|_| conflict("cannot record project identity"))?,
+        ),
+    })
+}
+
+fn status_of(project: &ComposeProject) -> Value {
+    let containers: Vec<Value> = project
+        .container_list
+        .iter()
+        .flatten()
+        .map(|c| json!({"name": c.container_name, "image": c.image_name, "version": c.version}))
+        .collect();
+    json!({
+        "project": project.name,
+        "status": project.status,
+        "containers": project.container_sum,
+        "running": project.run_container_sum,
+        "container_list": containers,
+    })
+}
+
+async fn operate<A: ProjectApi + Sync>(
+    api: &A,
+    config: &ComposeConfig,
+    ctx: Context<'_>,
+    managed: &Managed,
+) -> Result<Done, Refusal> {
+    let name = project_name(config, &ctx.request.resource.id)?;
+    let binding = Binding::read(managed)?;
+    if binding.name != name {
+        return Err(conflict(
+            "the ownership record names a different UGOS project for this id",
+        ));
+    }
+    let template = managed
+        .template
+        .as_ref()
+        .and_then(|t| config.templates.get(t))
+        .ok_or_else(|| conflict("the original template is required"))?;
+    let volumes: Vec<_> = template
+        .volumes
+        .keys()
+        .map(|v| volume_name(&name, v, &managed.created_by_request))
+        .collect();
+    if binding.volumes != volumes || binding.template_hash != template_hash(template)? {
+        return Err(conflict("the approved project template changed"));
+    }
+    let root = project_root(api, config).await?;
+    let path = format!("{root}/{name}");
+    let expected = Expected {
+        name: &name,
+        path: &path,
+        template: Some(template),
+    };
+    let Some(project) = find(api, &name).await? else {
+        return Err(conflict(
+            "the project is no longer on the NAS; the ownership record needs reconciling",
+        ));
+    };
+    verify_identity(&project, &expected)?;
+    if binding.path != path
+        || binding.created != project.create_time
+        || binding.containers != container_ids(&project)
+    {
+        return Err(conflict("the project or its containers were replaced"));
+    }
+
+    let done = |what: &str| Done::result(json!({"project": name, "done": what}));
+    match &ctx.request.op {
+        Action::ComposeStatus => Ok(Done::result(status_of(&project))),
+        Action::ComposeStart => {
+            api.start(&name)
+                .await
+                .map_err(|e| backend("start the project", &e))?;
+            Ok(done("started"))
+        }
+        Action::ComposeStop => {
+            api.stop(&name)
+                .await
+                .map_err(|e| backend("stop the project", &e))?;
+            Ok(done("stopped"))
+        }
+        Action::ComposeRestart => {
+            api.restart(&name)
+                .await
+                .map_err(|e| backend("restart the project", &e))?;
+            Ok(done("restarted"))
+        }
+        Action::ComposeRemove => remove(api, &name, template, managed).await,
+        _ => Err(Refusal::new(
+            RefusalCode::InvalidRequest,
+            "not a compose action",
+        )),
+    }
+}
+
+async fn remove<A: ProjectApi + Sync>(
+    api: &A,
+    name: &str,
+    template: &ProjectTemplate,
+    managed: &Managed,
+) -> Result<Done, Refusal> {
+    api.remove(name)
+        .await
+        .map_err(|e| backend("take the project down", &e))?;
+    if find(api, name).await?.is_some() {
+        return Err(conflict(
+            "the project is still listed; reconcile before retrying",
+        ));
+    }
+    // UGOS's project API has no call that deletes Docker volumes, so the
+    // guard names exactly what is left for an operator to delete.
+    let volumes: Vec<String> = template
+        .volumes
+        .keys()
+        .map(|v| volume_name(name, v, &managed.created_by_request))
+        .collect();
+    Ok(Done::result(json!({
+        "project": name,
+        "done": "removed",
+        "still_listed": false,
+        "volumes_left": volumes,
+    })))
+}
+
+/// [`execute`] against any [`ProjectApi`].
+///
+/// # Errors
+///
+/// See [`execute`].
+pub async fn execute_with<A: ProjectApi + Sync>(
+    api: &A,
+    config: &ComposeConfig,
+    ctx: Context<'_>,
+) -> Result<Done, Refusal> {
+    ensure_enabled(config)?;
+    if ctx.request.resource.kind != ResourceKind::ComposeProject {
+        return Err(Refusal::new(
+            RefusalCode::InvalidRequest,
+            "not a compose project",
+        ));
+    }
+    if let Action::ComposeCreate(params) = &ctx.request.op {
+        return create(api, config, ctx, params).await;
+    }
+    let Some(managed) = ctx.managed else {
+        return Err(Refusal::new(
+            RefusalCode::Unmanaged,
+            "the project is not managed by this guard",
+        ));
+    };
+    operate(api, config, ctx, managed).await
 }
 
 /// Perform an allowed compose action.
 ///
 /// # Errors
 ///
-/// Always refuses in this placeholder.
-#[allow(clippy::unused_async)]
+/// Refuses when compose actions are off ([`RefusalCode::BackendError`]); for
+/// a create, with [`RefusalCode::ForbiddenParameter`] for an unapproved
+/// template or port, [`RefusalCode::QuotaExceeded`] past a quota and
+/// [`RefusalCode::Conflict`] if the name was taken meanwhile; for any other
+/// action, with [`RefusalCode::Conflict`] when the project vanished or no
+/// longer matches what the guard made; and with
+/// [`RefusalCode::BackendError`] when UGOS fails.
 pub async fn execute(
-    _client: &UgosClient,
-    _config: &ComposeConfig,
-    _ctx: Context<'_>,
+    client: &UgosClient,
+    config: &ComposeConfig,
+    ctx: Context<'_>,
 ) -> Result<Done, Refusal> {
-    Err(unavailable())
+    execute_with(client, config, ctx).await
 }

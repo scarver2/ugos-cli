@@ -449,6 +449,7 @@ fn interrupted_request_is_listed_as_unfinished() {
         resource: "vm:vm-a".into(),
         phase: Phase::Intent,
         ok: true,
+        cleanup_volumes: Vec::new(),
         refusal: None,
     };
     let _ = log.append(entry).unwrap();

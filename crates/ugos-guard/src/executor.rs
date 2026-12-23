@@ -150,6 +150,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             resource: "-".into(),
             phase: Phase::Refused,
             ok: false,
+            cleanup_volumes: Vec::new(),
             refusal: None,
         };
         let principal = match self.identities.resolve(identity) {
@@ -234,7 +235,15 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             Err(r) => return self.refuse(base, r),
         };
 
+        let cleanup_volumes = if matches!(request.op, crate::action::Action::ComposeRemove) {
+            self.ownership
+                .get(&request.resource)
+                .map_or_else(Vec::new, crate::nas::compose::cleanup_volumes)
+        } else {
+            Vec::new()
+        };
         let intent = Entry {
+            cleanup_volumes,
             phase: Phase::Intent,
             ok: true,
             ..base.clone()

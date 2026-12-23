@@ -326,6 +326,25 @@ fn a_missing_identity_or_config_is_refused_without_detail() {
 }
 
 #[test]
+fn verify_audit_reports_pending_compose_without_unfinished_intent() {
+    let s = setup("pending-compose");
+    let state = s.dir.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let project = json!({"kind":"compose_project","id":"pending"});
+    let record = json!({"managed":{"compose_project:pending":{
+        "resource":project, "owner":"watcher","created_at":1,"created_by_request":"pending-1"
+    }},"protected":[]});
+    fs::write(state.join("ownership.json"), record.to_string()).unwrap();
+    let (code, report) = verify(&s);
+    assert_eq!(code, 3, "{report}");
+    assert_eq!(report["unfinished"], json!([]));
+    assert_eq!(
+        report["pending_projects"],
+        json!([{"resource":project,"request_id":"pending-1","has_intent":false}])
+    );
+}
+
+#[test]
 fn verify_audit_reports_unfinished_intents_and_broken_chains() {
     let s = setup("verify");
     let state = s.dir.join("state");
@@ -341,6 +360,7 @@ fn verify_audit_reports_unfinished_intents_and_broken_chains() {
             resource: "vm:dev-1".into(),
             phase: Phase::Intent,
             ok: true,
+            cleanup_volumes: Vec::new(),
             refusal: None,
         })
         .unwrap();

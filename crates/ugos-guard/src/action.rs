@@ -5,6 +5,8 @@
 //! variant carries typed parameters that reject unknown fields, so a hidden
 //! `privileged: true` fails to parse instead of being ignored.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::id::{CanonicalId, ResourceKind};
@@ -50,11 +52,19 @@ pub struct VmRevert {
 }
 
 /// Parameters of [`Action::ComposeCreate`].
+///
+/// The request names a template and, for each port the template publishes,
+/// the host port it wants from its own range. It never carries Compose YAML,
+/// images, mounts or flags: the guard renders the project from the template.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComposeCreate {
     /// The approved project template to instantiate.
     pub template: CanonicalId,
+    /// Host port per published port name of the template. Every published
+    /// port must be named, and nothing else may be.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ports: BTreeMap<CanonicalId, u16>,
 }
 
 /// Parameters of [`Action::InventoryList`].
