@@ -428,16 +428,9 @@ impl DockerApi for UgosClient {
     }
 
     async fn project_list(&self) -> Result<Vec<ComposeProject>> {
-        let body = serde_json::json!({
-            "projectName": "",
-            "projectFilter": {
-                "projectStatusFilter": [],
-                "projectTypeFilter": [],
-                "projectHasUpFilter": [],
-            },
-            "projectSort": {"projectSortEnum": 1, "projectSortOrder": 0},
-        });
-        let page: ComposeProjectPage = self.post("docker/compose/GetProjectListV3", &body).await?;
+        let page: ComposeProjectPage = self
+            .post("docker/compose/GetProjectListV3", &project_listing_body())
+            .await?;
         Ok(page.list.unwrap_or_default())
     }
 
@@ -498,6 +491,27 @@ impl DockerApi for UgosClient {
 }
 
 impl UgosClient {
+    /// Fetch an unfiltered listing that can establish absence for guard actions.
+    ///
+    /// # Errors
+    ///
+    /// Rejects missing totals, incomplete lists and unnamed projects.
+    pub async fn complete_project_list(&self) -> Result<Vec<ComposeProject>> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Listing {
+            original_total: i64,
+            list: Vec<ComposeProject>,
+        }
+        let page: Listing = self
+            .post("docker/compose/GetProjectListV3", &project_listing_body())
+            .await?;
+        complete_projects(ComposeProjectPage {
+            original_total: page.original_total,
+            list: Some(page.list),
+        })
+    }
+
     /// Poll the container list until `name` appears, for containers UGOS is
     /// still creating asynchronously in the background.
     async fn wait_for_container(&self, name: &str) -> Result<()> {
@@ -563,9 +577,138 @@ fn download_image_body(image: &str, tag: &str) -> serde_json::Value {
     serde_json::json!({"name": image, "version": tag})
 }
 
+fn project_listing_body() -> serde_json::Value {
+    serde_json::json!({
+        "projectName": "",
+        "projectFilter": {
+            "projectStatusFilter": [],
+            "projectTypeFilter": [],
+            "projectHasUpFilter": [],
+        },
+        "projectSort": {"projectSortEnum": 1, "projectSortOrder": 0},
+    })
+}
+
+// Missing or truncated results cannot establish that a project is absent.
+fn complete_projects(page: ComposeProjectPage) -> Result<Vec<ComposeProject>> {
+    let incomplete = || UgosError::OperationFailed("incomplete project listing".into());
+    let projects = page.list.ok_or_else(incomplete)?;
+    if usize::try_from(page.original_total).ok() != Some(projects.len())
+        || projects.iter().any(|p| p.name.trim().is_empty())
+    {
+        return Err(incomplete());
+    }
+    Ok(projects)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_listing_does_not_prove_absence() {
+        assert!(
+            complete_projects(ComposeProjectPage {
+                original_total: 0,
+                list: None
+            })
+            .is_err()
+        );
+        assert!(
+            complete_projects(ComposeProjectPage {
+                original_total: 1,
+                list: Some(vec![])
+            })
+            .is_err()
+        );
+        assert!(
+            complete_projects(ComposeProjectPage {
+                original_total: 0,
+                list: Some(vec![])
+            })
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn direct_project_command_renews_a_rejected_session() {
+        use crate::test_support::{Mock, Script, SecondKey, lock, rsa_pem};
+        let _guard = lock().await;
+        let mock = Mock::spawn(Script {
+            requires_otp: false,
+            first_public_key: rsa_pem().to_owned(),
+            second_public_key: SecondKey::Omit,
+            token_id: String::new(),
+            expire_once: true,
+            advance_clock_to: None,
+        });
+        let client = UgosClient::connect_for_test(
+            mock.base_url(),
+            crate::Credentials {
+                username: "admin".into(),
+                password: "example".into(),
+                otp: None,
+                otp_secret: None,
+            },
+        )
+        .await
+        .unwrap();
+        client.project_start("dev").await.unwrap();
+        let _ = client.get::<serde_json::Value>("test/barrier").await;
+        assert_eq!(mock.ending_with("/docker/compose/StartProject").len(), 2);
+        assert_eq!(mock.ending_with("/verify/login").len(), 2);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn guarded_project_mutations_are_never_replayed_on_expiry() {
+        use crate::test_support::{Mock, Script, SecondKey, lock, rsa_pem};
+        let _guard = lock().await;
+        for endpoint in [
+            "CreateProject",
+            "StartProject",
+            "StopProject",
+            "RestartProject",
+            "DownProject",
+        ] {
+            let mock = Mock::spawn(Script {
+                requires_otp: false,
+                first_public_key: rsa_pem().to_owned(),
+                second_public_key: SecondKey::Omit,
+                token_id: String::new(),
+                expire_once: true,
+                advance_clock_to: None,
+            });
+            let client = UgosClient::connect_for_test(
+                mock.base_url(),
+                crate::Credentials {
+                    username: "admin".into(),
+                    password: "example".into(),
+                    otp: None,
+                    otp_secret: None,
+                },
+            )
+            .await
+            .unwrap();
+            let client = client.without_reauthentication();
+            let result = match endpoint {
+                "CreateProject" => client.project_create("dev", "/dev", "{}", false).await,
+                "StartProject" => client.project_start("dev").await,
+                "StopProject" => client.project_stop("dev").await,
+                "RestartProject" => client.project_restart("dev").await,
+                _ => client.project_remove("dev", false).await,
+            };
+            assert!(matches!(result, Err(UgosError::LoginExpired)), "{endpoint}");
+            let _ = client.get::<serde_json::Value>("test/barrier").await;
+            assert_eq!(
+                mock.ending_with(&format!("/docker/compose/{endpoint}"))
+                    .len(),
+                1
+            );
+            assert_eq!(mock.ending_with("/verify/login").len(), 1);
+        }
+    }
 
     #[test]
     fn update_project_body_matches_the_web_ui() {

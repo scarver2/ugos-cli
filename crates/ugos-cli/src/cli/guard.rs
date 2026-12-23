@@ -157,7 +157,7 @@ pub enum GuardComposeAction {
         /// The project's id.
         id: String,
     },
-    /// Stop and remove the project, its containers and its volumes.
+    /// Remove the project and its containers. Report volumes for operator cleanup.
     Remove {
         /// The project's id.
         id: String,

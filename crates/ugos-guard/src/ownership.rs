@@ -17,6 +17,7 @@ use crate::refusal::{Refusal, RefusalCode};
 
 /// One managed resource.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Managed {
     /// The resource.
     pub resource: ResourceRef,
@@ -34,15 +35,32 @@ pub struct Managed {
     pub created_by_request: CanonicalId,
 }
 
+/// Resource sizes captured when UGOS confirmed VM creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmAllocation {
+    /// Virtual CPUs assigned.
+    pub vcpus: u32,
+    /// Memory assigned in MiB.
+    pub memory_mib: u64,
+    /// Disk assigned in GiB.
+    pub disk_gib: u64,
+}
+
 /// Managed and protected resources.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ownership {
     /// Managed resources by reference.
-    #[serde(default)]
+    #[serde(deserialize_with = "crate::unique_map::deserialize")]
     pub managed: BTreeMap<String, Managed>,
     /// Resources no action may touch, whoever asks.
-    #[serde(default)]
     pub protected: BTreeSet<ResourceRef>,
+    /// Allocations keyed by canonical VM id, independent of later template edits.
+    #[serde(default)]
+    pub vm_allocations: BTreeMap<CanonicalId, VmAllocation>,
+    /// Internal IDs for which an authorized retirement has begun.
+    #[serde(default)]
+    pub retiring_vms: BTreeSet<String>,
 }
 
 fn key(resource: &ResourceRef) -> String {
@@ -50,6 +68,26 @@ fn key(resource: &ResourceRef) -> String {
 }
 
 impl Ownership {
+    /// List unresolved VM requests, including reservations made before an
+    /// intent could be written. The flag means dispatch was possible, not
+    /// that the NAS actually created a VM. Use the complete verified log.
+    pub fn pending_vm_creates<'a>(
+        &'a self,
+        audit: &'a crate::audit::AuditLog,
+    ) -> impl Iterator<Item = (&'a Managed, bool)> + 'a {
+        self.managed
+            .values()
+            .filter(|m| m.resource.kind == crate::id::ResourceKind::Vm && m.backend_id.is_none())
+            .map(move |m| {
+                let has_intent = audit.receipts().iter().any(|r| {
+                    r.entry.phase == crate::audit::Phase::Intent
+                        && r.entry.request_id == m.created_by_request.as_str()
+                        && r.entry.resource == m.resource.to_string()
+                });
+                (m, has_intent)
+            })
+    }
+
     /// The record for `resource`, if managed.
     #[must_use]
     pub fn get(&self, resource: &ResourceRef) -> Option<&Managed> {
@@ -93,7 +131,14 @@ impl Ownership {
 
     /// Forget a managed resource after it was removed.
     pub fn remove(&mut self, resource: &ResourceRef) -> Option<Managed> {
-        self.managed.remove(&key(resource))
+        let record = self.managed.remove(&key(resource))?;
+        if resource.kind == crate::id::ResourceKind::Vm {
+            let _ = self.vm_allocations.remove(&resource.id);
+            if let Some(id) = &record.backend_id {
+                let _ = self.retiring_vms.remove(id);
+            }
+        }
+        Some(record)
     }
 }
 
@@ -101,6 +146,31 @@ impl Ownership {
 #[derive(Debug)]
 pub struct OwnershipFile {
     path: PathBuf,
+}
+
+/// Keep the handle until the rename is durable. A failed save may remove
+/// only the file created by this call, never another writer's replacement.
+struct StagedRecord<'a> {
+    path: &'a Path,
+    file: fs::File,
+}
+
+impl StagedRecord<'_> {
+    #[cfg(unix)]
+    fn still_owned(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        matches!((self.file.metadata(), fs::symlink_metadata(self.path)),
+            (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino() && b.nlink() == 1)
+    }
+}
+
+impl Drop for StagedRecord<'_> {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.still_owned() {
+            let _ = fs::remove_file(self.path);
+        }
+    }
 }
 
 impl OwnershipFile {
@@ -116,7 +186,7 @@ impl OwnershipFile {
         &self.path
     }
 
-    /// Read the record. A missing file is an empty record.
+    /// Read the record. Missing state requires operator recovery.
     ///
     /// # Errors
     ///
@@ -127,7 +197,6 @@ impl OwnershipFile {
         match fs::read_to_string(&self.path) {
             Ok(text) => serde_json::from_str(&text)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ownership::default()),
             Err(e) => Err(e),
         }
     }
@@ -144,20 +213,32 @@ impl OwnershipFile {
         let tmp = PathBuf::from(tmp);
         let text = serde_json::to_string_pretty(ownership)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut options = fs::OpenOptions::new();
+        let _ = options.write(true).create_new(true);
+        #[cfg(unix)]
         {
-            let mut options = fs::OpenOptions::new();
-            let _ = options.write(true).create(true).truncate(true);
-            // Readable by the guard's account alone, whatever the umask, so
-            // the state directory check keeps passing after a save.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                let _ = options.mode(0o600);
-            }
-            let mut file = options.open(&tmp)?;
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = options.mode(0o600);
+        }
+        let mut staged = StagedRecord {
+            path: &tmp,
+            file: options.open(&tmp)?,
+        };
+        {
+            let file = &mut staged.file;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
+            #[cfg(unix)]
+            if !staged.still_owned() {
+                return Err(std::io::Error::other("ownership staging file changed"));
+            }
         }
-        fs::rename(&tmp, &self.path)
+        fs::rename(&tmp, &self.path)?;
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::File::open(parent)?.sync_all()
     }
 }

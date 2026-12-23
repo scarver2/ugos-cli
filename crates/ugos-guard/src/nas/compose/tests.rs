@@ -94,12 +94,13 @@ fn id(s: &str) -> CanonicalId {
 fn project(name: &str, path: &str, containers: &[(&str, &str)]) -> ComposeProject {
     let list: Vec<Value> = containers
         .iter()
-        .map(|(n, image)| json!({"containerName": n, "imageName": image, "version": ""}))
+        .map(|(n, image)| json!({"containerName": n, "containerId":format!("id-{n}"), "imageName": image, "version": ""}))
         .collect();
     serde_json::from_value(json!({
         "name": name,
         "path": path,
         "status": 0,
+        "createTime":"2026-01-01 00:00:00",
         "containerSum": list.len(),
         "runContainerSum": 0,
         "configFileMissing": false,
@@ -117,6 +118,8 @@ struct FakeNas {
     calls: Mutex<Vec<String>>,
     /// Make `create` leave a half-made project behind and then fail.
     fail_create: bool,
+    still_listed: bool,
+    started_on_create: bool,
 }
 
 impl FakeNas {
@@ -178,7 +181,11 @@ impl ProjectApi for FakeNas {
             .iter()
             .map(|(a, b)| (a.as_str(), b.as_str()))
             .collect();
-        self.put(project(name, path, &refs));
+        let mut listed = project(name, path, &refs);
+        if self.started_on_create {
+            listed.run_container_sum = 1;
+        }
+        self.put(listed);
         let _ = self
             .contents
             .lock()
@@ -207,7 +214,11 @@ impl ProjectApi for FakeNas {
 
     async fn remove(&self, name: &str) -> Result<(), String> {
         self.call(format!("remove {name}"));
-        let _ = self.projects.lock().unwrap().remove(name);
+        if self.still_listed {
+            self.put(project(name, &format!("{ROOT}/{name}"), &[]));
+        } else {
+            let _ = self.projects.lock().unwrap().remove(name);
+        }
         Ok(())
     }
 }
@@ -359,13 +370,24 @@ fn fixture_config_loads_and_renders_only_guard_keys() {
     assert_eq!(cache["volumes"][0]["type"], "volume");
     assert_eq!(cache["volumes"][0]["source"], "data");
     let net = &doc["networks"][NETWORK_KEY];
-    assert_eq!(net["name"], "guard-p1_worker-a_net");
+    assert_eq!(
+        net["name"],
+        super::network_name("guard-p1", &id("worker-a"))
+    );
     assert_eq!(net["internal"], false);
     assert_eq!(
         doc["volumes"]["data"]["name"],
         volume_name("guard-p1", "data", &id("r1"))
     );
     assert!(doc["volumes"]["data"].get("external").is_none());
+}
+
+#[test]
+fn networks_are_distinct_even_with_ambiguous_separators() {
+    assert_ne!(
+        super::network_name("a_b", &id("c")),
+        super::network_name("a", &id("b_c"))
+    );
 }
 
 #[test]
@@ -601,6 +623,12 @@ fn identity_check_against_a_listed_project_fixture() {
     swapped.container_list.as_mut().unwrap()[0].image_name = "attacker/nginx-ish".into();
     assert!(verify_identity(&swapped, &expected).is_err());
 
+    let mut incomplete = listed.clone();
+    incomplete.container_list = None;
+    assert!(verify_identity(&incomplete, &expected).is_err());
+    let mut unverified = listed.clone();
+    unverified.container_list.as_mut().unwrap()[0].image_name = String::new();
+    assert!(verify_identity(&unverified, &expected).is_err());
     let mut missing = listed;
     missing.config_file_missing = true;
     assert!(verify_identity(&missing, &expected).is_err());
@@ -621,7 +649,7 @@ fn owned_project_lifecycle() {
         .unwrap()
         .clone();
     assert_eq!(rec.owner.as_str(), "worker-a");
-    assert_eq!(rec.backend_id.as_deref(), Some("guard-p1"));
+    assert_eq!(super::Binding::read(&rec).unwrap().name, "guard-p1");
     assert_eq!(
         rec.template.as_ref().map(CanonicalId::as_str),
         Some("web-cache")
@@ -633,7 +661,7 @@ fn owned_project_lifecycle() {
     let doc: Value = serde_json::from_str(&content).unwrap();
     assert_eq!(
         doc["networks"][NETWORK_KEY]["name"],
-        "guard-p1_worker-a_net"
+        super::network_name("guard-p1", &id("worker-a"))
     );
 
     let status = result(send(&mut ex, "key-a", "r2", "p1", simple("compose.status")));
@@ -880,6 +908,7 @@ fn crash_between_intent_and_outcome_is_unfinished_and_never_adopted() {
                 resource: "compose_project:p1".into(),
                 phase: Phase::Intent,
                 ok: true,
+                cleanup_volumes: Vec::new(),
                 refusal: None,
             })
             .unwrap();
@@ -911,28 +940,204 @@ fn crash_between_intent_and_outcome_is_unfinished_and_never_adopted() {
 }
 
 #[test]
-fn failed_create_rolls_back_and_leaves_no_record() {
+fn pending_create_allows_portless_work_but_blocks_reassigned_ports() {
+    let mut ex = executor();
+    ex.backend.api.fail_create = true;
+    assert_eq!(
+        code(&create(&mut ex, "key-a", "failed", "p1", 20_001)),
+        Some(RefusalCode::BackendError)
+    );
+    ex.backend.api.fail_create = false;
+    let _ = result(send(
+        &mut ex,
+        "key-b",
+        "batch",
+        "p2",
+        json!({"action":"compose.create","params":{"template":"batch"}}),
+    ));
+    let mut updated = config_json();
+    updated["quotas"]["worker-a"]["ports"] = json!({"first":20200,"last":20299});
+    updated["quotas"]["worker-b"]["ports"] = json!({"first":20000,"last":20099});
+    ex.backend.config = load(updated).unwrap();
+    let out = create(&mut ex, "key-b", "reassigned", "p3", 20_001);
+    assert_eq!(code(&out), Some(RefusalCode::Conflict));
+    let same_owner = create(&mut ex, "key-a", "more", "p4", 20_201);
+    assert_eq!(code(&same_owner), Some(RefusalCode::QuotaExceeded));
+    assert_eq!(
+        ex.backend.api.mutations(),
+        ["create guard-p1", "create guard-p2"]
+    );
+    assert_eq!(ex.ownership.managed.len(), 2);
+    assert!(
+        ex.ownership
+            .get(&ResourceRef::new(ResourceKind::ComposeProject, id("p1")))
+            .unwrap()
+            .backend_id
+            .is_none()
+    );
+}
+
+#[test]
+fn removal_manifest_survives_a_lost_response_or_inconclusive_listing() {
+    for retained in [false, true] {
+        let mut ex = executor();
+        let dir =
+            std::env::temp_dir().join(format!("compose-receipt-{}-{retained}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        ex.audit = AuditLog::open(&path).unwrap();
+        ex.backend.api.still_listed = retained;
+        let _ = result(create(&mut ex, "key-a", "original", "p1", 20_001));
+        let _ = send(&mut ex, "key-a", "remove", "p1", simple("compose.remove"));
+        assert_eq!(ex.ownership.managed.is_empty(), !retained);
+        drop(ex);
+        let log = AuditLog::open(&path).unwrap();
+        let intent = log
+            .receipts()
+            .iter()
+            .find(|r| r.entry.phase == Phase::Intent && r.entry.request_id == "remove")
+            .unwrap();
+        assert_eq!(
+            intent.entry.cleanup_volumes,
+            [volume_name("guard-p1", "data", &id("original"))]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn failed_intent_never_leaves_a_phantom_project() {
+    let mut ex = executor();
+    let dir = std::env::temp_dir().join(format!("compose-intent-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("audit.jsonl");
+    ex.audit = AuditLog::open(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    ex.ownership_file = Some(crate::ownership::OwnershipFile::new(
+        dir.join("ledger.json"),
+    ));
+    let out = create(&mut ex, "key-a", "failed", "p1", 20_001);
+    assert!(matches!(out, Outcome::Refused { .. }));
+    assert!(ex.ownership.managed.is_empty());
+    assert_eq!(
+        ex.ownership_file.as_ref().unwrap().load().unwrap(),
+        ex.ownership
+    );
+    assert_eq!(ex.backend.api.mutations(), [] as [&str; 0]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unexpected_start_and_incomplete_removal_keep_custody() {
+    let mut ex = executor();
+    ex.backend.api.started_on_create = true;
+    assert_eq!(
+        code(&create(&mut ex, "key-a", "r1", "p1", 20_001)),
+        Some(RefusalCode::Conflict)
+    );
+    assert!(
+        ex.ownership
+            .managed
+            .values()
+            .next()
+            .unwrap()
+            .backend_id
+            .is_none()
+    );
+    assert_eq!(ex.backend.api.mutations(), ["create guard-p1"]);
+
+    let mut ex = executor();
+    ex.backend.api.still_listed = true;
+    let _ = result(create(&mut ex, "key-a", "r1", "p1", 20_001));
+    let removed = send(&mut ex, "key-a", "r2", "p1", simple("compose.remove"));
+    assert_eq!(code(&removed), Some(RefusalCode::Conflict));
+    assert_eq!(ex.ownership.managed.len(), 1);
+}
+
+#[test]
+fn ambiguous_create_keeps_custody_and_never_deletes_by_name() {
     let nas = FakeNas {
         fail_create: true,
         ..FakeNas::default()
     };
     let mut ex = executor_with(nas, config(), AuditLog::in_memory());
+    let dir = std::env::temp_dir().join(format!("compose-pending-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = crate::ownership::OwnershipFile::new(dir.join("ledger.json"));
+    ex.ownership_file = Some(file);
     let out = create(&mut ex, "key-a", "r1", "p1", 20_001);
     let Outcome::Failed { refusal } = &out else {
         panic!("expected failure, got {out:?}");
     };
     assert_eq!(refusal.code, RefusalCode::BackendError);
-    assert!(
-        refusal.message.contains("taken down"),
-        "{}",
-        refusal.message
-    );
-    assert!(ex.ownership.managed.is_empty());
-    assert!(!ex.backend.api.has("guard-p1"));
+    assert!(!refusal.message.contains("compose up failed"));
+    let ledger = ex.ownership_file.as_ref().unwrap().load().unwrap();
+    assert_eq!(ledger, ex.ownership);
+    assert!(ledger.managed.values().next().unwrap().backend_id.is_none());
+    ex.ownership = ledger;
+    for (i, action) in [
+        "compose.start",
+        "compose.stop",
+        "compose.status",
+        "compose.restart",
+        "compose.remove",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out = send(&mut ex, "key-a", &format!("q{i}"), "p1", simple(action));
+        assert_eq!(code(&out), Some(RefusalCode::Conflict));
+    }
     assert_eq!(
-        ex.backend.api.mutations(),
-        ["create guard-p1", "remove guard-p1"]
+        code(&create(&mut ex, "key-a", "retry", "p1", 20_001)),
+        Some(RefusalCode::AlreadyExists)
     );
+    assert!(ex.backend.api.has("guard-p1"));
+    assert_eq!(ex.backend.api.mutations(), ["create guard-p1"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn replacement_with_identical_services_or_a_changed_template_is_refused() {
+    let mut ex = executor();
+    let _ = result(create(&mut ex, "key-a", "r1", "p1", 20_001));
+    assert_eq!(
+        code(&create(&mut ex, "key-a", "r2", "p2", 20_001)),
+        Some(RefusalCode::Conflict)
+    );
+    let mut project = ex.backend.api.projects.lock().unwrap()["guard-p1"].clone();
+    let original = project.clone();
+    project.container_list.as_mut().unwrap()[0].container_id = "new-container".into();
+    ex.backend.api.put(project);
+    assert_eq!(
+        code(&send(
+            &mut ex,
+            "key-a",
+            "r3",
+            "p1",
+            simple("compose.remove")
+        )),
+        Some(RefusalCode::Conflict)
+    );
+    ex.backend.api.put(original);
+    ex.backend
+        .config
+        .templates
+        .get_mut(&id("web-cache"))
+        .unwrap()
+        .services
+        .get_mut("web")
+        .unwrap()
+        .cpu_millis = 1;
+    assert_eq!(
+        code(&send(&mut ex, "key-a", "r4", "p1", simple("compose.start"))),
+        Some(RefusalCode::Conflict)
+    );
+    assert_eq!(
+        code(&create(&mut ex, "key-a", "r5", "p3", 20_003)),
+        Some(RefusalCode::QuotaExceeded)
+    );
+    assert_eq!(ex.backend.api.mutations(), ["create guard-p1"]);
 }
 
 #[test]
@@ -963,7 +1168,7 @@ fn disabled_compose_does_nothing() {
 }
 
 #[test]
-fn removing_a_project_whose_template_was_withdrawn_still_works() {
+fn withdrawing_the_template_requires_operator_reconciliation() {
     let mut ex = executor();
     let _ = result(create(&mut ex, "key-a", "r1", "p1", 20_001));
     let _ = ex.backend.config.templates.remove(&id("web-cache"));
@@ -976,7 +1181,8 @@ fn removing_a_project_whose_template_was_withdrawn_still_works() {
         json!({"action": "compose.create", "params": {"template": "batch"}}),
     );
     assert_eq!(code(&out), Some(RefusalCode::QuotaExceeded));
-    // ...but it can still be removed, checked by name and folder only.
-    let _ = result(send(&mut ex, "key-a", "r3", "p1", simple("compose.remove")));
-    assert!(ex.ownership.managed.is_empty());
+    let out = send(&mut ex, "key-a", "r3", "p1", simple("compose.remove"));
+    assert_eq!(code(&out), Some(RefusalCode::Conflict));
+    assert_eq!(ex.backend.api.mutations(), ["create guard-p1"]);
+    assert_eq!(ex.ownership.managed.len(), 1);
 }

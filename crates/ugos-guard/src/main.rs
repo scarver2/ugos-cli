@@ -65,6 +65,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Provision a new, empty state directory once, as the operator.
+    InitState,
     /// Verify the receipt chain and list unfinished intents.
     VerifyAudit,
 }
@@ -72,6 +74,23 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Some(Command::InitState) => {
+            let Some(config) = cli
+                .config
+                .as_deref()
+                .and_then(|path| GuardConfig::load(path).ok())
+            else {
+                let _ = writeln!(std::io::stderr(), "a valid --config is required");
+                return ExitCode::from(2);
+            };
+            match initialize_state(&config) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    let _ = writeln!(std::io::stderr(), "state initialization refused: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(Command::VerifyAudit) => verify_audit(cli.config.as_deref()),
         None => serve_stdio(cli.config.as_deref(), cli.identity.as_deref()),
     }
@@ -168,10 +187,35 @@ fn serve_stdio(config: Option<&Path>, identity: Option<&str>) -> ExitCode {
     write_json(&response)
 }
 
-/// Open the hardened state directory, creating it private if missing.
+/// Only the operator may provision a fresh directory. Never repair partial state.
+fn initialize_state(config: &GuardConfig) -> Result<(), StateError> {
+    if !cfg!(unix) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the guard requires Unix",
+        )
+        .into());
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = builder.mode(0o700);
+    }
+    builder.create(&config.state_dir)?;
+    StateDir::open(&config.state_dir)?.initialize()
+}
+
+/// An ordinary request or audit check must never provision missing state.
 fn open_state(config: &GuardConfig) -> Result<StateDir, StateError> {
-    create_private_dir(&config.state_dir)?;
-    StateDir::open(&config.state_dir)
+    let dir = StateDir::open(&config.state_dir)?;
+    for name in [
+        ugos_guard::state::OWNERSHIP_FILE,
+        ugos_guard::state::AUDIT_FILE,
+    ] {
+        let _ = fs::symlink_metadata(dir.file(name)?)?;
+    }
+    Ok(dir)
 }
 
 /// Retry `attempt` while another request holds the lock, until `wait` is up.
@@ -202,20 +246,6 @@ fn load_state(config: &GuardConfig, wait: Duration) -> Result<Loaded, StateError
 fn lock_state(config: &GuardConfig, wait: Duration) -> Result<StateLock, StateError> {
     let dir = open_state(config)?;
     with_lock_wait(wait, || dir.try_lock())
-}
-
-#[cfg(unix)]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-}
-
-#[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)
 }
 
 /// Decide and perform one request under the state lock.
@@ -284,8 +314,11 @@ async fn serve_with<B: Backend>(
 /// Check the receipt chain and report unfinished intents, as JSON.
 fn verify_audit(config: Option<&Path>) -> ExitCode {
     let report = |value: serde_json::Value, code: u8| {
-        let _ = write_json(&value);
-        ExitCode::from(code)
+        if write_json(&value) == ExitCode::SUCCESS {
+            ExitCode::from(code)
+        } else {
+            ExitCode::FAILURE
+        }
     };
     let Some(path) = config else {
         return report(json!({"ok": false, "error": "--config is required"}), 2);
@@ -337,7 +370,27 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
             })
         })
         .collect();
-    let code = if unfinished.is_empty() {
+    let Ok(ownership) = config.ownership_file().load() else {
+        return report(
+            json!({"ok": false, "error": "cannot read ownership"}),
+            EXIT_BROKEN,
+        );
+    };
+    let pending = |kind| {
+        ownership.managed.values()
+        .filter(|m| m.resource.kind == kind && m.backend_id.is_none())
+        .map(|m| {
+            let has_intent = receipts.iter().any(|r| {
+                r.entry.phase == ugos_guard::audit::Phase::Intent
+                    && r.entry.request_id == m.created_by_request.as_str()
+                    && r.entry.resource == m.resource.to_string()
+            });
+            json!({"resource": m.resource, "request_id": m.created_by_request, "has_intent": has_intent})
+        }).collect::<Vec<_>>()
+    };
+    let pending_vms = pending(ugos_guard::ResourceKind::Vm);
+    let pending_projects = pending(ugos_guard::ResourceKind::ComposeProject);
+    let code = if unfinished.is_empty() && pending_vms.is_empty() && pending_projects.is_empty() {
         0
     } else {
         EXIT_UNFINISHED
@@ -348,12 +401,14 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
             "receipts": log.receipts().len(),
             "head": log.receipts().last().map(|r| r.hash.clone()),
             "unfinished": unfinished,
+            "pending_vms": pending_vms,
+            "pending_projects": pending_projects,
         }),
         code,
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     #![allow(
         clippy::unwrap_used,
@@ -401,6 +456,7 @@ mod tests {
             "nas": {
                 "host": "nas.invalid",
                 "fingerprint": "00".repeat(32),
+                "account": {"username": "guard", "uid": 1007, "role": "users"},
                 "credentials_file": "/nonexistent/credentials.json"
             },
             "state_dir": state,
@@ -426,7 +482,9 @@ mod tests {
 
     fn config(state: &Path) -> GuardConfig {
         let text = config_json(state).to_string();
-        GuardConfig::from_json(&text, Path::new("test.json")).unwrap()
+        let config = GuardConfig::from_json(&text, Path::new("test.json")).unwrap();
+        initialize_state(&config).unwrap();
+        config
     }
 
     fn block_on<F: Future>(f: F) -> F::Output {
@@ -440,7 +498,7 @@ mod tests {
         json!({"schema": 1, "request_id": id, "resource": resource, "op": op}).to_string()
     }
 
-    fn code(response: &Response) -> Option<RefusalCode> {
+    const fn code(response: &Response) -> Option<RefusalCode> {
         match &response.outcome {
             Outcome::Refused { refusal } | Outcome::Failed { refusal } => Some(refusal.code),
             Outcome::Ok { .. } => None,
@@ -577,6 +635,36 @@ mod tests {
         ));
         assert!(matches!(r.outcome, Outcome::Ok { .. }), "{r:?}");
         let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn loss_of_either_initialized_file_stops_before_provider_calls() {
+        for name in [
+            ugos_guard::state::OWNERSHIP_FILE,
+            ugos_guard::state::AUDIT_FILE,
+        ] {
+            let state = temp_state(name);
+            let config = config(&state);
+            let fake = Fake::default();
+            let body = |id| {
+                request(
+                    id,
+                    json!({"kind":"host","id":"host"}),
+                    json!({"action":"diagnostics.run"}),
+                )
+            };
+            let done = block_on(serve(&config, "key-worker-1", &body("r1"), &fake));
+            assert!(matches!(done.outcome, Outcome::Ok { .. }));
+            let lost = state.join(name);
+            fs::remove_file(&lost).unwrap();
+            let fake = Fake::default();
+            let refused = block_on(serve(&config, "key-worker-1", &body("r2"), &fake));
+            assert_eq!(code(&refused), Some(RefusalCode::BackendError));
+            assert!(fake.calls.lock().unwrap().is_empty());
+            assert!(initialize_state(&config).is_err());
+            assert!(!lost.exists());
+            let _ = fs::remove_dir_all(&state);
+        }
     }
 
     #[test]

@@ -32,7 +32,12 @@ report sends anything else, any other method, or a request body.
 
 The report leaves out the serial number, the NAS name, the owner, addresses
 and MAC addresses. VM disks appear as metadata only: device, bus, size, the
-format implied by the file name, and which KVM volume holds the file.
+format implied by the file name, and the longest matching KVM mount prefix.
+These hints cannot verify disk metadata or the backing chain. Missing disk
+details or an unknown extension prevent a pass.
+A disk's `volume` is null if storage could not be read and empty if no volume
+matched. The report counts VMs beyond the 32-detail limit in `omitted_vms`.
+An incomplete disk check cannot pass.
 
 ## Reading a finding
 
@@ -75,7 +80,7 @@ disposable. `kvm.run_vm` is `supported` only when a VM is seen running.
 | `kvm.app` | yes | `unavailable` without the Virtual Machine app. |
 | `kvm.storage` | yes | A `warn` when no volume is added to KVM. |
 | `kvm.capacity` | yes | A `warn` below 1 GiB of free host memory. |
-| `kvm.vm_disks` | yes | A `warn` for a disk on no KVM volume. The format comes from the file name, not the file header. |
+| `kvm.vm_disks` | yes | A `warn` for a disk without a matching KVM mount prefix. The format comes from the file name, not the file header. |
 | `docker.engine` | yes | `fail` when the engine is not `online` or its service errs. |
 | `ssh.service` | yes | SSH on or off, port, local network only. |
 | `ssh.key_permissions` | no | `not_applicable` with SSH off; otherwise `unavailable`. See below. |
@@ -157,7 +162,7 @@ owners, `ugos_client::ops::doctor::ssh::key_permissions` judges it:
 
 | Result | When |
 |--------|------|
-| `fail` | group- or other-writable, or owned by someone else: sshd refuses the key |
+| `fail` | group- or other-writable, or owned by neither the account nor root |
 | `warn` | `~/.ssh` or `authorized_keys` readable by others: accepted, but looser than `700`/`600` |
 | `pass` | neither |
 | `unavailable` | a path was not given |
@@ -165,9 +170,11 @@ owners, `ugos_client::ops::doctor::ssh::key_permissions` judges it:
 Collect `stat -c '%a %U'` of the three paths and nothing else: never the key
 files' content, never a listing of the home folder.
 
-**Fix, only for a verified `fail`:** it is a change on the NAS. Agree it with
-the owner, write down the current modes so they can be put back, then set the
-home folder and `~/.ssh` to `700` and `authorized_keys` to `600`. If the modes
+**Fix only a verified failure.** Get owner approval and record the current
+owners and modes for rollback. For incorrect ownership, restore the intended
+account or root as owner. Changing permissions alone cannot fix ownership.
+For unsafe modes, set the home folder and `~/.ssh` to `700` and
+`authorized_keys` to `600`. If the modes
 drift again, report it with the UGOS build rather than adding a monitor.
 
 ## Tailscale and DNS

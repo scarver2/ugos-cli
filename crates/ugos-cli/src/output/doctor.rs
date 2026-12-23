@@ -104,8 +104,8 @@ table_row! {
     status => "Status",
     boot => "Boot",
     disk => "Disk",
-    format => "Format",
-    volume => "Volume",
+    format => "Format hint",
+    volume => "Volume hint",
   }
 }
 
@@ -127,10 +127,10 @@ fn vm_rows(vm: &VmInventory) -> Vec<VmDiskRow> {
             row(
                 format!("{} {} {} MiB", d.dev, d.bus, d.size_kib / 1024),
                 d.format.clone(),
-                if d.volume.is_empty() {
-                    "(none)".into()
-                } else {
-                    d.volume.clone()
+                match d.volume.as_deref() {
+                    None => "(unknown)".into(),
+                    Some("") => "(none)".into(),
+                    Some(name) => name.to_owned(),
                 },
             )
         })

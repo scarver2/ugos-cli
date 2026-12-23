@@ -26,6 +26,16 @@ use ugos_guard::id::CanonicalId;
 use ugos_guard::transport::GuardCommand;
 use ugos_guard::{Action, Refusal, Request, ResourceKind};
 
+mod empty {
+    #![allow(clippy::empty_enums)] // Serde derives an empty field enum for {}.
+    use super::{Deserialize, schemars};
+
+    #[derive(Debug, Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct EmptyParam {}
+}
+use empty::EmptyParam;
+
 /// A resource by id, with an optional owner grant.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -332,12 +342,12 @@ impl UgosGuardMcp {
     #[tool(
         description = "Run the read-only host compatibility and access diagnostics through the guard."
     )]
-    async fn ugos_guard_diagnostics_run(&self) -> String {
+    async fn ugos_guard_diagnostics_run(&self, Parameters(_): Parameters<EmptyParam>) -> String {
         self.send(ops::diagnostics(), None).await
     }
 
     #[tool(description = "Take a capacity and telemetry snapshot of the host through the guard.")]
-    async fn ugos_guard_telemetry_snapshot(&self) -> String {
+    async fn ugos_guard_telemetry_snapshot(&self, Parameters(_): Parameters<EmptyParam>) -> String {
         self.send(ops::telemetry(), None).await
     }
 
@@ -409,7 +419,7 @@ impl UgosGuardMcp {
     }
 
     #[tool(
-        description = "Remove a guard-managed Compose project you own, with its containers and volumes. Destructive: ask the user first."
+        description = "Remove a guard-managed Compose project you own, and its containers. Volumes remain for separate operator cleanup. Destructive: ask the user first."
     )]
     async fn ugos_guard_compose_remove(&self, Parameters(p): Parameters<IdParam>) -> String {
         self.send(ops::compose_remove(&p), p.grant.as_deref()).await
@@ -531,14 +541,7 @@ mod tests {
     fn every_schema_is_closed_to_unknown_fields() {
         for tool in server().tool_router.list_all() {
             let extra = tool.input_schema.get("additionalProperties");
-            let has_properties = tool
-                .input_schema
-                .get("properties")
-                .and_then(Value::as_object)
-                .is_some_and(|p| !p.is_empty());
-            if has_properties {
-                assert_eq!(extra, Some(&json!(false)), "{}", tool.name);
-            }
+            assert_eq!(extra, Some(&json!(false)), "{}", tool.name);
             assert!(tool.description.as_ref().is_some_and(|d| !d.is_empty()));
             let props = tool
                 .input_schema

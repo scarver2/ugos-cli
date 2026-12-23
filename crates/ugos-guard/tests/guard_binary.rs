@@ -4,6 +4,7 @@
 //! request here is one the guard answers without signing in: refusals, a
 //! disabled area and inventory, which comes from the guard's own record.
 
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
@@ -42,6 +43,7 @@ fn setup(name: &str) -> Setup {
         "nas": {
             "host": "nas.invalid",
             "fingerprint": "00".repeat(32),
+            "account": {"username": "guard", "uid": 1007, "role": "users"},
             "credentials_file": dir.join("credentials.json")
         },
         "state_dir": dir.join("state"),
@@ -53,6 +55,12 @@ fn setup(name: &str) -> Setup {
         "protected": [{"kind": "vm", "id": "keep-me"}]
     });
     fs::write(&config, body.to_string()).unwrap();
+    let init = run(
+        &["init-state", "--config", config.to_str().unwrap()],
+        "",
+        &[],
+    );
+    assert!(init.status.success(), "{init:?}");
     Setup { dir, config }
 }
 
@@ -126,6 +134,58 @@ fn inventory_is_answered_from_the_record_with_receipts() {
     assert_eq!(code, 0, "{report}");
     assert_eq!(report["receipts"], 2);
     assert_eq!(report["unfinished"], json!([]));
+}
+
+#[test]
+fn pending_vm_is_reported_to_the_operator_but_absent_from_inventory() {
+    let s = setup("pending");
+    let vm = json!({"kind":"vm","id":"dev-1"});
+    let record = json!({"managed":{"vm:dev-1":{
+        "resource":vm, "owner":"watcher","created_at":1,"created_by_request":"pending-1"
+    }},"protected":[]});
+    fs::write(s.dir.join("state/ownership.json"), record.to_string()).unwrap();
+    let (code, report) = verify(&s);
+    assert_eq!(code, 3, "{report}");
+    assert_eq!(
+        report["pending_vms"],
+        json!([{"resource":vm,"request_id":"pending-1","has_intent":false}])
+    );
+    let r = ask(
+        &s,
+        "key-watcher",
+        &req(
+            "r1",
+            &host(),
+            &json!({"action":"inventory.list","params":{"kind":"vm"}}),
+        ),
+    );
+    assert_eq!(r["result"]["items"], json!([]), "{r}");
+}
+
+#[test]
+fn pending_project_is_reported_to_the_operator_but_absent_from_inventory() {
+    let s = setup("pending-project");
+    let project = json!({"kind":"compose_project","id":"dev-1"});
+    let record = json!({"managed":{"compose_project:dev-1":{
+        "resource":project, "owner":"watcher","created_at":1,"created_by_request":"pending-1"
+    }},"protected":[]});
+    fs::write(s.dir.join("state/ownership.json"), record.to_string()).unwrap();
+    let (code, report) = verify(&s);
+    assert_eq!(code, 3, "{report}");
+    assert_eq!(
+        report["pending_projects"],
+        json!([{"resource":project,"request_id":"pending-1","has_intent":false}])
+    );
+    let r = ask(
+        &s,
+        "key-watcher",
+        &req(
+            "r1",
+            &host(),
+            &json!({"action":"inventory.list","params":{"kind":"compose_project"}}),
+        ),
+    );
+    assert_eq!(r["result"]["items"], json!([]), "{r}");
 }
 
 #[test]
@@ -266,6 +326,25 @@ fn a_missing_identity_or_config_is_refused_without_detail() {
 }
 
 #[test]
+fn verify_audit_reports_pending_compose_without_unfinished_intent() {
+    let s = setup("pending-compose");
+    let state = s.dir.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let project = json!({"kind":"compose_project","id":"pending"});
+    let record = json!({"managed":{"compose_project:pending":{
+        "resource":project, "owner":"watcher","created_at":1,"created_by_request":"pending-1"
+    }},"protected":[]});
+    fs::write(state.join("ownership.json"), record.to_string()).unwrap();
+    let (code, report) = verify(&s);
+    assert_eq!(code, 3, "{report}");
+    assert_eq!(report["unfinished"], json!([]));
+    assert_eq!(
+        report["pending_projects"],
+        json!([{"resource":project,"request_id":"pending-1","has_intent":false}])
+    );
+}
+
+#[test]
 fn verify_audit_reports_unfinished_intents_and_broken_chains() {
     let s = setup("verify");
     let state = s.dir.join("state");
@@ -281,6 +360,7 @@ fn verify_audit_reports_unfinished_intents_and_broken_chains() {
             resource: "vm:dev-1".into(),
             phase: Phase::Intent,
             ok: true,
+            cleanup_volumes: Vec::new(),
             refusal: None,
         })
         .unwrap();
@@ -307,4 +387,31 @@ fn verify_audit_reports_unfinished_intents_and_broken_chains() {
 fn tamper(path: &Path) {
     let text = fs::read_to_string(path).unwrap();
     fs::write(path, text.replace("vm:dev-1", "vm:dev-2")).unwrap();
+}
+
+#[test]
+fn initialization_is_explicit_and_cannot_reset_an_existing_log() {
+    for missing in ["audit.jsonl", "ownership.json"] {
+        let s = setup("init");
+        let args = ["init-state", "--config", s.config.to_str().unwrap()];
+        let _ = ask(
+            &s,
+            "key-watcher",
+            &req(
+                "first",
+                &host(),
+                &json!({"action":"inventory.list","params":{"kind":"vm"}}),
+            ),
+        );
+        let path = s.dir.join("state/audit.jsonl");
+        let log = fs::read(&path).unwrap();
+        assert_ne!(log.len(), 0);
+        assert!(!run(&args, "", &[]).status.success());
+        assert_eq!(fs::read(&path).unwrap(), log);
+        let lost = s.dir.join("state").join(missing);
+        fs::remove_file(&lost).unwrap();
+        assert!(!run(&args, "", &[]).status.success());
+        assert_eq!(verify(&s).0, 1);
+        assert!(!lost.exists());
+    }
 }

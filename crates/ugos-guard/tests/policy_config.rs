@@ -107,3 +107,9 @@ fn the_observer_may_only_read() {
     let _ =
         load(&json!({"roles": {"observer": ["compose.status", "telemetry.snapshot"]}})).unwrap();
 }
+
+#[test]
+fn duplicate_role_keys_cannot_widen_permissions() {
+    let raw = r#"{"roles":{"observer":["inventory.list"],"observer":["vm.create"]}}"#;
+    assert!(Policy::from_json(raw).is_err());
+}
