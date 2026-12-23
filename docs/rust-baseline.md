@@ -83,8 +83,10 @@ and tracks Rust separately. Review major changes on their own.
 [CI](../.github/workflows/ci.yml) uses contents read and nonpersistent
 checkout credentials. External actions use full SHAs. The quality job runs
 the shared baseline and validates a checksum-pinned Lefthook 2.1.12.
-The test matrix covers Linux and macOS on x86-64 and ARM64 with nextest
-0.9.152, Linux certificate mocks and a 31% Linux line coverage floor via
+The test matrix uses Ubuntu 24.04 on both architectures, macOS 15 Intel
+and macOS 26 ARM64. The ARM64 image changed after repeated runner
+acquisition timeouts on macOS 15. The same tests run on both Mac targets.
+CI uses nextest 0.9.152, Linux certificate mocks and a 31% Linux line coverage floor via
 cargo-llvm-cov 0.9.2. The minimum-version job selects the manifest floor
 through RUSTUP_TOOLCHAIN because rustup default loses to the repository
 file. Commit hygiene runs on PRs. The history scan uses the GitHub token
