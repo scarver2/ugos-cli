@@ -2495,6 +2495,7 @@ dependencies = [
  "base64",
  "clap",
  "hex",
+ "libc",
  "ring",
  "serde_json",
  "ugos-guard",

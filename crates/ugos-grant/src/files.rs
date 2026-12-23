@@ -21,16 +21,23 @@ pub fn git_tree_of(path: &Path) -> Result<Option<PathBuf>> {
         std::env::current_dir()?.join(path)
     };
     let mut existing = absolute.as_path();
-    while !existing.exists() {
+    while !existing.try_exists()? {
         existing = existing
             .parent()
             .context("no existing directory above the path")?;
     }
     let canonical = existing.canonicalize()?;
-    Ok(canonical
-        .ancestors()
-        .find(|dir| dir.join(".git").exists())
-        .map(Path::to_path_buf))
+    let start = if canonical.metadata()?.is_dir() {
+        canonical.as_path()
+    } else {
+        canonical.parent().context("missing parent directory")?
+    };
+    for dir in start.ancestors() {
+        if dir.join(".git").try_exists()? {
+            return Ok(Some(dir.to_path_buf()));
+        }
+    }
+    Ok(None)
 }
 
 /// Refuse a key or grant path inside a Git working tree, where one `git add`
@@ -45,6 +52,36 @@ pub fn refuse_in_git_tree(path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Lock a stable sibling through the entire read/modify/rename cycle.
+/// Locking the list itself would lose exclusion when its inode changes.
+pub fn lock_list(path: &Path) -> Result<fs::File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut sibling = path.as_os_str().to_owned();
+    sibling.push(".lock");
+    let mut options = fs::OpenOptions::new();
+    let _ = options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let lock = options.open(sibling)?;
+    if !lock.metadata()?.is_file() {
+        bail!("the revocation lock must be a regular file");
+    }
+    lock.lock()?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => bail!("the revocation list must be a regular file"),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    Ok(lock)
 }
 
 /// Write `bytes` to a new file readable by its owner only. Never overwrites.
@@ -74,13 +111,22 @@ pub fn write_secret(path: &Path, _: &[u8]) -> Result<()> {
 
 /// Read a key or grant file, refusing one others can read.
 pub fn read_secret(path: &Path) -> Result<String> {
+    refuse_in_git_tree(path)?;
+    #[cfg(not(unix))]
+    bail!("owner-only file permissions require Unix");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = fs::metadata(path)
-            .with_context(|| format!("reading {}", path.display()))?
-            .permissions()
-            .mode();
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            bail!("{} must be a regular file", path.display());
+        }
+        let mode = metadata.permissions().mode();
         if mode & 0o077 != 0 {
             bail!(
                 "{} is readable by others (mode {:o}); run `chmod 600` on it first",
@@ -88,13 +134,17 @@ pub fn read_secret(path: &Path) -> Result<String> {
                 mode & 0o777
             );
         }
+        read_open_file(file, path, MAX_SECRET_BYTES)
     }
-    read_limited(path, MAX_SECRET_BYTES)
 }
 
 /// Read at most `limit` bytes of text from `path`, refusing a longer file.
 pub fn read_limited(path: &Path, limit: u64) -> Result<String> {
     let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    read_open_file(file, path, limit)
+}
+
+fn read_open_file(file: fs::File, path: &Path, limit: u64) -> Result<String> {
     let mut text = String::new();
     let _ = file
         .take(limit + 1)
@@ -149,6 +199,20 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(read_secret(&path).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_reads_refuse_links_directories_and_repository_files() {
+        let dir = scratch("links");
+        let path = dir.join("k");
+        write_secret(&path, b"x").unwrap();
+        std::os::unix::fs::symlink(&path, dir.join("link")).unwrap();
+        assert!(read_secret(&dir.join("link")).is_err());
+        assert!(read_secret(&dir).is_err());
+        fs::create_dir(dir.join(".git")).unwrap();
+        assert!(read_secret(&path).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

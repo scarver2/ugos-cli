@@ -180,7 +180,6 @@ fn print_public(pair: &Ed25519KeyPair) -> Result<()> {
 }
 
 fn load_key(path: &Path) -> Result<Ed25519KeyPair> {
-    files::refuse_in_git_tree(path)?;
     let text = files::read_secret(path)?;
     let encoded = text
         .trim()
@@ -332,6 +331,7 @@ fn revoke(
     key_id: Option<String>,
     grant_file: Option<&Path>,
 ) -> Result<()> {
+    let _lock = files::lock_list(list).context("locking the revocation list")?;
     let mut revocations = match Revocations::load(list) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Revocations::default(),
@@ -383,6 +383,23 @@ mod tests {
     use super::*;
     use ugos_guard::executor::GrantVerifier as _;
     use ugos_guard::grant::{Ed25519Grants, GrantConfig, TrustedKey};
+
+    #[test]
+    fn concurrent_revocations_preserve_both_entries() {
+        let dir = std::env::temp_dir().join(format!("ugos-revocations-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let list = dir.join("list.json");
+        std::thread::scope(|scope| {
+            for digit in ["1", "2"] {
+                let path = &list;
+                let _ =
+                    scope.spawn(move || revoke(path, Some(digit.repeat(32)), None, None).unwrap());
+            }
+        });
+        let saved = Revocations::load(&list).unwrap();
+        assert_eq!(saved.revoked_nonces.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn confirmation_needs_a_terminal_or_the_exact_digest() {

@@ -462,6 +462,22 @@ fn canonical_form_ignores_layout_and_grant_but_not_values() {
     assert_ne!(request_digest(&b).unwrap(), request_digest(&c).unwrap());
 }
 
+#[cfg(unix)]
+#[test]
+fn atomic_writes_leave_other_siblings_untouched() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("siblings");
+    let path = dir.join("n.json");
+    let sibling = dir.join("n.json.tmp");
+    std::fs::write(&sibling, b"untouched").unwrap();
+    NonceStore::new(&path).spend(N1, NOW + 100, NOW).unwrap();
+    assert_eq!(std::fs::read(sibling).unwrap(), b"untouched");
+    assert_eq!(
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+        0
+    );
+}
+
 #[test]
 fn spent_nonces_are_pruned_after_expiry() {
     let dir = scratch("prune");

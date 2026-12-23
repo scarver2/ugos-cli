@@ -120,7 +120,11 @@ nonce check.
 - `clock_skew_secs` defaults to 30 and may not exceed 300. It applies at both
   ends of the window.
 - `revocation_file` is re-read for every grant. If it is configured and missing
-  or damaged, every grant is refused.
+  or damaged, every grant is refused. On the owner machine, concurrent
+  `revoke` commands serialize updates using a sibling `.lock` file. Leave it
+  in place and install only the JSON list on the guard host. Atomic writes
+  create owner-only files on Unix. Ensure the installed copy is readable by
+  the guard account.
 - A `public_key` that starts with the private key file's prefix is refused with
   an instruction to remove it from the host. There is no field a private key
   could go in.
@@ -171,8 +175,9 @@ requests that needed no grant are unchanged and hash exactly as before.
 
 - **The private key** exists only in the owner's key file, mode 0600, created
   fresh (never overwritten), outside any Git working tree. The tool refuses to
-  read a key file others can read, and refuses key paths inside a working tree
-  (a `.git` directory or file in any parent).
+  read keys or grant files accessible to other users, symbolic links,
+  nonregular files or paths inside a working tree (a `.git` directory or
+  file in any parent). Keep them in a private directory.
 - **Keys and grants are never command-line arguments.** The tool takes paths,
   so neither appears in `ps` or shell history. `--yes-i-reviewed` takes the
   request digest, which is not a secret.
