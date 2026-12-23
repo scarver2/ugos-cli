@@ -34,16 +34,19 @@ controls can produce it, and the guard checks it independently.
 
    ```sh
    ugos-grant mint --request retire-vm-a.json --principal owner \
-       --ttl 10m --key ~/.config/ugos-grant/owner.key --out ~/grants/vm-a.grant
+       --created-by-request create-vm-a-1 --ttl 10m --key ~/.config/ugos-grant/owner.key --out ~/grants/vm-a.grant
    ```
 
-   The tool parses and validates the request with the guard's own parser, then
-   shows principal, action, resource, request id, the canonical request, its
-   digest, lifetime and signing key. The owner confirms by typing the first 12
-   characters of the digest. Without a terminal the tool refuses unless
-   `--yes-i-reviewed <full digest>` is given, which means the owner has seen
-   that digest (from an earlier run of the same command) and asserts it is the
-   one being approved. The lifetime starts at confirmation.
+   Obtain `created_by_request` independently from the operator's trusted
+   ownership record. Verify the owner and creation receipt for this instance.
+   A replacement with the same logical name has a different creation ID.
+   The CLI requires a new `--out` file outside Git and never prints a token.
+
+   Review the principal, action, resource, creation ID, canonical request,
+   lifetime and signing key. The approval digest covers the request digest
+   and creation ID. Confirm its first 12 characters at the prompt. For
+   noninteractive use, pass the full reviewed approval digest to
+   `--yes-i-reviewed`. The lifetime starts at confirmation.
 3. **Present.** The requester puts the grant into the request's `grant` field
    and sends it to the guard over its normal transport.
 4. **Verify.** The guard runs the usual chain (identity, parse, replay, policy).
@@ -52,7 +55,7 @@ controls can produce it, and the guard checks it independently.
    owner key; the Ed25519 signature; the revocation list; principal, action,
    resource and request digest against the request actually received; the time
    window, the maximum lifetime and the clock-skew allowance; and the nonce
-   shape. Then it **writes the nonce to its nonce store before it reports
+   shape. It compares the signed creation ID to the locked record. Then it **writes the nonce to its nonce store before it reports
    success**.
 5. **Act and record.** The intent and outcome receipts both carry the grant
    decision. A refused grant produces a refused receipt with the decision and
@@ -68,7 +71,7 @@ base64url is RFC 4648 section 5 without padding. The statement is:
 
 ```json
 {"v":1,"key_id":"<32 hex>","principal":"owner","action":"vm.retire",
- "resource":"vm:vm-a","request_sha256":"<64 hex>",
+ "resource":"vm:vm-a","created_by_request":"create-vm-a-1","request_sha256":"<64 hex>",
  "not_before":1700000000,"expires":1700000600,"nonce":"<32 hex>"}
 ```
 
@@ -104,14 +107,18 @@ nonce check.
 
 ## Guard configuration
 
+Add this top-level property alongside `state_dir` in the guard configuration.
+
 ```json
 {
-  "trusted_keys": [
-    {"label": "owner-key", "public_key": "<base64url 32 bytes>"}
-  ],
-  "max_ttl_secs": 900,
-  "clock_skew_secs": 30,
-  "revocation_file": "/path/to/guard-config/grant-revocations.json"
+  "grants": {
+    "trusted_keys": [
+      {"label": "owner-key", "public_key": "<base64url 32 bytes>"}
+    ],
+    "max_ttl_secs": 900,
+    "clock_skew_secs": 30,
+    "revocation_file": "/path/to/guard-config/grant-revocations.json"
+  }
 }
 ```
 
@@ -122,9 +129,14 @@ nonce check.
 - `revocation_file` is re-read for every grant. If it is configured and missing
   or damaged, every grant is refused. On the owner machine, concurrent
   `revoke` commands serialize updates using a sibling `.lock` file. Leave it
-  in place and install only the JSON list on the guard host. Atomic writes
-  create owner-only files on Unix. Ensure the installed copy is readable by
-  the guard account.
+  in place. Stage each cumulative JSON snapshot separately. Publish it with
+  `ugos-guard --config <config> install-revocations <snapshot>` under the
+  guard state lock. The guard account needs a dedicated writable directory
+  for the list. Keep it separate from the configuration and ownership files.
+  The command rejects snapshots that omit previously installed revocations.
+  An interrupted publication can leave the ledger ahead of the list. Repeat
+  publication with the same or a newer cumulative snapshot. Direct replacement
+  bypasses serialization and is unsupported.
 - A `public_key` that starts with the private key file's prefix is refused with
   an instruction to remove it from the host. There is no field a private key
   could go in.
@@ -132,7 +144,8 @@ nonce check.
   `Ed25519Grants::new`. It is re-read for every grant, so a fresh guard process
   sees what the previous one spent, written atomically (temporary file, sync,
   rename, directory sync), and pruned of entries whose grant has expired beyond
-  the skew. A damaged store refuses every grant rather than starting empty. The
+  the maximum permitted skew of 300 seconds, even if the configured skew is
+  smaller. Missing or damaged state blocks serving when grants are enabled. The
   guard holds its state-directory lock for the whole request, so two processes
   never spend at once.
 
@@ -146,7 +159,7 @@ nonce check.
 | A grant is presented by another principal | `principal` must equal the principal the transport established |
 | Forged or edited statement | Ed25519 signature over the exact statement bytes with a domain-separation prefix |
 | A long-lived grant | `max_ttl_secs`, capped at one hour |
-| Guard crash between verify and act | Nonce written before success is reported; a restarted guard refuses it; the intent receipt shows the interrupted request |
+| Guard crash between verify and act | Nonce written before success is reported; a restarted guard refuses it; verify-audit reports a spend without intent or an unfinished intent |
 | An owner key is lost or a grant was issued by mistake | Revocation list by nonce or key id, read for every grant; fails closed when unreadable |
 | Clock drift between owner machine and guard | Small, capped skew allowance |
 | Key or token ends up in Git, argv, logs or prompts | See below |
@@ -171,6 +184,38 @@ receipt's `refusal` says why. `token_sha256` lets the owner match a receipt to
 the grant they issued without the receipt holding the grant. Receipts for
 requests that needed no grant are unchanged and hash exactly as before.
 
+## Provisioning, recovery and rollback
+
+On an initialized guard with no previous grants, stop request admission and
+back up the state. Prepare the configuration and initial cumulative revocation
+list. Run `ugos-guard --config <config> init-grants` once before serving.
+This also applies to existing pre-grant state. The command keeps ownership
+and receipts intact, creates the ledger and a separate first-use marker,
+and refuses to overwrite either. Never delete the marker to retry. If state
+is lost or a prior experimental ledger has an incompatible schema, keep
+grants disabled pending operator recovery from a consistent backup. Never
+substitute an empty ledger. Old tokens without a creation ID are rejected.
+
+Run `ugos-guard --config <config> verify-audit` with admission stopped.
+Exit 3 indicates reconciliation work. Keep the report with the incident.
+
+- `spends_without_intent` maps nonce to request ID. A durable spend can
+  precede a failed intent append. No action was dispatched for that spend.
+  Preserve the ledger and reconcile the request with the owner. The nonce
+  remains unavailable. A verified matching intent clears the pending link
+  on subsequent serving.
+- An unfinished intent can mean that the action already took effect. A
+  failed outcome write returns a failure with no receipt. Compare operator
+  inventory, ownership and the verified intent before deciding whether
+  anything remains to do. Never replay an uncertain action or edit the chain.
+- To roll back grant capability, retain the grant-aware binary and remove
+  the `grants` configuration section. Recheck the same audit head and
+  receipt count before resuming. The guard now refuses grants and retains
+  request-ID replay history. Preserve the ledger, marker and revocations.
+  Earlier binaries cannot verify grant-bearing receipts, including refusals.
+  A binary downgrade requires a backported grant-aware audit reader. Never
+  truncate the chain or restore a stale copy to make a downgrade work.
+
 ## What is never exposed
 
 - **The private key** exists only in the owner's key file, mode 0600, created
@@ -180,7 +225,7 @@ requests that needed no grant are unchanged and hash exactly as before.
   file in any parent). Keep them in a private directory.
 - **Keys and grants are never command-line arguments.** The tool takes paths,
   so neither appears in `ps` or shell history. `--yes-i-reviewed` takes the
-  request digest, which is not a secret.
+  approval digest, which is not a secret.
 - **Grants are never written to receipts, the nonce store or responses**; only
   their SHA-256 is. Refusal messages never echo the token.
 - **The guard configuration holds public keys only.**
@@ -206,17 +251,20 @@ done; none is implied by merging this code.
 3. **Install the public key in the guard configuration.** Give the operator the
    printed `public_key` only (it is not secret) and the intended `max_ttl_secs`,
    `clock_skew_secs` and `revocation_file`. The operator creates the revocation
-   file (`{}` is a valid empty list) and restarts the guard with `GrantConfig`.
+   file (`{}` is a valid initial list) and follows the provisioning steps above.
    *Done when:* the guard's configuration lists the key id from step 2 and no
    private key appears anywhere on the guard host.
 4. **Dry run.** On a disposable test resource owned by a test principal, mint a
    grant for one administrator request, send it, and confirm the outcome receipt
    shows `"decision": "accepted"` with the expected nonce. Send the same grant
-   again under a new request id and confirm it is refused.
-   *Done when:* both receipts are seen and the chain verifies.
+   with the identical request ID to test request replay. Separately test
+   an edited ID against an extant disposable resource with an unused grant
+   to check digest binding. The isolated verifier tests cover nonce replay
+   across restart independently of the request-ID check.
+   *Done when:* verify the refusal reasons and the receipt chain.
 5. **Revocation drill.** Mint a second grant, then revoke it before use:
    `ugos-grant revoke --list grant-revocations.json --grant <grant file>`, have
-   the operator install the list, and send the request. Then revoke the test key
+   the operator run `install-revocations`, and send the request. Then revoke the test key
    by `--key-id` the same way and confirm any grant it signs is refused.
    *Done when:* both refusals appear in the receipts.
 6. **Rotation.** To replace a key: generate a new one (step 2), install its

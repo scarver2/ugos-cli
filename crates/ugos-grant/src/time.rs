@@ -13,7 +13,9 @@ pub fn now() -> Result<u64> {
 /// `90s`, `10m` or `1h` as seconds. A unit is required and zero is refused.
 pub fn parse_duration(text: &str) -> Result<u64> {
     let text = text.trim();
-    let (digits, unit) = text.split_at(text.len().saturating_sub(1));
+    let (digits, unit) = text
+        .split_at_checked(text.len().saturating_sub(1))
+        .context("invalid duration unit")?;
     let factor = match unit {
         "s" => 1,
         "m" => 60,
@@ -63,7 +65,7 @@ mod tests {
         assert_eq!(parse_duration("90s").unwrap(), 90);
         assert_eq!(parse_duration("10m").unwrap(), 600);
         assert_eq!(parse_duration("1h").unwrap(), 3600);
-        for bad in ["", "10", "0m", "-1m", "1d", "m", "1.5m"] {
+        for bad in ["", "10", "0m", "-1m", "1d", "m", "1.5m", "1秒", "é"] {
             assert!(parse_duration(bad).is_err(), "{bad}");
         }
     }

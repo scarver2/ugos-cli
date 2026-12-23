@@ -72,6 +72,9 @@ enum Command {
         /// The principal that will present the grant, as the guard names it.
         #[arg(long)]
         principal: String,
+        /// Creation request ID from the trusted managed resource record.
+        #[arg(long)]
+        created_by_request: String,
         /// How long the grant lives from the moment of confirmation, such as
         /// `90s`, `10m` or `1h`.
         #[arg(long)]
@@ -83,13 +86,13 @@ enum Command {
         /// maximum regardless.
         #[arg(long, default_value = "15m")]
         max_ttl: String,
-        /// Confirm without a terminal by giving the full request digest the
+        /// Confirm without a terminal by giving the full approval digest the
         /// owner reviewed. Required when stdin is not a terminal.
         #[arg(long, value_name = "DIGEST")]
         yes_i_reviewed: Option<String>,
-        /// Write the grant to this new 0600 file instead of standard output.
+        /// Write the grant to this new 0600 file outside Git.
         #[arg(long)]
-        out: Option<PathBuf>,
+        out: PathBuf,
     },
     /// Add a nonce or a key id to a revocation list for the guard operator to
     /// install.
@@ -120,6 +123,7 @@ fn main() -> Result<()> {
         Command::Mint {
             request,
             principal,
+            created_by_request,
             ttl,
             key,
             max_ttl,
@@ -128,11 +132,12 @@ fn main() -> Result<()> {
         } => mint(&MintArgs {
             request: &request,
             principal: &principal,
+            created_by_request: &created_by_request,
             ttl: &ttl,
             key: &key,
             max_ttl: &max_ttl,
             yes_i_reviewed: yes_i_reviewed.as_deref(),
-            out: out.as_deref(),
+            out: &out,
         }),
         Command::Revoke {
             list,
@@ -199,7 +204,8 @@ struct MintArgs<'a> {
     key: &'a Path,
     max_ttl: &'a str,
     yes_i_reviewed: Option<&'a str>,
-    out: Option<&'a Path>,
+    out: &'a Path,
+    created_by_request: &'a str,
 }
 
 /// How the owner's confirmation is to be obtained.
@@ -214,7 +220,7 @@ enum Confirm {
 fn confirmation(given: Option<&str>, digest: &str, interactive: bool) -> Result<Confirm> {
     match given {
         Some(d) if d.trim() == digest => Ok(Confirm::Given),
-        Some(_) => bail!("--yes-i-reviewed does not match this request's digest; nothing signed"),
+        Some(_) => bail!("--yes-i-reviewed does not match the approval digest; nothing signed"),
         None if interactive => Ok(Confirm::Prompt),
         None => bail!(
             "stdin is not a terminal; review the summary and pass --yes-i-reviewed <digest> \
@@ -233,6 +239,9 @@ fn mint(args: &MintArgs<'_>) -> Result<()> {
         bail!("--ttl of {ttl} s exceeds the maximum of {max_ttl} s");
     }
     let principal = CanonicalId::parse(args.principal).map_err(|r| anyhow::anyhow!("{r}"))?;
+    files::refuse_in_git_tree(args.out)?;
+    let created_by_request =
+        CanonicalId::parse(args.created_by_request).map_err(|r| anyhow::anyhow!("{r}"))?;
     let pair = load_key(args.key)?;
     let text = files::read_limited(args.request, MAX_REQUEST_BYTES)?;
     let request = Request::from_json(&text).map_err(|r| anyhow::anyhow!("{r}"))?;
@@ -240,6 +249,7 @@ fn mint(args: &MintArgs<'_>) -> Result<()> {
         bail!("the request already carries a grant; remove the `grant` field and try again");
     }
     let digest = grant::request_digest(&request).map_err(|r| anyhow::anyhow!("{r}"))?;
+    let approval = grant::approval_digest(&digest, &created_by_request);
     let canonical = grant::canonical_request(&request).map_err(|r| anyhow::anyhow!("{r}"))?;
     let public = pair.public_key().as_ref();
     let key_id = grant::key_id(public);
@@ -251,17 +261,23 @@ fn mint(args: &MintArgs<'_>) -> Result<()> {
     writeln!(err, "  resource   {}", request.resource)?;
     writeln!(err, "  request id {}", request.request_id)?;
     writeln!(err, "  request    {}", String::from_utf8_lossy(&canonical))?;
-    writeln!(err, "  digest     {digest}")?;
+    writeln!(err, "  created by {created_by_request}")?;
+    writeln!(err, "  request digest {digest}")?;
+    writeln!(err, "  approval digest {approval}")?;
     writeln!(err, "  lifetime   {ttl} s from confirmation")?;
     writeln!(err, "  signed by  key {key_id}")?;
 
-    match confirmation(args.yes_i_reviewed, &digest, std::io::stdin().is_terminal())? {
+    match confirmation(
+        args.yes_i_reviewed,
+        &approval,
+        std::io::stdin().is_terminal(),
+    )? {
         Confirm::Given => {}
         Confirm::Prompt => {
-            let expected = &digest[..CONFIRM_CHARS];
+            let expected = &approval[..CONFIRM_CHARS];
             write!(
                 err,
-                "Type the first {CONFIRM_CHARS} characters of the digest to sign, \
+                "Type the first {CONFIRM_CHARS} characters of the approval digest to sign, \
                  anything else to cancel: "
             )?;
             err.flush()?;
@@ -284,6 +300,7 @@ fn mint(args: &MintArgs<'_>) -> Result<()> {
         principal,
         action: request.op.name().to_owned(),
         resource: request.resource.to_string(),
+        created_by_request,
         request_sha256: digest,
         not_before: now,
         expires: now + ttl,
@@ -303,13 +320,8 @@ fn mint(args: &MintArgs<'_>) -> Result<()> {
         "To revoke: ugos-grant revoke --list <revocation file> --nonce {}",
         statement.nonce
     )?;
-    if let Some(out) = args.out {
-        files::refuse_in_git_tree(out)?;
-        files::write_secret(out, format!("{token}\n").as_bytes())?;
-        writeln!(err, "Grant written to {} (mode 0600).", out.display())?;
-    } else {
-        writeln!(std::io::stdout().lock(), "{token}")?;
-    }
+    files::write_secret(args.out, format!("{token}\n").as_bytes())?;
+    writeln!(err, "Grant written to {} (mode 0600).", args.out.display())?;
     Ok(())
 }
 
@@ -402,6 +414,30 @@ mod tests {
     }
 
     #[test]
+    fn mint_requires_a_file_and_confirmation_binds_the_generation() {
+        assert!(
+            Cli::try_parse_from([
+                "ugos-grant",
+                "mint",
+                "--request",
+                "req.json",
+                "--principal",
+                "owner",
+                "--key",
+                "owner.key",
+                "--ttl",
+                "10m",
+                "--created-by-request",
+                "r-0"
+            ])
+            .is_err()
+        );
+        let first = grant::approval_digest("digest", &CanonicalId::parse("r-0").unwrap());
+        let second = grant::approval_digest("digest", &CanonicalId::parse("r-1").unwrap());
+        assert!(confirmation(Some(&first), &second, false).is_err());
+    }
+
+    #[test]
     fn confirmation_needs_a_terminal_or_the_exact_digest() {
         let d = "ab".repeat(32);
         assert_eq!(confirmation(None, &d, true).unwrap(), Confirm::Prompt);
@@ -426,6 +462,7 @@ mod tests {
             principal: CanonicalId::parse("owner").unwrap(),
             action: "vm.retire".into(),
             resource: "vm:vm-a".into(),
+            created_by_request: CanonicalId::parse("r-0").unwrap(),
             request_sha256: grant::request_digest(&request).unwrap(),
             not_before: 1000,
             expires: 1600,
@@ -443,9 +480,17 @@ mod tests {
             clock_skew_secs: 30,
             revocation_file: None,
         };
+        std::fs::create_dir(&dir).unwrap();
+        grant::NonceStore::new(dir.join("n.json"))
+            .initialize()
+            .unwrap();
         let mut guard = Ed25519Grants::new(&config, dir.join("n.json")).unwrap();
-        assert!(guard.verify(&token, &request, "owner", 1100).is_ok());
-        assert!(guard.verify(&token, &request, "owner", 1101).is_err());
+        assert!(guard.verify(&token, &request, "owner", "r-0", 1100).is_ok());
+        assert!(
+            guard
+                .verify(&token, &request, "owner", "r-0", 1101)
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

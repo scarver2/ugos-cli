@@ -55,6 +55,10 @@ struct Spent {
     /// Nonce to the time after which keeping it no longer matters, because
     /// the grant it came with is expired beyond any clock skew.
     used: BTreeMap<String, u64>,
+    /// Monotone floor for snapshots observed under the guard lock.
+    revocations: Revocations,
+    /// Spends waiting for a matching verified intent, independent of TTL.
+    pending: BTreeMap<String, String>,
 }
 
 /// The nonces already spent, kept in a JSON file in the guard's state
@@ -82,13 +86,101 @@ impl NonceStore {
         &self.path
     }
 
-    fn load(&self) -> std::io::Result<Spent> {
-        match fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Spent::default()),
-            Err(e) => Err(e),
+    /// Create an empty ledger exactly once, under the operator's state lock.
+    ///
+    /// # Errors
+    /// Fails if a ledger already exists or cannot be persisted.
+    pub fn initialize(&self) -> std::io::Result<()> {
+        self.initialize_with(Revocations::default())
+    }
+
+    /// Initialize with the operator's current revocation floor.
+    ///
+    /// # Errors
+    /// Fails if the file exists or cannot be written and synced.
+    pub fn initialize_with(&self, revocations: Revocations) -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        let _ = opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let _ = opts.mode(0o600);
         }
+        // Keep a separate, durable first-use marker even for an interruption
+        // before the first intent. Losing the ledger must never look fresh.
+        let mut marker = self.path.as_os_str().to_owned();
+        marker.push(".initialized");
+        opts.open(marker)?.sync_all()?;
+        sync_parent(&self.path)?;
+        let mut file = opts.open(&self.path)?;
+        file.write_all(&serde_json::to_vec(&Spent {
+            revocations,
+            ..Spent::default()
+        })?)?;
+        file.sync_all()?;
+        sync_parent(&self.path)
+    }
+
+    fn load(&self) -> std::io::Result<Spent> {
+        let text = fs::read_to_string(&self.path)?;
+        serde_json::from_str(&text)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    fn save(&self, spent: &Spent) -> std::io::Result<()> {
+        write_atomic(&self.path, &serde_json::to_vec_pretty(spent)?)
+    }
+
+    /// Require cumulative snapshots and remember the latest one durably.
+    ///
+    /// # Errors
+    /// Refuses missing history, a regressing snapshot or a failed write.
+    pub fn observe(&self, list: &Revocations) -> Result<(), Refusal> {
+        let unusable = || super::refuse("the revocation history is unavailable or has regressed");
+        let mut spent = self.load().map_err(|_| unusable())?;
+        if !list
+            .revoked_key_ids
+            .is_superset(&spent.revocations.revoked_key_ids)
+            || !list
+                .revoked_nonces
+                .is_superset(&spent.revocations.revoked_nonces)
+        {
+            return Err(unusable());
+        }
+        if &spent.revocations != list {
+            spent.revocations.clone_from(list);
+            self.save(&spent).map_err(|_| unusable())?;
+        }
+        Ok(())
+    }
+
+    /// Find spends without a matching intent in the verified chain. During
+    /// serving, forget confirmed links only, never an outstanding spend.
+    ///
+    /// # Errors
+    /// Fails on missing or damaged state or an unsuccessful checkpoint.
+    pub fn unrecorded(
+        &self,
+        log: &crate::audit::AuditLog,
+        checkpoint: bool,
+    ) -> std::io::Result<BTreeMap<String, String>> {
+        let mut spent = self.load()?;
+        let count = spent.pending.len();
+        if count > 0 {
+            for receipt in log.receipts() {
+                let entry = &receipt.entry;
+                if entry.phase == crate::audit::Phase::Intent
+                    && let Some(used) = entry.grant.as_ref().and_then(|g| g.used.as_ref())
+                    && spent.pending.get(&used.nonce) == Some(&entry.request_id)
+                {
+                    let _ = spent.pending.remove(&used.nonce);
+                }
+            }
+            if checkpoint && count != spent.pending.len() {
+                self.save(&spent)?;
+            }
+        }
+        Ok(spent.pending)
     }
 
     /// Whether `nonce` has been spent.
@@ -108,7 +200,13 @@ impl NonceStore {
     /// Refuses with [`RefusalCode::Replay`] for a nonce already spent, and
     /// with [`RefusalCode::GrantRequired`] when the store cannot be read or
     /// written. A damaged store is never treated as empty.
-    pub fn spend(&self, nonce: &str, keep_until: u64, now: u64) -> Result<(), Refusal> {
+    pub fn spend(
+        &self,
+        nonce: &str,
+        request_id: &str,
+        keep_until: u64,
+        now: u64,
+    ) -> Result<(), Refusal> {
         let unusable = || {
             Refusal::new(
                 RefusalCode::GrantRequired,
@@ -116,7 +214,7 @@ impl NonceStore {
             )
         };
         let mut spent = self.load().map_err(|_| unusable())?;
-        if spent.used.contains_key(nonce) {
+        if spent.used.contains_key(nonce) || spent.pending.contains_key(nonce) {
             return Err(Refusal::new(
                 RefusalCode::Replay,
                 "the grant was already used",
@@ -124,8 +222,10 @@ impl NonceStore {
         }
         spent.used.retain(|_, until| *until >= now);
         let _ = spent.used.insert(nonce.to_owned(), keep_until);
-        let text = serde_json::to_string_pretty(&spent).map_err(|_| unusable())?;
-        write_atomic(&self.path, text.as_bytes()).map_err(|_| unusable())
+        let _ = spent
+            .pending
+            .insert(nonce.to_owned(), request_id.to_owned());
+        self.save(&spent).map_err(|_| unusable())
     }
 }
 

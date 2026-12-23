@@ -73,6 +73,7 @@ pub trait GrantVerifier {
         grant: &str,
         request: &Request,
         principal: &str,
+        generation: &str,
         now: u64,
     ) -> Result<GrantUse, Refusal>;
 }
@@ -83,9 +84,10 @@ impl<G: GrantVerifier + ?Sized> GrantVerifier for Box<G> {
         grant: &str,
         request: &Request,
         principal: &str,
+        generation: &str,
         now: u64,
     ) -> Result<GrantUse, Refusal> {
-        (**self).verify(grant, request, principal, now)
+        (**self).verify(grant, request, principal, generation, now)
     }
 }
 
@@ -94,7 +96,14 @@ impl<G: GrantVerifier + ?Sized> GrantVerifier for Box<G> {
 pub struct NoGrants;
 
 impl GrantVerifier for NoGrants {
-    fn verify(&mut self, _: &str, _: &Request, _: &str, _: u64) -> Result<GrantUse, Refusal> {
+    fn verify(
+        &mut self,
+        _: &str,
+        _: &Request,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<GrantUse, Refusal> {
         Err(Refusal::new(
             RefusalCode::GrantRequired,
             "no grant verifier is configured",
@@ -202,9 +211,13 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             // is never written anywhere.
             let token = request.grant.clone().unwrap_or_default();
             let now = (self.now)();
+            let generation = self
+                .ownership
+                .get(&request.resource)
+                .map_or("", |managed| managed.created_by_request.as_str());
             match self
                 .grants
-                .verify(&token, &request, principal.id.as_str(), now)
+                .verify(&token, &request, principal.id.as_str(), generation, now)
             {
                 Ok(used) => base.grant = Some(GrantRecord::new(&token, Some(used))),
                 Err(r) => {
@@ -299,14 +312,27 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             Ok(value) => (Outcome::Ok { result: value }, true, None),
             Err(r) => (Outcome::Failed { refusal: r.clone() }, false, Some(r)),
         };
-        let receipt = self
-            .record(Entry {
-                phase: Phase::Outcome,
-                ok,
-                refusal,
-                ..base.clone()
-            })
-            .ok();
+        let receipt = match self.record(Entry {
+            phase: Phase::Outcome,
+            ok,
+            refusal,
+            ..base.clone()
+        }) {
+            Ok(hash) => Some(hash),
+            Err(_) => {
+                return Response {
+                    schema: SCHEMA_VERSION,
+                    request_id: base.request_id,
+                    outcome: Outcome::Failed {
+                        refusal: Refusal::new(
+                            RefusalCode::BackendError,
+                            "outcome audit failed; action may have completed, reconcile before retrying",
+                        ),
+                    },
+                    receipt: None,
+                };
+            }
+        };
         Response {
             schema: SCHEMA_VERSION,
             request_id: base.request_id,

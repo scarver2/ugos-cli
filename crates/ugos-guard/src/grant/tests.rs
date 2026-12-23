@@ -74,6 +74,7 @@ impl Owner {
             principal: CanonicalId::parse(principal).unwrap(),
             action: request.op.name().to_owned(),
             resource: request.resource.to_string(),
+            created_by_request: CanonicalId::parse("r-0").unwrap(),
             request_sha256: request_digest(request).unwrap(),
             not_before: NOW,
             expires: NOW + 600,
@@ -82,10 +83,31 @@ impl Owner {
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ugos-guard-grant-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
+    let mut suffix = [0_u8; 12];
+    getrandom::fill(&mut suffix).unwrap();
+    let dir = Scratch(
+        std::env::temp_dir().join(format!("ugos-guard-grant-{}-{name}", hex::encode(suffix))),
+    );
+    std::fs::create_dir(&dir.0).unwrap();
+    for file in ["grant-nonces.json", "n.json"] {
+        NonceStore::new(dir.join(file)).initialize().unwrap();
+    }
     dir
 }
 
@@ -129,11 +151,11 @@ fn valid_grant_passes_once_then_is_a_replay() {
     let mut g = verifier(&owner, &dir);
     let req = retire("r-1");
     let token = owner.sign(&owner.statement(&req, "owner", N1));
-    let used = g.verify(&token, &req, "owner", NOW + 5).unwrap();
+    let used = g.verify(&token, &req, "owner", "r-0", NOW + 5).unwrap();
     assert_eq!(used.nonce, N1);
     assert_eq!(used.key_id, owner.id());
     assert_eq!(
-        code_of(g.verify(&token, &req, "owner", NOW + 6)),
+        code_of(g.verify(&token, &req, "owner", "r-0", NOW + 6)),
         RefusalCode::Replay
     );
 }
@@ -148,7 +170,7 @@ fn spent_nonce_survives_a_restart() {
     let token = owner.sign(&owner.statement(&req, "owner", N1));
     {
         let mut g = verifier(&owner, &dir);
-        let _ = g.verify(&token, &req, "owner", NOW).unwrap();
+        let _ = g.verify(&token, &req, "owner", "r-0", NOW).unwrap();
     }
     assert!(
         NonceStore::new(dir.join("grant-nonces.json"))
@@ -157,8 +179,76 @@ fn spent_nonce_survives_a_restart() {
     );
     let mut reopened = verifier(&owner, &dir);
     assert_eq!(
-        code_of(reopened.verify(&token, &req, "owner", NOW + 1)),
+        code_of(reopened.verify(&token, &req, "owner", "r-0", NOW + 1)),
         RefusalCode::Replay
+    );
+}
+
+#[test]
+fn missing_ledger_never_reinitializes_and_orphan_spends_are_visible() {
+    let dir = scratch("loss");
+    let store = NonceStore::new(dir.join("grant-nonces.json"));
+    assert!(store.initialize().is_err());
+    let owner = Owner::new();
+    let mut g = verifier(&owner, &dir);
+    let req = retire("r-1");
+    let token = owner.sign(&owner.statement(&req, "owner", N1));
+    assert!(g.verify(&token, &req, "owner", "r-0", NOW).is_ok());
+    assert_eq!(
+        store.unrecorded(&AuditLog::in_memory(), false).unwrap()[N1],
+        "r-1"
+    );
+    std::fs::remove_file(store.path()).unwrap();
+    assert_eq!(
+        code_of(verifier(&owner, &dir).verify(&token, &req, "owner", "r-0", NOW)),
+        RefusalCode::GrantRequired
+    );
+    assert!(store.initialize().is_err());
+    assert!(!store.path().exists());
+}
+
+#[test]
+fn increasing_skew_does_not_revive_an_already_spent_grant() {
+    let dir = scratch("skew");
+    let owner = Owner::new();
+    let req = retire("skew-1");
+    let token = owner.sign(&owner.statement(&req, "owner", N1));
+    let mut ex = admin_executor(&owner, &dir);
+    let admin = TransportIdentity::parse("key-admin").unwrap();
+    let resp = block(ex.handle(&admin, &with_grant(&req, Some(&token))));
+    assert!(matches!(resp.outcome, Outcome::Ok { .. }));
+    let store = NonceStore::new(dir.join("grant-nonces.json"));
+    assert!(store.unrecorded(&ex.audit, true).unwrap().is_empty());
+    store.spend(N2, "another", NOW + 2000, NOW + 650).unwrap();
+    let mut c = config(&owner);
+    c.clock_skew_secs = super::MAX_CLOCK_SKEW_SECS;
+    let mut restarted = Ed25519Grants::new(&c, store.path()).unwrap();
+    assert_eq!(
+        code_of(restarted.verify(&token, &req, "owner", "r-0", NOW + 651)),
+        RefusalCode::Replay
+    );
+}
+
+#[test]
+fn replacement_generation_cannot_inherit_approval() {
+    let dir = scratch("replacement");
+    let owner = Owner::new();
+    let mut ex = admin_executor(&owner, &dir);
+    let req = retire("r-1");
+    let token = owner.sign(&owner.statement(&req, "owner", N1));
+    ex.ownership
+        .managed
+        .get_mut("vm:vm-a")
+        .unwrap()
+        .created_by_request = CanonicalId::parse("replacement").unwrap();
+    let admin = TransportIdentity::parse("key-admin").unwrap();
+    let resp = block(ex.handle(&admin, &with_grant(&req, Some(&token))));
+    assert!(refused_with(&resp.outcome, RefusalCode::GrantRequired));
+    assert!(ex.backend.calls.lock().unwrap().is_empty());
+    assert!(
+        !NonceStore::new(dir.join("grant-nonces.json"))
+            .is_spent(N1)
+            .unwrap()
     );
 }
 
@@ -171,7 +261,7 @@ fn damaged_nonce_store_refuses_rather_than_forgets() {
     let req = retire("r-1");
     let token = owner.sign(&owner.statement(&req, "owner", N1));
     assert_eq!(
-        code_of(g.verify(&token, &req, "owner", NOW)),
+        code_of(g.verify(&token, &req, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
 }
@@ -184,15 +274,15 @@ fn expired_and_not_yet_valid_grants_are_refused() {
     let req = retire("r-1");
     let token = owner.sign(&owner.statement(&req, "owner", N1));
     assert_eq!(
-        code_of(g.verify(&token, &req, "owner", NOW + 600 + 31)),
+        code_of(g.verify(&token, &req, "owner", "r-0", NOW + 600 + 31)),
         RefusalCode::GrantRequired
     );
     assert_eq!(
-        code_of(g.verify(&token, &req, "owner", NOW - 31)),
+        code_of(g.verify(&token, &req, "owner", "r-0", NOW - 31)),
         RefusalCode::GrantRequired
     );
     // Inside the skew allowance it passes; the refusals above spent nothing.
-    assert!(g.verify(&token, &req, "owner", NOW - 29).is_ok());
+    assert!(g.verify(&token, &req, "owner", "r-0", NOW - 29).is_ok());
 }
 
 #[test]
@@ -204,12 +294,12 @@ fn grant_longer_than_the_maximum_is_refused() {
     let mut s = owner.statement(&req, "owner", N1);
     s.expires = s.not_before + 901;
     assert_eq!(
-        code_of(g.verify(&owner.sign(&s), &req, "owner", NOW)),
+        code_of(g.verify(&owner.sign(&s), &req, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
     s.expires = s.not_before;
     assert_eq!(
-        code_of(g.verify(&owner.sign(&s), &req, "owner", NOW)),
+        code_of(g.verify(&owner.sign(&s), &req, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
 }
@@ -264,7 +354,7 @@ fn revoked_nonce_and_revoked_key_are_refused() {
 
     // Configured but missing: nothing passes.
     assert_eq!(
-        code_of(g.verify(&t1, &req, "owner", NOW)),
+        code_of(g.verify(&t1, &req, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
 
@@ -272,12 +362,19 @@ fn revoked_nonce_and_revoked_key_are_refused() {
     let _ = r.revoked_nonces.insert(N1.into());
     r.save(&list).unwrap();
     assert_eq!(
-        code_of(g.verify(&t1, &req, "owner", NOW)),
+        code_of(g.verify(&t1, &req, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
+    Revocations::default().save(&list).unwrap();
+    let mut restarted = Ed25519Grants::new(&c, dir.join("n.json")).unwrap();
+    assert_eq!(
+        code_of(restarted.verify(&t1, &req, "owner", "r-0", NOW)),
+        RefusalCode::GrantRequired
+    );
+    r.save(&list).unwrap();
     // Another nonce from the same key still passes.
     let t2 = owner.sign(&owner.statement(&req, "owner", N2));
-    assert!(g.verify(&t2, &req, "owner", NOW).is_ok());
+    assert!(g.verify(&t2, &req, "owner", "r-0", NOW).is_ok());
 
     // Revoking the key stops everything it signed, at the next request.
     let req3 = retire("r-3");
@@ -285,7 +382,7 @@ fn revoked_nonce_and_revoked_key_are_refused() {
     let _ = r.revoked_key_ids.insert(owner.id());
     r.save(&list).unwrap();
     assert_eq!(
-        code_of(g.verify(&t3, &req3, "owner", NOW)),
+        code_of(g.verify(&t3, &req3, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
 }
@@ -301,7 +398,7 @@ fn forged_and_wrong_key_grants_are_refused() {
     // Signed by a key the guard does not trust.
     let foreign = stranger.sign(&stranger.statement(&req, "owner", N1));
     assert_eq!(
-        code_of(g.verify(&foreign, &req, "owner", NOW)),
+        code_of(g.verify(&foreign, &req, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
 
@@ -309,7 +406,7 @@ fn forged_and_wrong_key_grants_are_refused() {
     let mut s = owner.statement(&req, "owner", N1);
     s.key_id = owner.id();
     assert_eq!(
-        code_of(g.verify(&stranger.sign(&s), &req, "owner", NOW)),
+        code_of(g.verify(&stranger.sign(&s), &req, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
 
@@ -325,7 +422,7 @@ fn forged_and_wrong_key_grants_are_refused() {
         parts[2]
     );
     assert_eq!(
-        code_of(g.verify(&edited, &req, "owner", NOW)),
+        code_of(g.verify(&edited, &req, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
 
@@ -333,12 +430,12 @@ fn forged_and_wrong_key_grants_are_refused() {
     let raw = serde_json::to_vec(&owner.statement(&req, "owner", N1)).unwrap();
     let no_context = encode(&raw, owner.pair.sign(&raw).as_ref());
     assert_eq!(
-        code_of(g.verify(&no_context, &req, "owner", NOW)),
+        code_of(g.verify(&no_context, &req, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
 
     // None of those spent the nonce: the real grant still works.
-    assert!(g.verify(&good, &req, "owner", NOW).is_ok());
+    assert!(g.verify(&good, &req, "owner", "r-0", NOW).is_ok());
 }
 
 #[test]
@@ -350,7 +447,7 @@ fn grant_for_another_principal_action_resource_or_request_is_refused() {
     let token = owner.sign(&owner.statement(&req, "owner", N1));
 
     assert_eq!(
-        code_of(g.verify(&token, &req, "worker-a", NOW)),
+        code_of(g.verify(&token, &req, "worker-a", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
 
@@ -360,20 +457,20 @@ fn grant_for_another_principal_action_resource_or_request_is_refused() {
         "op": {"action": "vm.stop", "params": {}},
     }));
     assert_eq!(
-        code_of(g.verify(&token, &stop, "owner", NOW)),
+        code_of(g.verify(&token, &stop, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
 
     let mut other_vm = req.clone();
     other_vm.resource = ResourceRef::new(ResourceKind::Vm, CanonicalId::parse("vm-b").unwrap());
     assert_eq!(
-        code_of(g.verify(&token, &other_vm, "owner", NOW)),
+        code_of(g.verify(&token, &other_vm, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
 
     // Same action and resource, another request id: the digest differs.
     assert_eq!(
-        code_of(g.verify(&token, &retire("r-2"), "owner", NOW)),
+        code_of(g.verify(&token, &retire("r-2"), "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
 
@@ -387,10 +484,10 @@ fn grant_for_another_principal_action_resource_or_request_is_refused() {
     forced.op = Action::VmStop(VmStop { force: true });
     let t = owner.sign(&owner.statement(&gentle, "owner", N2));
     assert_eq!(
-        code_of(g.verify(&t, &forced, "owner", NOW)),
+        code_of(g.verify(&t, &forced, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
-    assert!(g.verify(&t, &gentle, "owner", NOW).is_ok());
+    assert!(g.verify(&t, &gentle, "owner", "r-0", NOW).is_ok());
 }
 
 #[test]
@@ -415,7 +512,7 @@ fn malformed_tokens_are_refused() {
         long.as_str(),
     ] {
         assert_eq!(
-            code_of(g.verify(bad, &req, "owner", NOW)),
+            code_of(g.verify(bad, &req, "owner", "r-0", NOW)),
             RefusalCode::GrantRequired,
             "{bad}"
         );
@@ -426,13 +523,13 @@ fn malformed_tokens_are_refused() {
     let body = serde_json::to_vec(&v).unwrap();
     let extra = encode(&body, owner.pair.sign(&signing_input(&body)).as_ref());
     assert_eq!(
-        code_of(g.verify(&extra, &req, "owner", NOW)),
+        code_of(g.verify(&extra, &req, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
     // A short nonce.
     let s = owner.statement(&req, "owner", "abc");
     assert_eq!(
-        code_of(g.verify(&owner.sign(&s), &req, "owner", NOW)),
+        code_of(g.verify(&owner.sign(&s), &req, "owner", "r-0", NOW)),
         RefusalCode::GrantRequired
     );
 }
@@ -470,7 +567,9 @@ fn atomic_writes_leave_other_siblings_untouched() {
     let path = dir.join("n.json");
     let sibling = dir.join("n.json.tmp");
     std::fs::write(&sibling, b"untouched").unwrap();
-    NonceStore::new(&path).spend(N1, NOW + 100, NOW).unwrap();
+    NonceStore::new(&path)
+        .spend(N1, "one", NOW + 100, NOW)
+        .unwrap();
     assert_eq!(std::fs::read(sibling).unwrap(), b"untouched");
     assert_eq!(
         std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
@@ -482,9 +581,9 @@ fn atomic_writes_leave_other_siblings_untouched() {
 fn spent_nonces_are_pruned_after_expiry() {
     let dir = scratch("prune");
     let store = NonceStore::new(dir.join("n.json"));
-    store.spend(N1, NOW + 100, NOW).unwrap();
+    store.spend(N1, "one", NOW + 100, NOW).unwrap();
     assert!(store.is_spent(N1).unwrap());
-    store.spend(N2, NOW + 1000, NOW + 101).unwrap();
+    store.spend(N2, "two", NOW + 1000, NOW + 101).unwrap();
     assert!(!store.is_spent(N1).unwrap());
     assert!(store.is_spent(N2).unwrap());
 }
@@ -622,6 +721,9 @@ fn administrator_on_foreign_resource_passes_only_with_a_valid_grant() {
         assert_eq!(used.key_id, owner.id());
     }
 
+    let ledger = NonceStore::new(dir.join("grant-nonces.json"));
+    assert!(ledger.unrecorded(&ex.audit, true).unwrap().is_empty());
+    assert!(ledger.is_spent(N1).unwrap());
     // Neither the token nor any key material is written anywhere.
     let log = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
     let nonces = std::fs::read_to_string(dir.join("grant-nonces.json")).unwrap();
@@ -644,6 +746,35 @@ fn administrator_on_foreign_resource_passes_only_with_a_valid_grant() {
     // The receipt chain on disk reopens and verifies.
     let reopened = AuditLog::open(dir.join("audit.jsonl")).unwrap();
     assert_eq!(reopened.receipts().len(), ex.audit.receipts().len());
+}
+
+#[test]
+fn disabling_grants_preserves_the_chain_and_replay_history() {
+    let dir = scratch("rollback");
+    let owner = Owner::new();
+    let mut ex = admin_executor(&owner, &dir);
+    let admin = TransportIdentity::parse("key-admin").unwrap();
+    let req = retire("rollback-1");
+    let token = owner.sign(&owner.statement(&req, "owner", N1));
+    let body = with_grant(&req, Some(&token));
+    assert!(matches!(
+        block(ex.handle(&admin, &body)).outcome,
+        Outcome::Ok { .. }
+    ));
+    let mut disabled = Executor {
+        identities: ex.identities,
+        policy: ex.policy,
+        ownership: ex.ownership,
+        ownership_file: None,
+        audit: AuditLog::open(dir.join("audit.jsonl")).unwrap(),
+        backend: Fake::default(),
+        grants: crate::executor::NoGrants,
+        now: || NOW + 20,
+    };
+    let resp = block(disabled.handle(&admin, &body));
+    assert!(refused_with(&resp.outcome, RefusalCode::Replay));
+    verify_chain(disabled.audit.receipts()).unwrap();
+    assert!(disabled.backend.calls.lock().unwrap().is_empty());
 }
 
 #[test]

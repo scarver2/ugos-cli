@@ -106,6 +106,8 @@ pub struct Statement {
     pub action: String,
     /// The resource as `kind:id`.
     pub resource: String,
+    /// Unique creation request from the locked ownership record.
+    pub created_by_request: CanonicalId,
     /// [`request_digest`] of the one request covered.
     pub request_sha256: String,
     /// Not valid before this, in seconds since the Unix epoch.
@@ -209,6 +211,12 @@ pub fn canonical_request(request: &Request) -> Result<Vec<u8>, Refusal> {
 /// As [`canonical_request`].
 pub fn request_digest(request: &Request) -> Result<String, Refusal> {
     canonical_request(request).map(|bytes| sha256_hex(&bytes))
+}
+
+/// Confirmation digest covers the canonical request and its resource generation.
+#[must_use]
+pub fn approval_digest(request_digest: &str, generation: &CanonicalId) -> String {
+    sha256_hex(format!("ugos-approval-v1\n{request_digest}\n{generation}").as_bytes())
 }
 
 fn write_canonical(value: &Value, out: &mut String) -> Result<(), Refusal> {
@@ -470,6 +478,7 @@ impl Ed25519Grants {
             .map_err(|_| refuse("the grant signature does not verify"))?;
 
         let revoked = self.revocations()?;
+        self.nonces.observe(&revoked)?;
         if revoked.revoked_key_ids.contains(&s.key_id) {
             return Err(refuse("the key that signed the grant is revoked"));
         }
@@ -522,13 +531,21 @@ impl GrantVerifier for Ed25519Grants {
         grant: &str,
         request: &Request,
         principal: &str,
+        generation: &str,
         now: u64,
     ) -> Result<GrantUse, Refusal> {
         let s = self.check(grant, request, principal, now)?;
+        if s.created_by_request.as_str() != generation {
+            return Err(refuse("the resource generation has changed"));
+        }
         // Spent on disk before success is reported: a crash after this line
         // can lose the action, never allow the grant a second time.
-        self.nonces
-            .spend(&s.nonce, s.expires.saturating_add(self.skew), now)?;
+        self.nonces.spend(
+            &s.nonce,
+            request.request_id.as_str(),
+            s.expires.saturating_add(MAX_CLOCK_SKEW_SECS),
+            now,
+        )?;
         Ok(GrantUse {
             key_id: s.key_id,
             nonce: s.nonce,

@@ -74,7 +74,14 @@ impl Backend for Fake {
 pub struct AcceptGrants;
 
 impl GrantVerifier for AcceptGrants {
-    fn verify(&mut self, _: &str, _: &Request, _: &str, now: u64) -> Result<GrantUse, Refusal> {
+    fn verify(
+        &mut self,
+        _: &str,
+        _: &Request,
+        _: &str,
+        _: &str,
+        now: u64,
+    ) -> Result<GrantUse, Refusal> {
         Ok(GrantUse {
             key_id: "test-key".into(),
             nonce: "0".repeat(32),

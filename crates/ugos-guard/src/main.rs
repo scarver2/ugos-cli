@@ -31,7 +31,7 @@ use ugos_guard::backend::Backend;
 use ugos_guard::config::GRANT_NONCE_FILE;
 use ugos_guard::config::GuardConfig;
 use ugos_guard::executor::{Executor, GrantVerifier, NoGrants, Outcome, Response, system_now};
-use ugos_guard::grant::Ed25519Grants;
+use ugos_guard::grant::{Ed25519Grants, NonceStore, Revocations};
 use ugos_guard::nas::backend::ConnectOnUse;
 use ugos_guard::principal::TransportIdentity;
 use ugos_guard::state::{Loaded, StateDir, StateError, StateLock};
@@ -67,6 +67,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Provision a fresh replay ledger under the state lock, before first use.
+    InitGrants,
+    /// Add a cumulative owner snapshot under the state lock.
+    InstallRevocations { snapshot: PathBuf },
     /// Verify the receipt chain and list unfinished intents.
     VerifyAudit,
 }
@@ -74,6 +78,10 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Some(Command::InitGrants) => update_grants(cli.config.as_deref(), None),
+        Some(Command::InstallRevocations { snapshot }) => {
+            update_grants(cli.config.as_deref(), Some(&snapshot))
+        }
         Some(Command::VerifyAudit) => verify_audit(cli.config.as_deref()),
         None => serve_stdio(cli.config.as_deref(), cli.identity.as_deref()),
     }
@@ -201,16 +209,74 @@ fn load_state(config: &GuardConfig, wait: Duration) -> Result<(StateDir, Loaded)
     Ok((dir, loaded))
 }
 
+fn update_grants(path: Option<&Path>, snapshot: Option<&Path>) -> ExitCode {
+    let Some(config) = path.and_then(|p| GuardConfig::load(p).ok()) else {
+        return ExitCode::from(2);
+    };
+    match provision_grants(&config, snapshot) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "grant state update refused: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn provision_grants(config: &GuardConfig, snapshot: Option<&Path>) -> Result<(), StateError> {
+    let (dir, loaded) = load_state(config, LOCK_WAIT)?;
+    let grants = config
+        .grants
+        .as_ref()
+        .ok_or_else(|| std::io::Error::other("missing grants configuration"))?;
+    let store = NonceStore::new(dir.file(GRANT_NONCE_FILE)?);
+    if let Some(source) = snapshot {
+        let target = grants
+            .revocation_file
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("missing revocation_file"))?;
+        let current = Revocations::load(target)?;
+        let next = Revocations::load(source)?;
+        if !next.revoked_key_ids.is_superset(&current.revoked_key_ids)
+            || !next.revoked_nonces.is_superset(&current.revoked_nonces)
+        {
+            return Err(std::io::Error::other("snapshot would remove revocations").into());
+        }
+        store
+            .observe(&next)
+            .map_err(|_| std::io::Error::other("revocations cannot be removed"))?;
+        next.save(target)?;
+    } else {
+        if loaded
+            .audit
+            .receipts()
+            .iter()
+            .any(|r| r.entry.grant.as_ref().is_some_and(|g| g.used.is_some()))
+        {
+            return Err(std::io::Error::other("restore the existing grant ledger").into());
+        }
+        let initial = grants
+            .revocation_file
+            .as_deref()
+            .map(Revocations::load)
+            .transpose()?
+            .unwrap_or_default();
+        store.initialize_with(initial)?;
+    }
+    Ok(())
+}
+
 /// The grant verifier the configuration asks for, keeping its nonces in the
 /// checked state directory. Without a `grants` section every grant is refused.
 fn grant_verifier(
     config: &GuardConfig,
     dir: &StateDir,
+    audit: &AuditLog,
 ) -> Result<Box<dyn GrantVerifier + Send>, StateError> {
     let Some(grants) = &config.grants else {
         return Ok(Box::new(NoGrants));
     };
     let nonces = dir.file(GRANT_NONCE_FILE)?;
+    let _ = NonceStore::new(&nonces).unrecorded(audit, true)?;
     Ed25519Grants::new(grants, nonces)
         .map(|v| Box::new(v) as Box<dyn GrantVerifier + Send>)
         .map_err(|e| StateError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e.0)))
@@ -278,7 +344,7 @@ async fn serve_with<B: Backend>(
     } = loaded;
     // The configuration is the operator's list; the record never adds to it.
     ownership.protected = config.protected.iter().cloned().collect();
-    let Ok(grants) = grant_verifier(config, &dir) else {
+    let Ok(grants) = grant_verifier(config, &dir, &audit) else {
         return early(
             RefusalCode::BackendError,
             "the guard's state could not be read; nothing was attempted",
@@ -303,6 +369,39 @@ async fn serve_with<B: Backend>(
     let response = executor.handle(&identity, input).await;
     drop(lock);
     response
+}
+
+fn spends_without_intent(
+    config: &GuardConfig,
+    log: &AuditLog,
+) -> Result<std::collections::BTreeMap<String, String>, StateError> {
+    let file = open_state(config)?.file(GRANT_NONCE_FILE)?;
+    if config.grants.is_none()
+        && !file.try_exists()?
+        && !log
+            .receipts()
+            .iter()
+            .any(|r| r.entry.grant.as_ref().is_some_and(|g| g.used.is_some()))
+    {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    Ok(NonceStore::new(file).unrecorded(log, false)?)
+}
+
+fn unfinished_intents(log: &AuditLog) -> Vec<serde_json::Value> {
+    log.unfinished()
+        .into_iter()
+        .map(|r| {
+            json!({
+                "seq": r.seq,
+                "at": r.entry.at,
+                "request_id": r.entry.request_id,
+                "principal": r.entry.principal,
+                "action": r.entry.action,
+                "resource": r.entry.resource,
+            })
+        })
+        .collect()
 }
 
 /// Check the receipt chain and report unfinished intents, as JSON.
@@ -347,21 +446,14 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
         Ok(log) => log,
         Err(e) => return report(json!({"ok": false, "error": e.to_string()}), EXIT_BROKEN),
     };
-    let unfinished: Vec<_> = log
-        .unfinished()
-        .into_iter()
-        .map(|r| {
-            json!({
-                "seq": r.seq,
-                "at": r.entry.at,
-                "request_id": r.entry.request_id,
-                "principal": r.entry.principal,
-                "action": r.entry.action,
-                "resource": r.entry.resource,
-            })
-        })
-        .collect();
-    let code = if unfinished.is_empty() {
+    let Ok(unrecorded) = spends_without_intent(&config, &log) else {
+        return report(
+            json!({"ok":false,"error":"grant ledger unavailable"}),
+            EXIT_BROKEN,
+        );
+    };
+    let unfinished = unfinished_intents(&log);
+    let code = if unrecorded.is_empty() && unfinished.is_empty() {
         0
     } else {
         EXIT_UNFINISHED
@@ -372,6 +464,7 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
             "receipts": log.receipts().len(),
             "head": log.receipts().last().map(|r| r.hash.clone()),
             "unfinished": unfinished,
+            "spends_without_intent": unrecorded,
         }),
         code,
     )
@@ -451,6 +544,34 @@ mod tests {
     fn config(state: &Path) -> GuardConfig {
         let text = config_json(state).to_string();
         GuardConfig::from_json(&text, Path::new("test.json")).unwrap()
+    }
+
+    #[test]
+    fn grant_provisioning_is_explicit_and_snapshots_cannot_go_backwards() {
+        let state = temp_state("grant-init");
+        let mut cfg = config(&state);
+        let dir = open_state(&cfg).unwrap();
+        let list = dir.root().join("revoked.json");
+        let snapshot = dir.root().join("next.json");
+        let mut current = Revocations::default();
+        current.save(&list).unwrap();
+        cfg.grants = Some(ugos_guard::grant::GrantConfig {
+            trusted_keys: vec![],
+            max_ttl_secs: 600,
+            clock_skew_secs: 30,
+            revocation_file: Some(list.clone()),
+        });
+        provision_grants(&cfg, None).unwrap();
+        assert!(provision_grants(&cfg, None).is_err());
+        let _ = current.revoked_nonces.insert("a".repeat(32));
+        current.save(&snapshot).unwrap();
+        provision_grants(&cfg, Some(&snapshot)).unwrap();
+        Revocations::default().save(&snapshot).unwrap();
+        assert!(provision_grants(&cfg, Some(&snapshot)).is_err());
+        assert_eq!(Revocations::load(&list).unwrap(), current);
+        fs::remove_file(dir.file(GRANT_NONCE_FILE).unwrap()).unwrap();
+        assert!(provision_grants(&cfg, None).is_err());
+        fs::remove_dir_all(state).unwrap();
     }
 
     fn block_on<F: Future>(f: F) -> F::Output {
