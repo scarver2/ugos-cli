@@ -19,6 +19,8 @@ fn label<T: Serialize>(value: &T) -> String {
 pub struct MeasurementRow {
     resource: String,
     metric: String,
+    provider: String,
+    cpu_basis: String,
     value: String,
     kind: String,
     availability: String,
@@ -30,6 +32,8 @@ table_row! {
     MeasurementRow {
         resource => "Resource",
         metric => "Metric",
+        provider => "Source",
+        cpu_basis => "CPU basis",
         value => "Value",
         kind => "Kind",
         availability => "State",
@@ -72,6 +76,8 @@ fn row(resource: &str, metric: &str, m: &Measurement) -> MeasurementRow {
     MeasurementRow {
         resource: resource.into(),
         metric: metric.into(),
+        provider: m.provider.path().to_owned(),
+        cpu_basis: m.cpu_basis.as_ref().map_or_else(|| "-".into(), label),
         value: value(m),
         kind: label(&m.kind),
         availability: label(&m.availability),

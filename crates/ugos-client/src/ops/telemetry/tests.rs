@@ -512,3 +512,99 @@ fn every_unknown_value_serialises_as_null() {
         assert_ne!(m["availability"], "ok", "{name}");
     }
 }
+
+#[test]
+fn invalid_numbers_and_times_cannot_signal_available_capacity() {
+    let mut r = healthy();
+    r.task_manager = ok(
+        json!({"cpu":[{"used_percent":0,"time":"yesterday"}],"mem":[{"used_percent":101,"time":NOW}]}),
+    );
+    r.volumes =
+        ok(json!({"result":[{"name":"v","total":100,"available":101,"space_alert_percent":10}]}));
+    r.pools = ok(json!({"result":[{"name":"p","total":100,"used":-1,"free":0.5}]}));
+    let s = snap(&r);
+    for m in [
+        &s.host.cpu_used,
+        &s.host.memory_used_percent,
+        &s.volumes[0].available,
+        &s.pools[0].used,
+        &s.pools[0].free,
+    ] {
+        assert_eq!(m.availability, Availability::Error);
+        assert_eq!(m.value, None);
+    }
+    assert_eq!(s.volumes[0].low_space, None);
+    assert_eq!(
+        provider(&s, Provider::TaskManager).availability,
+        Availability::Error
+    );
+}
+
+#[test]
+fn storage_alert_uses_unrounded_fraction() {
+    let mut r = healthy();
+    r.volumes =
+        ok(json!({"result":[{"name":"v","total":10000,"available":999,"space_alert_percent":10}]}));
+    let s = snap(&r);
+    assert_eq!(s.volumes[0].low_space, Some(true));
+}
+
+#[test]
+fn malformed_vm_list_preserves_valid_host_memory() {
+    let mut r = healthy();
+    let mut answer = kvm(&[]);
+    answer["vmList"] = json!(true);
+    r.kvm = ok(answer);
+    let s = snap(&r);
+    assert_eq!(int(&s.host.memory_available), 12 * GIB);
+    assert_eq!(
+        provider(&s, Provider::KvmOverview).availability,
+        Availability::Error
+    );
+}
+
+#[test]
+fn duplicate_stats_or_state_changes_cannot_report_healthy_idle_containers() {
+    let mut r = healthy();
+    r.container_stats =
+        ok(json!({"result":[{"containerId":"c0ffee01","status":"exited","cpuUsage":0}]}));
+    assert_eq!(
+        snap(&r).containers[0].cpu.availability,
+        Availability::Unavailable
+    );
+    r.container_stats = ok(
+        json!({"result":[{"containerId":"c0ffee01","cpuUsage":90},{"containerId":"c0ffee01","cpuUsage":0}]}),
+    );
+    let s = snap(&r);
+    assert_eq!(s.containers[0].cpu.availability, Availability::Error);
+    assert_eq!(
+        provider(&s, Provider::DockerContainerStats).availability,
+        Availability::Error
+    );
+}
+
+#[test]
+fn missing_or_duplicate_identities_mark_incomplete_providers() {
+    let mut r = healthy();
+    r.pools = ok(json!({"result":[{"total":100}]}));
+    r.volumes = ok(json!({"result":[{"name":"v"},{"name":"v"}]}));
+    r.containers = ok(json!({"result":[{"containerId":""}]}));
+    r.kvm = ok(kvm(&[
+        kvm_vm("duplicate", "one", "running", 1),
+        kvm_vm("duplicate", "two", "running", 1),
+    ]));
+    let s = snap(&r);
+    assert!(
+        s.pools.is_empty() && s.volumes.is_empty() && s.containers.is_empty() && s.vms.is_empty()
+    );
+    for source in [
+        Provider::StoragePools,
+        Provider::StorageVolumes,
+        Provider::DockerContainers,
+        Provider::KvmOverview,
+    ] {
+        let p = provider(&s, source);
+        assert_eq!(p.availability, Availability::Error);
+        assert_eq!(p.records, Some(0));
+    }
+}

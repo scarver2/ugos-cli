@@ -12,8 +12,9 @@
 //! Before every call that changes or reads a project, the guard reads the
 //! project list again and checks that the project is still the one it made
 //! (same name, same folder, only the template's services and images). A
-//! project that vanished or was replaced in between is refused with
-//! [`RefusalCode::Conflict`] rather than acted on.
+//! mismatch at verification time produces [`RefusalCode::Conflict`]. UGOS
+//! dispatches by name. The operator must exclude other writers throughout
+//! the operation because UGOS offers no conditional project mutation here.
 
 pub mod render;
 pub mod spec;
@@ -135,11 +136,8 @@ fn conflict(why: impl Into<String>) -> Refusal {
     Refusal::new(RefusalCode::Conflict, why)
 }
 
-fn backend(what: &str, error: &str) -> Refusal {
-    Refusal::new(
-        RefusalCode::BackendError,
-        format!("UGOS could not {what}: {error}"),
-    )
+fn backend(what: &str, _error: &str) -> Refusal {
+    Refusal::new(RefusalCode::BackendError, format!("UGOS could not {what}"))
 }
 
 /// Check an absolute NAS folder: plain components only, never `/` alone.
@@ -252,7 +250,8 @@ pub fn project_name(config: &ComposeConfig, id: &CanonicalId) -> Result<String, 
 /// owner, so no two workers (and no two projects) ever share a network.
 #[must_use]
 pub fn network_name(project: &str, owner: &PrincipalId) -> String {
-    format!("{project}_{owner}_net")
+    let suffix = hex::encode(Sha256::digest(format!("{project}\0{owner}")));
+    format!("{project}_{}_net", &suffix[..32])
 }
 
 /// The Docker volume for template volume `volume` of the project created by
@@ -326,6 +325,13 @@ pub fn check_quota(
                 managed.resource.id
             )));
         };
+        let binding = Binding::read(managed)
+            .map_err(|_| over("a pending project needs operator reconciliation".into()))?;
+        if binding.template_hash != template_hash(tpl)? {
+            return Err(over(
+                "a project template changed; reconcile usage first".into(),
+            ));
+        }
         used = used.plus(Usage::of(tpl));
     }
     used.plus(Usage::of(template))
@@ -337,6 +343,49 @@ pub fn check_quota(
         })
 }
 
+// Opaque local evidence. A project name alone is reusable and cannot
+// authenticate a replacement. Never return this evidence to a requester.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    name: String,
+    path: String,
+    created: String,
+    template_hash: String,
+    containers: BTreeMap<String, String>,
+    ports: BTreeMap<String, u16>,
+    volumes: Vec<String>,
+}
+
+fn template_hash(template: &ProjectTemplate) -> Result<String, Refusal> {
+    let bytes = serde_json::to_vec(template).map_err(|_| conflict("invalid project template"))?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+impl Binding {
+    fn read(managed: &Managed) -> Result<Self, Refusal> {
+        managed
+            .backend_id
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .ok_or_else(|| conflict("project ownership is unresolved; reconcile before acting"))
+    }
+}
+
+/// Evidence for the operator, written with the removal intent before dispatch.
+pub(crate) fn cleanup_volumes(managed: &Managed) -> Vec<String> {
+    Binding::read(managed).map_or_else(|_| Vec::new(), |b| b.volumes)
+}
+
+fn container_ids(project: &ComposeProject) -> BTreeMap<String, String> {
+    project
+        .container_list
+        .iter()
+        .flatten()
+        .map(|c| (c.container_name.clone(), c.container_id.clone()))
+        .collect()
+}
+
 /// What a project must look like to be the one the guard made.
 #[derive(Debug, Clone, Copy)]
 pub struct Expected<'a> {
@@ -344,17 +393,14 @@ pub struct Expected<'a> {
     pub name: &'a str,
     /// Its folder on the NAS.
     pub path: &'a str,
-    /// Its template, when still approved. Without it only name and folder
-    /// are checked.
+    /// The approved template. Its absence blocks the action.
     pub template: Option<&'a ProjectTemplate>,
 }
 
 fn image_matches(template_image: &str, listed: &str) -> bool {
-    if listed.is_empty() {
-        return true;
-    }
     let repo = spec::image_repository(template_image);
-    repo == listed || repo.ends_with(&format!("/{listed}"))
+    !listed.is_empty()
+        && (repo == listed || repo.strip_prefix("docker.io/library/") == Some(listed))
 }
 
 /// Check that `project`, as UGOS lists it, is still the one described by
@@ -379,15 +425,27 @@ pub fn verify_identity(project: &ComposeProject, expected: &Expected<'_>) -> Res
         return Err(conflict("the project's Compose file is missing on the NAS"));
     }
     let Some(template) = expected.template else {
-        return Ok(());
+        return Err(conflict("the project template is no longer approved"));
     };
+    let containers = project.container_list.as_deref().unwrap_or_default();
+    if project.create_time.trim().is_empty()
+        || containers.len() != template.services.len()
+        || usize::try_from(project.container_sum).ok() != Some(containers.len())
+    {
+        return Err(conflict("the project listing is incomplete"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut ids = BTreeSet::new();
     let prefix = format!("{}-", expected.name);
-    for container in project.container_list.iter().flatten() {
+    for container in containers {
+        if container.container_id.trim().is_empty() || !ids.insert(&container.container_id) {
+            return Err(conflict("missing or duplicate project container id"));
+        }
         let service = container
             .container_name
             .strip_prefix(&prefix)
             .and_then(|rest| rest.rsplit_once('-'))
-            .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .filter(|(svc, n)| *n == "1" && seen.insert(*svc))
             .and_then(|(svc, _)| template.services.get(svc));
         let Some(service) = service else {
             return Err(conflict(format!(
@@ -436,7 +494,9 @@ pub trait ProjectApi {
 
 impl ProjectApi for UgosClient {
     async fn list(&self) -> Result<Vec<ComposeProject>, String> {
-        self.project_list().await.map_err(|e| e.to_string())
+        self.complete_project_list()
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn name_available(&self, name: &str) -> Result<bool, String> {
@@ -452,25 +512,41 @@ impl ProjectApi for UgosClient {
     }
 
     async fn create(&self, name: &str, path: &str, content: &str) -> Result<(), String> {
-        self.project_create(name, path, content, false)
+        self.clone()
+            .without_reauthentication()
+            .project_create(name, path, content, false)
             .await
             .map_err(|e| e.to_string())
     }
 
     async fn start(&self, name: &str) -> Result<(), String> {
-        self.project_start(name).await.map_err(|e| e.to_string())
+        self.clone()
+            .without_reauthentication()
+            .project_start(name)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn stop(&self, name: &str) -> Result<(), String> {
-        self.project_stop(name).await.map_err(|e| e.to_string())
+        self.clone()
+            .without_reauthentication()
+            .project_stop(name)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn restart(&self, name: &str) -> Result<(), String> {
-        self.project_restart(name).await.map_err(|e| e.to_string())
+        self.clone()
+            .without_reauthentication()
+            .project_restart(name)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn remove(&self, name: &str) -> Result<(), String> {
-        self.project_remove(name, false)
+        self.clone()
+            .without_reauthentication()
+            .project_remove(name, false)
             .await
             .map_err(|e| e.to_string())
     }
@@ -495,7 +571,12 @@ async fn find<A: ProjectApi + Sync>(
         .list()
         .await
         .map_err(|e| backend("list compose projects", &e))?;
-    Ok(list.into_iter().find(|p| p.name == name))
+    let mut matches = list.into_iter().filter(|p| p.name == name);
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(conflict("multiple projects share a name"));
+    }
+    Ok(first)
 }
 
 async fn project_root<A: ProjectApi + Sync>(
@@ -553,35 +634,20 @@ pub async fn exists(
     exists_with(client, config, id).await
 }
 
-/// Take down a project the guard just tried to create, but only if it is
-/// recognisably the guard's; something else under that name is left alone.
-async fn roll_back<A: ProjectApi + Sync>(api: &A, expected: &Expected<'_>) -> String {
-    match find(api, expected.name).await {
-        Ok(None) => "nothing was left behind".into(),
-        Ok(Some(project)) => {
-            if verify_identity(&project, expected).is_err() {
-                return "a project of that name exists that the guard does not recognise; it was left alone".into();
-            }
-            match api.remove(expected.name).await {
-                Ok(()) => "the partial project was taken down".into(),
-                Err(e) => format!(
-                    "the partial project could not be taken down ({e}); an operator must remove it"
-                ),
-            }
-        }
-        Err(r) => format!(
-            "whether a partial project remains is unknown ({})",
-            r.message
-        ),
-    }
+struct Plan<'a> {
+    template: &'a ProjectTemplate,
+    name: String,
+    path: String,
+    names: Names,
+    ports: BTreeMap<String, u16>,
 }
 
-async fn create<A: ProjectApi + Sync>(
+async fn prepare<'a, A: ProjectApi + Sync>(
     api: &A,
-    config: &ComposeConfig,
+    config: &'a ComposeConfig,
     ctx: Context<'_>,
     params: &ComposeCreate,
-) -> Result<Done, Refusal> {
+) -> Result<Plan<'a>, Refusal> {
     let owner = &ctx.principal.id;
     let Some(template) = config.templates.get(&params.template) else {
         return Err(forbid(format!(
@@ -602,6 +668,22 @@ async fn create<A: ProjectApi + Sync>(
         .collect();
     let ports = spec::assign_ports(template, quota.ports, &requested)?;
     check_quota(config, owner, template, ctx.ownership)?;
+    for existing in ctx
+        .ownership
+        .managed
+        .values()
+        .filter(|m| !ports.is_empty() && m.resource.kind == ResourceKind::ComposeProject)
+    {
+        // Current ranges cannot prove which ports a pending create used.
+        // A published port requires evidence from every prior reservation.
+        let binding = Binding::read(existing)?;
+        if ports
+            .values()
+            .any(|port| binding.ports.values().any(|bound| bound == port))
+        {
+            return Err(conflict("a host port is already reserved"));
+        }
+    }
 
     let name = project_name(config, &ctx.request.resource.id)?;
     // The executor asked a moment ago; ask again right before creating.
@@ -617,6 +699,31 @@ async fn create<A: ProjectApi + Sync>(
         template,
         &ctx.request.request_id,
     );
+    Ok(Plan {
+        template,
+        name,
+        path,
+        names,
+        ports,
+    })
+}
+
+async fn create<A: ProjectApi + Sync>(
+    api: &A,
+    config: &ComposeConfig,
+    ctx: Context<'_>,
+    params: &ComposeCreate,
+) -> Result<Done, Refusal> {
+    let Plan {
+        template,
+        name,
+        path,
+        names,
+        ports,
+    } = prepare(api, config, ctx, params).await.map_err(|mut r| {
+        r.create_not_sent = true;
+        r
+    })?;
     let content = render::render(template, &names, &ports);
     let expected = Expected {
         name: &name,
@@ -624,10 +731,12 @@ async fn create<A: ProjectApi + Sync>(
         template: Some(template),
     };
 
-    if let Err(e) = api.create(&name, &path, &content).await {
-        let note = roll_back(api, &expected).await;
-        return Err(backend("create the project", &format!("{e}; {note}")));
-    }
+    api.create(&name, &path, &content).await.map_err(|_| {
+        Refusal::new(
+            RefusalCode::BackendError,
+            "creation is uncertain; reconcile before retrying",
+        )
+    })?;
     let Some(project) = find(api, &name).await? else {
         return Err(Refusal::new(
             RefusalCode::BackendError,
@@ -640,6 +749,20 @@ async fn create<A: ProjectApi + Sync>(
             r.message
         ))
     })?;
+    if project.run_container_sum != 0 || project.status == 1 {
+        return Err(conflict(
+            "the project may already be running; operator reconciliation required",
+        ));
+    }
+    let evidence = Binding {
+        name: name.clone(),
+        path: path.clone(),
+        created: project.create_time.clone(),
+        template_hash: template_hash(template)?,
+        containers: container_ids(&project),
+        ports: ports.clone(),
+        volumes: names.volumes.values().cloned().collect(),
+    };
     Ok(Done {
         result: json!({
             "project": name,
@@ -650,7 +773,10 @@ async fn create<A: ProjectApi + Sync>(
             "ports": ports,
             "started": false,
         }),
-        backend_id: Some(name),
+        backend_id: Some(
+            serde_json::to_string(&evidence)
+                .map_err(|_| conflict("cannot record project identity"))?,
+        ),
     })
 }
 
@@ -677,7 +803,8 @@ async fn operate<A: ProjectApi + Sync>(
     managed: &Managed,
 ) -> Result<Done, Refusal> {
     let name = project_name(config, &ctx.request.resource.id)?;
-    if managed.backend_id.as_deref().is_some_and(|b| b != name) {
+    let binding = Binding::read(managed)?;
+    if binding.name != name {
         return Err(conflict(
             "the ownership record names a different UGOS project for this id",
         ));
@@ -685,13 +812,22 @@ async fn operate<A: ProjectApi + Sync>(
     let template = managed
         .template
         .as_ref()
-        .and_then(|t| config.templates.get(t));
+        .and_then(|t| config.templates.get(t))
+        .ok_or_else(|| conflict("the original template is required"))?;
+    let volumes: Vec<_> = template
+        .volumes
+        .keys()
+        .map(|v| volume_name(&name, v, &managed.created_by_request))
+        .collect();
+    if binding.volumes != volumes || binding.template_hash != template_hash(template)? {
+        return Err(conflict("the approved project template changed"));
+    }
     let root = project_root(api, config).await?;
     let path = format!("{root}/{name}");
     let expected = Expected {
         name: &name,
         path: &path,
-        template,
+        template: Some(template),
     };
     let Some(project) = find(api, &name).await? else {
         return Err(conflict(
@@ -699,6 +835,12 @@ async fn operate<A: ProjectApi + Sync>(
         ));
     };
     verify_identity(&project, &expected)?;
+    if binding.path != path
+        || binding.created != project.create_time
+        || binding.containers != container_ids(&project)
+    {
+        return Err(conflict("the project or its containers were replaced"));
+    }
 
     let done = |what: &str| Done::result(json!({"project": name, "done": what}));
     match &ctx.request.op {
@@ -732,37 +874,28 @@ async fn operate<A: ProjectApi + Sync>(
 async fn remove<A: ProjectApi + Sync>(
     api: &A,
     name: &str,
-    template: Option<&ProjectTemplate>,
+    template: &ProjectTemplate,
     managed: &Managed,
 ) -> Result<Done, Refusal> {
     api.remove(name)
         .await
         .map_err(|e| backend("take the project down", &e))?;
-    // A project UGOS still lists with containers was not taken down.
-    let listed = find(api, name).await?;
-    if let Some(project) = &listed
-        && project
-            .container_list
-            .as_ref()
-            .is_some_and(|c| !c.is_empty())
-    {
-        return Err(Refusal::new(
-            RefusalCode::BackendError,
-            "UGOS still lists containers of the project after taking it down",
+    if find(api, name).await?.is_some() {
+        return Err(conflict(
+            "the project is still listed; reconcile before retrying",
         ));
     }
     // UGOS's project API has no call that deletes Docker volumes, so the
     // guard names exactly what is left for an operator to delete.
-    let volumes: Vec<String> = template.map_or_else(Vec::new, |t| {
-        t.volumes
-            .keys()
-            .map(|v| volume_name(name, v, &managed.created_by_request))
-            .collect()
-    });
+    let volumes: Vec<String> = template
+        .volumes
+        .keys()
+        .map(|v| volume_name(name, v, &managed.created_by_request))
+        .collect();
     Ok(Done::result(json!({
         "project": name,
         "done": "removed",
-        "still_listed": listed.is_some(),
+        "still_listed": false,
         "volumes_left": volumes,
     })))
 }

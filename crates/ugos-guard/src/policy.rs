@@ -107,6 +107,7 @@ pub struct Policy {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
+    #[serde(deserialize_with = "crate::unique_map::deserialize")]
     roles: BTreeMap<Role, Vec<String>>,
 }
 

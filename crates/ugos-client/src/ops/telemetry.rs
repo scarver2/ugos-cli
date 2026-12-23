@@ -62,20 +62,40 @@ pub struct Readings {
 /// Never fails as a whole: a provider that cannot be read is recorded as such,
 /// and the others are still read.
 pub async fn collect(client: &UgosClient) -> Readings {
+    collect_with(client, super::ReportBudget::default()).await
+}
+
+async fn collect_with(client: &UgosClient, budget: super::ReportBudget) -> Readings {
     let page = json!({"pageNum": 1, "pageSize": CONTAINER_PAGE});
     Readings {
-        task_manager: read(client.get(Provider::TaskManager.path())).await,
-        kvm: read(client.get(Provider::KvmOverview.path())).await,
-        pools: read(client.get(Provider::StoragePools.path())).await,
-        volumes: read(client.get(Provider::StorageVolumes.path())).await,
-        containers: read(client.post(Provider::DockerContainers.path(), &page)).await,
-        container_stats: read(client.post(Provider::DockerContainerStats.path(), &page)).await,
+        task_manager: read(budget, client.get(Provider::TaskManager.path())).await,
+        kvm: read(budget, client.get(Provider::KvmOverview.path())).await,
+        pools: read(budget, client.get(Provider::StoragePools.path())).await,
+        volumes: read(budget, client.get(Provider::StorageVolumes.path())).await,
+        containers: read(
+            budget,
+            client.post(Provider::DockerContainers.path(), &page),
+        )
+        .await,
+        container_stats: read(
+            budget,
+            client.post(Provider::DockerContainerStats.path(), &page),
+        )
+        .await,
     }
 }
 
 /// Read every provider and interpret the answers.
 pub async fn snapshot(client: &UgosClient, stale_after: u64) -> CapacitySnapshot {
     build(&collect(client).await, stale_after)
+}
+
+/// Gather a partial snapshot within the guard's shared report deadline.
+pub async fn guarded_snapshot(client: &UgosClient, stale_after: u64) -> CapacitySnapshot {
+    build(
+        &collect_with(client, super::ReportBudget::guarded()).await,
+        stale_after,
+    )
 }
 
 /// The snapshot as the JSON both `ugos-cli` and `ugos-mcp` print, so the two
@@ -85,8 +105,8 @@ pub fn to_json(snapshot: &CapacitySnapshot) -> String {
     serde_json::to_string_pretty(snapshot).unwrap_or_default()
 }
 
-async fn read(answer: impl Future<Output = Result<Value>>) -> Reading {
-    let answer = answer.await;
+async fn read(budget: super::ReportBudget, answer: impl Future<Output = Result<Value>>) -> Reading {
+    let answer = budget.read(answer).await;
     Reading {
         observed_at: unix_now(),
         answer,
@@ -175,7 +195,19 @@ impl Spec {
                 Availability::Unsupported,
                 format!("UGOS did not report `{key}`"),
             ),
-            Some(Value::Number(n)) => self.known(n.clone()),
+            Some(Value::Number(n)) => {
+                let valid = match self.unit {
+                    Unit::Bytes => n.as_i64().is_some_and(|v| v >= 0),
+                    Unit::Percent => n.as_f64().is_some_and(|v| {
+                        v >= 0.0 && (v <= 100.0 || self.cpu_basis == Some(CpuBasis::Unverified))
+                    }),
+                };
+                if valid {
+                    self.known(n.clone())
+                } else {
+                    self.unknown(Availability::Error, format!("invalid value for `{key}`"))
+                }
+            }
             Some(_) => self.unknown(Availability::Error, format!("`{key}` is not a number")),
         }
     }
@@ -222,10 +254,10 @@ fn kib(m: Measurement) -> Measurement {
     let Some(n) = m.value.as_ref() else {
         return m;
     };
-    let bytes = n.as_i64().map_or_else(
-        || n.as_f64().and_then(|v| Number::from_f64(v * 1024.0)),
-        |v| v.checked_mul(1024).map(Number::from),
-    );
+    let bytes = n
+        .as_i64()
+        .and_then(|v| v.checked_mul(1024))
+        .map(Number::from);
     let mut out = m;
     if bytes.is_none() {
         out.availability = Availability::Error;
@@ -261,6 +293,11 @@ fn stamp(m: Measurement, sample: &Value, observed_at: i64, stale_after: u64) -> 
                     format!("sample is {age} s old")
                 });
             }
+        }
+        None if sample.get("time").is_some_and(|v| !v.is_null()) => {
+            out.availability = Availability::Error;
+            out.value = None;
+            out.note = Some("invalid sample time".into());
         }
         None => out.note = Some("UGOS gave no sample time".into()),
     }
@@ -407,12 +444,18 @@ fn task_manager(reading: &Reading, stale_after: u64) -> (Measurement, Measuremen
     let memory_used_percent = sampled(mem, "mem");
 
     let mut entry = health(provider, reading, Ok(None));
-    if [&cpu_used, &memory_used_percent]
-        .iter()
-        .any(|m| m.availability == Availability::Stale)
-    {
-        entry.availability = Availability::Stale;
-        entry.note = Some(format!("a sample is older than {stale_after} s"));
+    let figures = [&cpu_used, &memory_used_percent];
+    for state in [
+        Availability::Error,
+        Availability::Stale,
+        Availability::Unavailable,
+        Availability::Unsupported,
+    ] {
+        if let Some(sample) = figures.iter().find(|m| m.availability == state) {
+            entry.availability = state;
+            entry.note.clone_from(&sample.note);
+            break;
+        }
     }
     (cpu_used, memory_used_percent, entry)
 }
@@ -473,11 +516,6 @@ fn kvm(reading: &Reading) -> (HostMemory, Vec<VmTelemetry>, ProviderHealth) {
         Ok(_) => return fail(malformed("not an object")),
         Err(failure) => return fail(failure),
     };
-    let entries = match list(object, "vmList") {
-        Ok(entries) => entries,
-        Err(failure) => return fail(failure),
-    };
-
     let memory = match object.get("hostStats") {
         Some(stats) if stats.is_object() => [
             positive(
@@ -497,21 +535,29 @@ fn kvm(reading: &Reading) -> (HostMemory, Vec<VmTelemetry>, ProviderHealth) {
             .map(|_| bytes.unknown(Availability::Unsupported, "UGOS did not report `hostStats`")),
     };
 
-    let mut skipped = 0_usize;
-    let vms: Vec<VmTelemetry> = entries
-        .iter()
-        .filter_map(|entry| {
-            let vm = vm(entry);
-            if vm.is_none() {
-                skipped += 1;
-            }
-            vm
-        })
-        .collect();
+    let entries = match list(object, "vmList") {
+        Ok(entries) => entries,
+        Err(failure) => {
+            let memory = if memory
+                .iter()
+                .all(|m| m.availability == Availability::Unsupported)
+            {
+                [0, 1, 2].map(|_| bytes.unknown(failure.0, failure.1.clone()))
+            } else {
+                memory
+            };
+            return (memory, Vec::new(), health(provider, reading, Err(failure)));
+        }
+    };
 
-    let mut entry = health(provider, reading, Ok(Some(vms.len())));
-    if skipped > 0 {
-        entry.note = Some(format!("{skipped} entries without an id left out"));
+    let vms: Vec<VmTelemetry> = identified(entries, "virName")
+        .into_iter()
+        .filter_map(vm)
+        .collect();
+    let mut entry = identity_health(provider, reading, entries.len(), vms.len());
+    if memory.iter().any(|m| m.availability == Availability::Error) {
+        entry.availability = Availability::Error;
+        entry.note = Some("malformed host memory reading".into());
     }
     (memory, vms, entry)
 }
@@ -587,6 +633,51 @@ fn guest_memory(used: Measurement, assigned: &Measurement) -> Measurement {
     used
 }
 
+// Missing and repeated identities cannot establish unique workload rows.
+fn identified<'a>(entries: &'a [Value], key: &str) -> Vec<&'a Value> {
+    let mut counts = HashMap::new();
+    for entry in entries {
+        *counts.entry(text(entry, key)).or_insert(0_usize) += 1;
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            let id = text(entry, key);
+            !id.trim().is_empty() && counts.get(id) == Some(&1)
+        })
+        .collect()
+}
+
+fn identity_health(
+    provider: Provider,
+    reading: &Reading,
+    total: usize,
+    kept: usize,
+) -> ProviderHealth {
+    let mut result = health(provider, reading, Ok(Some(kept)));
+    if kept < total {
+        result.availability = Availability::Error;
+        result.note = Some(format!(
+            "{} entries without an id or with duplicate ids left out",
+            total - kept
+        ));
+    }
+    result
+}
+
+fn bounded_bytes(spec: Spec, entry: &Value, key: &str, total: &Measurement) -> Measurement {
+    let value = spec.read(entry, key);
+    if let Some((part, capacity)) = value
+        .current()
+        .and_then(Number::as_i64)
+        .zip(total.current().and_then(Number::as_i64))
+        && part > capacity
+    {
+        return spec.unknown(Availability::Error, format!("`{key}` exceeds capacity"));
+    }
+    value
+}
+
 fn pools(reading: &Reading) -> (Vec<PoolCapacity>, ProviderHealth) {
     let provider = Provider::StoragePools;
     let entries = match body(reading).and_then(|object| list(object, "result")) {
@@ -595,13 +686,12 @@ fn pools(reading: &Reading) -> (Vec<PoolCapacity>, ProviderHealth) {
     };
     let bytes = Spec::new(Unit::Bytes, MeasurementKind::Actual, provider);
     let percent = Spec::new(Unit::Percent, MeasurementKind::Derived, provider);
-    let pools: Vec<PoolCapacity> = entries
-        .iter()
-        .filter(|entry| !text(entry, "name").is_empty())
+    let pools: Vec<PoolCapacity> = identified(entries, "name")
+        .into_iter()
         .map(|entry| {
             let total = positive(bytes.read(entry, "total"), "so the pool has no capacity");
-            let used = bytes.read(entry, "used");
-            let free = bytes.read(entry, "free");
+            let used = bounded_bytes(bytes, entry, "used", &total);
+            let free = bounded_bytes(bytes, entry, "free", &total);
             let used_percent = ratio_percent(&used, &total, percent);
             PoolCapacity {
                 id: text(entry, "name").to_owned(),
@@ -613,7 +703,7 @@ fn pools(reading: &Reading) -> (Vec<PoolCapacity>, ProviderHealth) {
             }
         })
         .collect();
-    let entry = health(provider, reading, Ok(Some(pools.len())));
+    let entry = identity_health(provider, reading, entries.len(), pools.len());
     (pools, entry)
 }
 
@@ -626,20 +716,21 @@ fn volumes(reading: &Reading) -> (Vec<VolumeCapacity>, ProviderHealth) {
     let bytes = Spec::new(Unit::Bytes, MeasurementKind::Actual, provider);
     let percent = Spec::new(Unit::Percent, MeasurementKind::Derived, provider);
     let setting = Spec::new(Unit::Percent, MeasurementKind::Configured, provider);
-    let volumes: Vec<VolumeCapacity> = entries
-        .iter()
-        .filter(|entry| !text(entry, "name").is_empty())
+    let volumes: Vec<VolumeCapacity> = identified(entries, "name")
+        .into_iter()
         .map(|entry| {
             let total = positive(bytes.read(entry, "total"), "so the volume has no capacity");
-            let available = bytes.read(entry, "available");
+            let available = bounded_bytes(bytes, entry, "available", &total);
             let free_percent = ratio_percent(&available, &total, percent);
             let alert_percent = setting.read(entry, "space_alert_percent");
-            let low_space = free_percent
+            // Compare before rounding the percentage for display.
+            let low_space = available
                 .current()
                 .and_then(Number::as_f64)
+                .zip(total.current().and_then(Number::as_f64))
                 .zip(alert_percent.current().and_then(Number::as_f64))
                 .filter(|(_, alert)| *alert > 0.0)
-                .map(|(free, alert)| free < alert);
+                .map(|((free, capacity), alert)| free * 100.0 < alert * capacity);
             let pool = text(entry, "poolname");
             VolumeCapacity {
                 id: text(entry, "name").to_owned(),
@@ -652,7 +743,7 @@ fn volumes(reading: &Reading) -> (Vec<VolumeCapacity>, ProviderHealth) {
             }
         })
         .collect();
-    let entry = health(provider, reading, Ok(Some(volumes.len())));
+    let entry = identity_health(provider, reading, entries.len(), volumes.len());
     (volumes, entry)
 }
 
@@ -661,7 +752,7 @@ fn containers(
     stats_reading: &Reading,
 ) -> (Vec<ContainerTelemetry>, ProviderHealth, ProviderHealth) {
     let stats_outcome = body(stats_reading).and_then(|object| list(object, "result"));
-    let stats_health = health(
+    let mut stats_health = health(
         Provider::DockerContainerStats,
         stats_reading,
         stats_outcome
@@ -685,28 +776,38 @@ fn containers(
         }
     };
 
-    let by_id: HashMap<&str, &Value> = stats_outcome.as_ref().map_or_default(|stats| {
-        stats
-            .iter()
-            .map(|s| (text(s, "containerId"), s))
-            .filter(|(id, _)| !id.is_empty())
-            .collect()
-    });
+    let mut by_id = HashMap::new();
+    if let Ok(stats) = stats_outcome {
+        for sample in stats {
+            let id = text(sample, "containerId");
+            if id.is_empty() || by_id.insert(id, sample).is_some() {
+                let failure = malformed("missing or duplicate container statistics id");
+                stats_health = health(Provider::DockerContainerStats, stats_reading, Err(failure));
+                by_id.clear();
+                break;
+            }
+        }
+    }
+    let malformed_stats = (stats_health.availability == Availability::Error)
+        .then(|| malformed("unusable container statistics"));
+    let failure = stats_outcome.as_ref().err().or(malformed_stats.as_ref());
 
-    let containers: Vec<ContainerTelemetry> = entries
-        .iter()
-        .filter(|entry| !text(entry, "containerId").is_empty())
-        .map(|entry| container(entry, stats_outcome.as_ref().err(), &by_id))
+    let containers: Vec<ContainerTelemetry> = identified(entries, "containerId")
+        .into_iter()
+        .map(|entry| container(entry, failure, &by_id))
         .collect();
 
-    let mut entry = health(
+    let mut entry = identity_health(
         Provider::DockerContainers,
         list_reading,
-        Ok(Some(containers.len())),
+        entries.len(),
+        containers.len(),
     );
-    if let Some(total) = object.get("total").and_then(Value::as_u64)
+    if entry.availability == Availability::Ok
+        && let Some(total) = object.get("total").and_then(Value::as_u64)
         && usize::try_from(total).is_ok_and(|t| t > entries.len())
     {
+        entry.availability = Availability::Unavailable;
         entry.note = Some(format!("only the first {} of {total}", entries.len()));
     }
     (containers, entry, stats_health)
@@ -738,6 +839,16 @@ fn container(
             mem_spec.unknown(*availability, note.clone()),
         )
     } else if let Some(stats) = by_id.get(id) {
+        if stats.get("status").is_some() && text(stats, "status") != "running" {
+            let note = "container state changed during collection";
+            return ContainerTelemetry {
+                id: id.into(),
+                display_name: text(entry, "name").into(),
+                state,
+                cpu: cpu_spec.unknown(Availability::Unavailable, note),
+                memory_used: mem_spec.unknown(Availability::Unavailable, note),
+            };
+        }
         (
             cpu_spec.read(stats, "cpuUsage"),
             positive(

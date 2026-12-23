@@ -103,7 +103,7 @@ pub fn inventory(ctx: &Context<'_>, kind: ResourceKind) -> Value {
     let items: Vec<Value> = ctx
         .ownership
         .owned_by(&ctx.principal.id)
-        .filter(|m| m.resource.kind == kind)
+        .filter(|m| m.resource.kind == kind && m.backend_id.is_some())
         .map(|m| {
             json!({
                 "id": m.resource.id,
@@ -130,12 +130,28 @@ impl Backend for UgosBackend {
         check_enabled(area, &self.vm, &self.compose)?;
         match (&ctx.request.op, area) {
             (Action::InventoryList(p), _) => Ok(Done::result(inventory(&ctx, p.kind))),
-            (Action::DiagnosticsRun, _) => read::diagnostics(&self.client).await.map(Done::result),
-            (Action::TelemetrySnapshot, _) => read::telemetry(&self.client).await.map(Done::result),
+            (Action::DiagnosticsRun, _) => {
+                read::diagnostics(&self.client, ctx).await.map(Done::result)
+            }
+            (Action::TelemetrySnapshot, _) => {
+                read::telemetry(&self.client, ctx).await.map(Done::result)
+            }
             (_, Area::Vm) => vm::execute(&self.client, &self.vm, ctx).await,
             (_, _) => compose::execute(&self.client, &self.compose, ctx).await,
         }
     }
+}
+
+// The general-purpose user model may default missing status flags. Require
+// explicit evidence before deserializing the session and applying policy.
+fn session_matches(target: &NasTarget, evidence: Value, now: u64) -> bool {
+    now != 0
+        && evidence["uid"].is_i64()
+        && evidence["disabled"].is_boolean()
+        && evidence["is_expired"].is_boolean()
+        && matches!(evidence["expire_time"].as_i64(), Some(-1 | 2..))
+        && serde_json::from_value(evidence)
+            .is_ok_and(|account| target.account.check(&account, now).is_ok())
 }
 
 /// [`UgosBackend`] that signs in on first use.
@@ -182,6 +198,14 @@ impl ConnectOnUse {
                             "the guard could not reach or sign in to the NAS",
                         )
                     })?;
+                let client = client.without_reauthentication();
+                let evidence: Value = client
+                    .get("user/current/user")
+                    .await
+                    .map_err(|_| unusable())?;
+                if !session_matches(&self.target, evidence, crate::executor::system_now()) {
+                    return Err(unusable());
+                }
                 Ok(UgosBackend {
                     client,
                     vm: self.vm.clone(),
@@ -203,7 +227,19 @@ impl Backend for ConnectOnUse {
             return Ok(Done::result(inventory(&ctx, p.kind)));
         }
         check_enabled(area(&ctx.request.op), &self.vm, &self.compose)?;
-        self.connected().await?.execute(ctx).await
+        let connected = if matches!(
+            ctx.request.op,
+            Action::DiagnosticsRun | Action::TelemetrySnapshot
+        ) {
+            tokio::time::timeout(std::time::Duration::from_secs(2), self.connected())
+                .await
+                .map_err(|_| {
+                    Refusal::new(RefusalCode::BackendError, "report sign-in timed out")
+                })??
+        } else {
+            self.connected().await?
+        };
+        connected.execute(ctx).await
     }
 }
 
@@ -225,12 +261,43 @@ mod tests {
         CanonicalId::parse(s).unwrap()
     }
 
+    #[test]
+    fn only_complete_current_session_evidence_passes() {
+        let target = offline().target;
+        let valid = json!({"username":"guard","uid":1007,"role":"users",
+            "is_expired":false,"disabled":false,"expire_time":-1});
+        assert!(session_matches(&target, valid.clone(), 100));
+        for key in valid.as_object().unwrap().keys() {
+            let mut incomplete = valid.clone();
+            let _ = incomplete.as_object_mut().unwrap().remove(key);
+            assert!(!session_matches(&target, incomplete, 100));
+        }
+        for (field, value) in [
+            ("username", json!("other")),
+            ("role", json!("admin")),
+            ("uid", json!(1008)),
+            ("disabled", json!(true)),
+            ("is_expired", json!(true)),
+            ("expire_time", json!(100)),
+            ("expire_time", json!(0)),
+            ("expire_time", json!(-2)),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = value;
+            assert!(!session_matches(&target, bad, 100));
+        }
+    }
+
     fn offline() -> ConnectOnUse {
         ConnectOnUse::new(
             NasTarget {
                 host: "nas.invalid".into(),
                 port: 9443,
                 fingerprint: "00".repeat(32),
+                account: serde_json::from_value(
+                    json!({"username": "guard", "uid": 1007, "role": "users"}),
+                )
+                .unwrap(),
                 credentials_file: "/nonexistent/credentials.json".into(),
             },
             VmConfig::default(),

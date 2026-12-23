@@ -55,6 +55,10 @@ pub struct Entry {
     pub phase: Phase,
     /// Whether the step succeeded. Always false for [`Phase::Refused`].
     pub ok: bool,
+    /// Candidate volume names for manual cleanup after a Compose removal.
+    /// An intent alone never proves the project was removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_volumes: Vec<String>,
     /// The refusal, when there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
@@ -137,6 +141,20 @@ pub fn read_log(path: &Path) -> std::io::Result<Vec<Receipt>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
+    if file.metadata()?.len() != 0 {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut end = &file;
+        let _ = end.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        end.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "incomplete audit line",
+            ));
+        }
+        end.rewind()?;
+    }
     BufReader::new(file)
         .lines()
         .filter(|l| l.as_ref().map_or(true, |l| !l.trim().is_empty()))
@@ -152,6 +170,7 @@ pub fn read_log(path: &Path) -> std::io::Result<Vec<Receipt>> {
 pub struct AuditLog {
     path: Option<PathBuf>,
     receipts: Vec<Receipt>,
+    write_failed: bool,
 }
 
 impl AuditLog {
@@ -159,6 +178,7 @@ impl AuditLog {
     #[must_use]
     pub const fn in_memory() -> Self {
         Self {
+            write_failed: false,
             path: None,
             receipts: Vec::new(),
         }
@@ -179,6 +199,7 @@ impl AuditLog {
             fs::create_dir_all(dir)?;
         }
         Ok(Self {
+            write_failed: false,
             path: Some(path),
             receipts,
         })
@@ -202,13 +223,20 @@ impl AuditLog {
             prev,
             hash,
         };
+        if self.write_failed {
+            return Err(std::io::Error::other(
+                "audit write failed; verify the log before reopening",
+            ));
+        }
         if let Some(path) = &self.path {
+            self.write_failed = true;
             let mut line = serde_json::to_string(&receipt)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             line.push('\n');
             let mut file = OpenOptions::new().create(true).append(true).open(path)?;
             file.write_all(line.as_bytes())?;
             file.sync_all()?;
+            self.write_failed = false;
         }
         self.receipts.push(receipt.clone());
         Ok(receipt)

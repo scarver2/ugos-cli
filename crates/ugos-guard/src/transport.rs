@@ -195,8 +195,9 @@ impl GuardCommand {
             };
             let read_err = async {
                 let mut buf = Vec::new();
-                if let Some(pipe) = stderr {
-                    let _ = pipe.take(MAX_STDERR).read_to_end(&mut buf).await?;
+                if let Some(mut pipe) = stderr {
+                    let _ = (&mut pipe).take(MAX_STDERR).read_to_end(&mut buf).await?;
+                    let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
                 }
                 Ok::<Vec<u8>, std::io::Error>(buf)
             };
@@ -247,6 +248,16 @@ pub fn check_answer(request: &Request, response: &Response) -> Result<(), Transp
             "schema version {}",
             response.schema
         )));
+    }
+    if matches!(response.outcome, Outcome::Ok { .. })
+        && response
+            .receipt
+            .as_deref()
+            .is_none_or(|hash| hash.trim().is_empty())
+    {
+        return Err(TransportError::Mismatch(
+            "success without an outcome receipt; reconcile before retrying".into(),
+        ));
     }
     let unreadable =
         response.request_id == "-" && matches!(response.outcome, Outcome::Refused { .. });
@@ -352,6 +363,29 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn success_without_an_outcome_receipt_is_not_accepted() {
+        let reply = client::parse_response(
+            r#"{"schema":1,"request_id":"req-1","status":"ok","result":{},"receipt":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            check_answer(&request(), &reply),
+            Err(TransportError::Mismatch(_))
+        ));
+    }
+
+    #[test]
+    fn verbose_stderr_does_not_break_the_transport() {
+        let c = sh(
+            &format!(
+                "cat >/dev/null; dd if=/dev/zero bs=65536 count=8 >&2 2>/dev/null && printf '%s' '{REFUSED}'"
+            ),
+            DEFAULT_TIMEOUT,
+        );
+        assert!(block_on(c.send(&request())).is_ok());
     }
 
     #[test]

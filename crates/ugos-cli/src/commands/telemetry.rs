@@ -98,6 +98,13 @@ mod tests {
         assert!(text.contains("1.0 GiB"));
         assert!(text.contains("docker/container/ContainerListV2"));
         assert!(text.contains("unsupported"));
+        let host = text.lines().find(|line| line.contains("cpu_used")).unwrap();
+        assert!(host.contains("taskmgr/stat/overview") && host.contains("whole_host"));
+        let vm = text
+            .lines()
+            .find(|line| line.contains("guest_cpu"))
+            .unwrap();
+        assert!(vm.contains("kvm/manager/ShowOverview") && vm.contains("unverified"));
         // A stopped VM's use is a dash, never 0.
         let line = text
             .lines()

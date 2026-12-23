@@ -118,6 +118,10 @@ fn missed(id: &'static str, what: &str, miss: &Miss, app: Option<&str>) -> F {
 #[must_use]
 pub fn evaluate(obs: &Observations, now: i64) -> Report {
     let inventory = inventory(obs);
+    let omitted_vms = obs
+        .kvm_overview
+        .as_ref()
+        .map_or(0, |o| o.vm_list.len().saturating_sub(super::MAX_VM_DETAILS));
     let mut f = vec![
         identity(obs),
         firmware_validated(obs),
@@ -126,7 +130,7 @@ pub fn evaluate(obs: &Observations, now: i64) -> Report {
         kvm_app(obs),
         kvm_storage(obs),
         kvm_capacity(obs),
-        kvm_vm_disks(obs),
+        kvm_vm_disks(obs, omitted_vms),
         docker_engine(obs),
         ssh_service(obs),
     ];
@@ -140,6 +144,7 @@ pub fn evaluate(obs: &Observations, now: i64) -> Report {
         inventory,
         capabilities: capabilities(obs),
         vms: vm_inventory(obs),
+        omitted_vms,
         summary: Summary::of(&findings),
         findings,
         references: models::references(),
@@ -174,7 +179,11 @@ fn identity(obs: &Observations) -> F {
     match &obs.machine {
         Ok(m) => F::new(
             "system.identity",
-            Status::Pass,
+            if m.common.model.trim().is_empty() || m.common.system_version.trim().is_empty() {
+                Status::Unknown
+            } else {
+                Status::Pass
+            },
             Evidence::Observed,
             format!(
                 "model {}, UGOS {}",
@@ -348,12 +357,13 @@ fn kvm_capacity(obs: &Observations) -> F {
     match &obs.kvm_overview {
         Ok(ov) => {
             let s = &ov.host_stats;
-            if s.host_total_mem <= 0 {
+            if s.host_total_mem <= 0 || s.total_used_mem <= 0 || s.total_used_mem > s.host_total_mem
+            {
                 return F::new(
                     id,
                     Status::Unknown,
                     Evidence::Observed,
-                    "UGOS sent no host memory figures",
+                    "UGOS sent missing or inconsistent host memory figures",
                 );
             }
             let free = s.host_total_mem - s.total_used_mem;
@@ -391,16 +401,19 @@ fn disk_format(path: &str) -> &'static str {
 
 /// The KVM volume a file is on, by mount path.
 fn volume_of<'a>(path: &str, storage: &'a [StorageInfo]) -> Option<&'a StorageInfo> {
-    storage.iter().find(|s| {
-        let root = s.path.trim_end_matches('/');
-        !root.is_empty()
-            && path
-                .strip_prefix(root)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+    storage
+        .iter()
+        .filter(|s| {
+            let root = s.path.trim_end_matches('/');
+            !root.is_empty()
+                && path
+                    .strip_prefix(root)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|s| s.path.trim_end_matches('/').len())
 }
 
-fn disks_of(vm: &VmRead, storage: &[StorageInfo]) -> Vec<VmDiskInventory> {
+fn disks_of(vm: &VmRead, storage: Option<&[StorageInfo]>) -> Vec<VmDiskInventory> {
     let Ok(detail) = &vm.detail else {
         return Vec::new();
     };
@@ -412,13 +425,15 @@ fn disks_of(vm: &VmRead, storage: &[StorageInfo]) -> Vec<VmDiskInventory> {
             bus: d.bus.clone(),
             size_kib: d.size,
             format: disk_format(&d.path).into(),
-            volume: volume_of(&d.path, storage).map_or_else(String::new, |s| s.name.clone()),
+            volume: storage.map(|volumes| {
+                volume_of(&d.path, volumes).map_or_else(String::new, |s| s.name.clone())
+            }),
         })
         .collect()
 }
 
 fn vm_inventory(obs: &Observations) -> Vec<VmInventory> {
-    let storage = obs.kvm_storage.as_deref().unwrap_or_default();
+    let storage = obs.kvm_storage.as_deref().ok();
     obs.vms
         .iter()
         .map(|vm| VmInventory {
@@ -435,7 +450,21 @@ fn vm_inventory(obs: &Observations) -> Vec<VmInventory> {
         .collect()
 }
 
-fn kvm_vm_disks(obs: &Observations) -> F {
+fn kvm_vm_disks(obs: &Observations, omitted: usize) -> F {
+    let mut result = check_disks(obs);
+    if omitted > 0 {
+        if result.status == Status::Pass {
+            result.status = Status::Unknown;
+        }
+        let _ = write!(
+            result.detail,
+            "; {omitted} VM(s) omitted by the detail limit"
+        );
+    }
+    result
+}
+
+fn check_disks(obs: &Observations) -> F {
     let id = "kvm.vm_disks";
     if let Err(miss) = &obs.kvm_overview {
         return missed(id, "the VM listing", miss, Some(KVM_APP));
@@ -448,26 +477,32 @@ fn kvm_vm_disks(obs: &Observations) -> F {
             "there are no VMs",
         );
     }
-    let Ok(storage) = &obs.kvm_storage else {
-        return F::new(
-            id,
-            Status::Unknown,
-            Evidence::Observed,
-            "the VM storage could not be read, so disk locations cannot be checked",
-        );
+    let storage = match &obs.kvm_storage {
+        Ok(storage) => storage,
+        Err(miss) => return missed(id, "the VM storage", miss, Some(KVM_APP)),
     };
     let mut outside = Vec::new();
     let mut unread = Vec::new();
+    let mut no_details = 0;
     let mut unknown_format = 0;
     let mut disks = 0;
     for vm in &obs.vms {
-        if vm.detail.is_err() {
-            unread.push(vm.name.as_str());
+        if let Err(miss) = &vm.detail {
+            unread.push(missed(
+                id,
+                &format!("VM details for {}", vm.name),
+                miss,
+                Some(KVM_APP),
+            ));
             continue;
         }
-        for d in disks_of(vm, storage) {
+        let inventory = disks_of(vm, Some(storage));
+        if inventory.is_empty() {
+            no_details += 1;
+        }
+        for d in inventory {
             disks += 1;
-            if d.volume.is_empty() {
+            if d.volume.as_deref() == Some("") {
                 outside.push(format!("{} {}", vm.name, d.dev));
             }
             if d.format == "unknown" {
@@ -476,36 +511,44 @@ fn kvm_vm_disks(obs: &Observations) -> F {
         }
     }
     let mut detail = format!(
-        "{disks} disk(s) on {} VM(s); format is read from the file name",
+        "{disks} disk(s) on {} VM(s); format and volume are hints from the file name and mount prefix",
         obs.vms.len() - unread.len()
     );
     if unknown_format > 0 {
         let _ = write!(detail, ", {unknown_format} of unknown format");
     }
+    if no_details > 0 {
+        let _ = write!(detail, "; {no_details} VM(s) without disk details");
+    }
+    let status = if no_details > 0 || unknown_format > 0 {
+        Status::Unknown
+    } else {
+        Status::Pass
+    };
+    let mut result = F::new(id, status, Evidence::Observed, detail);
     if !outside.is_empty() {
-        return F::new(
-            id,
-            Status::Warn,
-            Evidence::Observed,
-            format!(
-                "{detail}; on no volume added to KVM: {}",
-                outside.join(", ")
-            ),
-        )
-        .next("check where these disks live before moving or removing a volume");
-    }
-    if !unread.is_empty() {
-        return F::new(
-            id,
-            Status::Unknown,
-            Evidence::Observed,
-            format!(
-                "{detail}; the detail of {} could not be read",
-                unread.join(", ")
-            ),
+        result.status = Status::Warn;
+        let _ = write!(
+            result.detail,
+            "; no matching KVM mount prefix: {}",
+            outside.join(", ")
         );
+        result = result.next("check where these disks live before moving or removing a volume");
     }
-    F::new(id, Status::Pass, Evidence::Observed, detail)
+    for failure in unread {
+        let _ = write!(result.detail, "; {}", failure.detail);
+        if result.status == Status::Pass
+            || failure.status == Status::Fail
+            || (failure.status == Status::Unavailable && result.status != Status::Fail)
+        {
+            result.status = failure.status;
+        }
+        if failure.missing.is_some() {
+            result.missing = failure.missing;
+        }
+        result.next_step = result.next_step.or(failure.next_step);
+    }
+    result
 }
 
 fn docker_engine(obs: &Observations) -> F {
@@ -529,17 +572,18 @@ fn docker_engine(obs: &Observations) -> F {
 }
 
 /// Whether SSH is switched on, or why that is not known.
-fn ssh_on(obs: &Observations) -> Read<bool> {
-    obs.terminal
-        .as_ref()
-        .map(|t| t.ssh.enable == 1)
-        .map_err(Clone::clone)
+fn ssh_settings(obs: &Observations) -> Read<&crate::types::hw::Terminal> {
+    let terminal = obs.terminal.as_ref().map_err(Clone::clone)?;
+    match terminal.ssh.enable {
+        1 | 2 => Ok(terminal),
+        _ => Err(Miss::Other("unknown SSH enable state".into())),
+    }
 }
 
 fn ssh_service(obs: &Observations) -> F {
     let id = "ssh.service";
-    match &obs.terminal {
-        Ok(t) if t.ssh.enable != 1 => F::new(id, Status::Pass, Evidence::Observed, "SSH is off"),
+    match ssh_settings(obs) {
+        Ok(t) if t.ssh.enable == 2 => F::new(id, Status::Pass, Evidence::Observed, "SSH is off"),
         Ok(t) => {
             let lan = t.ssh.permit_lan_access_only == 1;
             let detail = format!(
@@ -559,15 +603,17 @@ fn ssh_service(obs: &Observations) -> F {
                 )
             }
         }
-        Err(miss) => missed(id, "the SSH settings", miss, None),
+        Err(miss) => missed(id, "the SSH settings", &miss, None),
     }
 }
 
 /// The SSH checks whose inputs the UGOS API does not expose.
 fn ssh_unexposed(obs: &Observations) -> [F; 2] {
-    let mk = |id: &'static str, what: &str, next: &str| match ssh_on(obs) {
-        Ok(false) => F::new(id, Status::NotApplicable, Evidence::Observed, "SSH is off"),
-        Ok(true) => F::new(
+    let mk = |id: &'static str, what: &str, next: &str| match ssh_settings(obs) {
+        Ok(t) if t.ssh.enable == 2 => {
+            F::new(id, Status::NotApplicable, Evidence::Observed, "SSH is off")
+        }
+        Ok(_) => F::new(
             id,
             Status::Unavailable,
             Evidence::SourceDerived,

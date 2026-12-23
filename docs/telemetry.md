@@ -27,10 +27,10 @@ read before this change.
 |--------|--------|-----|-------|
 | Host CPU in percent | CLI `system stat` (`taskmgr/stat/overview`), CLI `overview`, both `docker overview` | The sample time UGOS sends was never shown or checked; what 100 % means was not stated; no MCP tool read the task manager | `host.cpu_used`: whole-host basis, `sampled_at`, `age_seconds`, `stale` past a threshold |
 | Host memory total and used | CLI `overview` (`kvm/manager/ShowOverview`), CLI `info`, MCP `ugos_host_info` (total only), both `docker overview` | No available figure; a missing field read as 0 | `host.memory_total`, `memory_used`, `memory_used_by_vms`, and `memory_available` derived from two current figures only |
-| Host memory available in the kernel's sense (excluding reclaimable cache) | — | — | **Not available** through the UGOS API. Whether UGOS counts page cache as used is not verified, and the derived figure says so |
+| Host memory available in the kernel's sense (including reclaimable cache) | — | — | **Not available** through the UGOS API. Whether UGOS counts page cache as used is not verified, and the derived figure says so |
 | Storage pressure | CLI and MCP `pool list`, `volume list` (raw bytes); CLI `storage df` (KVM space per VM) | No percentages, and the volume's own alert threshold was not compared | Per pool `used_percent`; per volume `free_percent`, `alert_percent` (configured) and `low_space` |
 | VM CPU and memory | CLI `vm list` and `overview`, MCP `ugos_vm_list`, all raw | Memory in KiB; a stopped guest reads 0, the same as a failed reading; nothing said whether guest memory was measured or merely assigned | Per VM by UUID: bytes, `stopped` state with `unavailable` use, `assigned` memory kept apart from `actual` use, and use equal to the assignment labelled `assigned` |
-| Will a VM of a given size fit | `CheckResource`, used inside `vm create` and `vm update` | — | Unchanged |
+| Will a VM of a given size fit | `CheckResource` helps diagnose a failed VM create or start | — | Unchanged |
 | VM disk and network counters, CPU time, balloon detail | `vm list` carries upload and download rates only | — | **Not available** through the UGOS API |
 | Container CPU and memory | CLI `docker ps`, MCP `ugos_docker_ps` (`ShowContainerDetailListV2`) | The CLI table shows `-` for a stopped container, but its JSON carries 0 | Per container by id: stopped, unmeasured and failed are distinct |
 | Container limits, throttling, OOM, cgroup detail | — | — | **Not available** through the UGOS API |
@@ -149,3 +149,25 @@ whether UGOS counts page cache as used memory, still need a check on hardware.
 
 Overhead: each call makes six sequential HTTP requests. The CPU, memory and
 I/O cost on the NAS has not been measured.
+
+## Guarded reads
+
+The guard keeps host and storage capacity visible to principals authorized
+for the host snapshot. It limits workload rows to owned, unprotected VMs
+and Compose containers identified by their recorded NAS IDs. A pending
+reservation or a legacy project name cannot establish a match. The response
+uses guard VM IDs and recorded container names and suppresses workload
+record counts. Diagnostics applies the same VM scope before fetching disk
+details. Direct CLI and MCP capacity reports retain the NAS identifiers.
+
+A guarded report allows two seconds for sign-in and six seconds for
+collection, with a one-second limit per read. Failed or timed-out reads
+leave other results intact. The guard keeps the ownership lock throughout
+collection. Slow providers may leave later checks unavailable. These limits
+apply to NAS requests and exclude local state loading and output time.
+
+An invalid timestamp, negative reading, fractional byte count or impossible
+storage value cannot establish spare capacity. A missing VM list does not
+invalidate independent host memory readings. The alert comparison uses
+the full free-space ratio before rounding. Conflicting container states
+between inventory and statistics leave usage unavailable.

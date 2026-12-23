@@ -26,7 +26,7 @@ const GROUP_OTHER_ANY: u32 = 0o077;
 fn judge(meta: &PathMeta) -> (Status, String) {
     let name = meta.role.as_str();
     let mode = meta.mode & 0o7777;
-    if !meta.owned_by_account {
+    if !meta.owned_by_account && !meta.owned_by_root {
         return (
             Status::Fail,
             format!("{name} belongs to neither the account nor root"),
@@ -83,10 +83,7 @@ pub fn key_permissions(meta: &[PathMeta], now: i64) -> Finding {
     let missing = (!absent.is_empty()).then(|| format!("metadata of {}", absent.join(", ")));
     let next_step = match status {
         Status::Fail => Some(
-            "sshd will refuse the key. Fixing the modes is a change on the NAS: \
-             agree it with the owner, note the current modes to go back to, then \
-             tighten them (700, 700, 600)"
-                .to_owned(),
+            "With the owner's approval, record owners and modes for rollback. For an ownership failure, restore the intended account or root as owner. For unsafe modes, tighten permissions (700, 700, 600).".to_owned(),
         ),
         Status::Warn => Some(
             "sshd accepts this; tighten to 700 and 600 when convenient, with the \

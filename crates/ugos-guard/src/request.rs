@@ -40,11 +40,18 @@ impl Request {
     /// # Errors
     ///
     /// Refuses with [`RefusalCode::InvalidRequest`] for anything that does not
-    /// parse or fails [`Request::validate`]. The parser's message is kept, as
-    /// it names the field at fault and never echoes a value.
+    /// parse or fails [`Request::validate`]. Parser details may contain request secrets.
     pub fn from_json(text: &str) -> Result<Self, Refusal> {
-        let request: Self = serde_json::from_str(text)
-            .map_err(|e| Refusal::new(RefusalCode::InvalidRequest, e.to_string()))?;
+        let request: Self = serde_json::from_str(text).map_err(|e| {
+            Refusal::new(
+                RefusalCode::InvalidRequest,
+                format!(
+                    "invalid request at line {}, column {}",
+                    e.line(),
+                    e.column()
+                ),
+            )
+        })?;
         request.validate()?;
         Ok(request)
     }
