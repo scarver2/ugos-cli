@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use ugos_guard::audit::{AuditLog, Phase};
 use ugos_guard::backend::{Backend, Context, Done};
 use ugos_guard::executor::{Executor, GrantVerifier, NoGrants, Outcome};
+use ugos_guard::grant::GrantUse;
 use ugos_guard::id::{CanonicalId, ResourceRef};
 use ugos_guard::ownership::Ownership;
 use ugos_guard::policy::Policy;
@@ -73,8 +74,20 @@ impl Backend for Fake {
 pub struct AcceptGrants;
 
 impl GrantVerifier for AcceptGrants {
-    fn verify(&mut self, _: &str, _: &Request, _: &str) -> Result<(), Refusal> {
-        Ok(())
+    fn verify(
+        &mut self,
+        _: &str,
+        _: &Request,
+        _: &str,
+        _: &str,
+        now: u64,
+    ) -> Result<GrantUse, Refusal> {
+        Ok(GrantUse {
+            key_id: "test-key".into(),
+            nonce: "0".repeat(32),
+            not_before: now,
+            expires: now + 60,
+        })
     }
 }
 

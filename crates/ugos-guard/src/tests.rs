@@ -451,6 +451,7 @@ fn interrupted_request_is_listed_as_unfinished() {
         ok: true,
         cleanup_volumes: Vec::new(),
         refusal: None,
+        grant: None,
     };
     let _ = log.append(entry).unwrap();
     assert_eq!(log.unfinished().len(), 1);

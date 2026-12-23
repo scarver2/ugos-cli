@@ -910,6 +910,7 @@ fn crash_between_intent_and_outcome_is_unfinished_and_never_adopted() {
                 ok: true,
                 cleanup_volumes: Vec::new(),
                 refusal: None,
+                grant: None,
             })
             .unwrap();
     }

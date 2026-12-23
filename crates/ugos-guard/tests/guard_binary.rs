@@ -362,6 +362,7 @@ fn verify_audit_reports_unfinished_intents_and_broken_chains() {
             ok: true,
             cleanup_volumes: Vec::new(),
             refusal: None,
+            grant: None,
         })
         .unwrap();
     let (code, report) = verify(&s);

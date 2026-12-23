@@ -41,6 +41,7 @@ pub mod backend;
 pub mod client;
 pub mod config;
 pub mod executor;
+pub mod grant;
 pub mod id;
 pub mod nas;
 pub mod ownership;
