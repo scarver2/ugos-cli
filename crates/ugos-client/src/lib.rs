@@ -48,3 +48,6 @@ pub use tls::{CertFingerprint, TlsPolicy};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod vm_access_tests;
