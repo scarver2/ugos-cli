@@ -44,7 +44,9 @@ controls can produce it, and the guard checks it independently.
 
    Review the principal, action, resource, creation ID, canonical request,
    lifetime and signing key. The approval digest covers the request digest
-   and creation ID. Confirm its first 12 characters at the prompt. For
+   and creation ID, canonical principal, lifetime in seconds and signing key
+   ID. Previously reviewed v1 digests must be reviewed again. The signed
+   grant format is unchanged. Confirm the first 12 characters at the prompt. For
    noninteractive use, pass the full reviewed approval digest to
    `--yes-i-reviewed`. The lifetime starts at confirmation.
 3. **Present.** The requester puts the grant into the request's `grant` field
@@ -212,6 +214,8 @@ Exit 3 indicates reconciliation work. Keep the report with the incident.
   the `grants` configuration section. Recheck the same audit head and
   receipt count before resuming. The guard now refuses grants and retains
   request-ID replay history. Preserve the ledger, marker and revocations.
+  Audit verification still checks the ledger and first-use marker together.
+  Loss of either file is a broken state even before the first intent.
   Earlier binaries cannot verify grant-bearing receipts, including refusals.
   A binary downgrade requires a backported grant-aware audit reader. Never
   truncate the chain or restore a stale copy to make a downgrade work.

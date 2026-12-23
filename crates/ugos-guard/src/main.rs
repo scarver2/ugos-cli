@@ -405,9 +405,15 @@ fn spends_without_intent(
     config: &GuardConfig,
     log: &AuditLog,
 ) -> Result<std::collections::BTreeMap<String, String>, StateError> {
-    let file = open_state(config)?.file(GRANT_NONCE_FILE)?;
+    let store = NonceStore::new(open_state(config)?.file(GRANT_NONCE_FILE)?);
+    // Only a never-provisioned guard may have neither file. A dangling
+    // symlink or inaccessible path is evidence of damage, not absence.
+    let absent = |path: &Path| {
+        fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
     if config.grants.is_none()
-        && !file.try_exists()?
+        && absent(store.path())
+        && absent(&store.marker_path())
         && !log
             .receipts()
             .iter()
@@ -415,7 +421,7 @@ fn spends_without_intent(
     {
         return Ok(std::collections::BTreeMap::new());
     }
-    Ok(NonceStore::new(file).unrecorded(log, false)?)
+    Ok(store.unrecorded(log, false)?)
 }
 
 fn unfinished_intents(log: &AuditLog) -> Vec<serde_json::Value> {
@@ -633,6 +639,48 @@ mod tests {
         assert_eq!(Revocations::load(&list).unwrap(), current);
         fs::remove_file(dir.file(GRANT_NONCE_FILE).unwrap()).unwrap();
         assert!(provision_grants(&cfg, None).is_err());
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn disabled_grants_still_require_both_files_after_first_use() {
+        let state = temp_state("audit-rollback");
+        let cfg = config(&state);
+        let path = state.join("disabled.json");
+        fs::write(&path, config_json(&state).to_string()).unwrap();
+        let verify = || verify_audit(Some(&path));
+        let store = NonceStore::new(state.join(GRANT_NONCE_FILE));
+        let marker = store.marker_path();
+        let audit = fs::read(cfg.audit_path()).unwrap();
+
+        assert_eq!(verify(), ExitCode::SUCCESS);
+        assert!(!marker.exists() && !store.path().exists());
+        store.initialize().unwrap();
+        assert_eq!(verify(), ExitCode::SUCCESS);
+
+        store.spend("nonce", "r-1", 600, 1).unwrap();
+        assert_eq!(verify(), ExitCode::from(EXIT_UNFINISHED));
+        let evidence = fs::read(&marker).unwrap();
+        fs::remove_file(store.path()).unwrap();
+        assert_eq!(verify(), ExitCode::from(EXIT_BROKEN));
+        assert!(!store.path().exists());
+        assert_eq!(fs::read(marker).unwrap(), evidence);
+        assert_eq!(fs::read(cfg.audit_path()).unwrap(), audit);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn disabled_grants_reject_an_intact_ledger_without_its_marker() {
+        let state = temp_state("audit-marker");
+        let cfg = config(&state);
+        let log = AuditLog::open(cfg.audit_path()).unwrap();
+        let store = NonceStore::new(state.join(GRANT_NONCE_FILE));
+        store.initialize().unwrap();
+        let ledger = fs::read(store.path()).unwrap();
+        fs::remove_file(store.marker_path()).unwrap();
+        assert!(spends_without_intent(&cfg, &log).is_err());
+        assert!(!store.marker_path().exists());
+        assert_eq!(fs::read(store.path()).unwrap(), ledger);
         fs::remove_dir_all(state).unwrap();
     }
 

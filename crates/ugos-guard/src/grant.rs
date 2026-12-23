@@ -213,10 +213,21 @@ pub fn request_digest(request: &Request) -> Result<String, Refusal> {
     canonical_request(request).map(|bytes| sha256_hex(&bytes))
 }
 
-/// Confirmation digest covers the canonical request and its resource generation.
+/// Bind the reviewed request and every owner-selected signing input.
+/// IDs are canonical, digests and key IDs are hex, and TTL is in seconds.
+/// None of these fields can contain the newline separator.
 #[must_use]
-pub fn approval_digest(request_digest: &str, generation: &CanonicalId) -> String {
-    sha256_hex(format!("ugos-approval-v1\n{request_digest}\n{generation}").as_bytes())
+pub fn approval_digest(
+    request_digest: &str,
+    generation: &CanonicalId,
+    principal: &CanonicalId,
+    ttl_secs: u64,
+    key_id: &str,
+) -> String {
+    let reviewed = format!(
+        "ugos-approval-v2\n{request_digest}\n{generation}\n{principal}\n{ttl_secs}\n{key_id}"
+    );
+    sha256_hex(reviewed.as_bytes())
 }
 
 fn write_canonical(value: &Value, out: &mut String) -> Result<(), Refusal> {

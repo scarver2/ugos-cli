@@ -86,6 +86,14 @@ impl NonceStore {
         &self.path
     }
 
+    /// Durable evidence of first use, independent of the ledger.
+    #[must_use]
+    pub fn marker_path(&self) -> PathBuf {
+        let mut marker = self.path.as_os_str().to_owned();
+        marker.push(".initialized");
+        PathBuf::from(marker)
+    }
+
     /// Create an empty ledger exactly once, under the operator's state lock.
     ///
     /// # Errors
@@ -108,9 +116,7 @@ impl NonceStore {
         }
         // Keep a separate, durable first-use marker even for an interruption
         // before the first intent. Losing the ledger must never look fresh.
-        let mut marker = self.path.as_os_str().to_owned();
-        marker.push(".initialized");
-        opts.open(marker)?.sync_all()?;
+        opts.open(self.marker_path())?.sync_all()?;
         sync_parent(&self.path)?;
         let mut file = opts.open(&self.path)?;
         file.write_all(&serde_json::to_vec(&Spent {
@@ -122,6 +128,11 @@ impl NonceStore {
     }
 
     fn load(&self) -> std::io::Result<Spent> {
+        if !fs::symlink_metadata(self.marker_path())?.is_file()
+            || !fs::symlink_metadata(&self.path)?.is_file()
+        {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
         let text = fs::read_to_string(&self.path)?;
         serde_json::from_str(&text)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
