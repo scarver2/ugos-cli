@@ -26,11 +26,14 @@ takes no direct pushes.
 
 ## Before you push
 
+Run [the Rust baseline](docs/rust-baseline.md) with `bin/rust-baseline` for
+a frozen local check or `bin/rust-baseline --locked` to allow fetching.
+
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace
-cargo deny check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
+cargo deny --locked check
 ```
 
 The hooks run the fast half of this automatically. If a hook is ever too slow
