@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import ssl
 import subprocess
 import sys
@@ -81,6 +82,9 @@ class Dispatch(unittest.TestCase):
         cls.env = dict(HOME=str(home), XDG_CONFIG_HOME=str(home),
                        UGOS_HOST=HOST, UGOS_PORT=str(server.server_port), NO_PROXY="*",
                        UGOS_USER="fixture", UGOS_PASSWORD="offline-only")
+        # Keep the child isolated but let cargo-llvm-cov collect CLI execution.
+        if "LLVM_PROFILE_FILE" in os.environ:
+            cls.env["LLVM_PROFILE_FILE"] = os.environ["LLVM_PROFILE_FILE"]
 
     def invoke(self, args, *steps, fmt="json", error=None):
         self.server.auth = []
