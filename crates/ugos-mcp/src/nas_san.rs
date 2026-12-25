@@ -5,6 +5,9 @@
 //! first. CHAP passwords are parameters here: gate or switch off the tools if
 //! a model should not handle them.
 
+#[cfg(test)]
+mod tests;
+
 use rmcp::schemars;
 use serde::Serialize;
 use ugos_client::UgosClient;
