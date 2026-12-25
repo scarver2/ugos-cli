@@ -44,5 +44,8 @@ pub(crate) fn needs_reboot(what: &str) -> UgosError {
 }
 
 #[cfg(test)]
+mod offline;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests;
