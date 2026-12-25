@@ -432,3 +432,7 @@ mod tests {
         assert!(!EVENT_MODULES.contains(&"samba"));
     }
 }
+#[cfg(test)]
+pub(super) mod platform_fixture;
+#[cfg(test)]
+mod platform_tests;

@@ -384,3 +384,5 @@ mod tests {
         assert_eq!(parent("a"), "/");
     }
 }
+#[cfg(test)]
+mod platform_tests;
