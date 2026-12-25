@@ -2,7 +2,6 @@
 
 import base64
 import json
-import os
 import ssl
 import subprocess
 import sys
@@ -60,6 +59,8 @@ class Handler(BaseHTTPRequestHandler):
 class Dispatch(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if sys.platform not in ("linux", "darwin"):
+            raise unittest.SkipTest("cannot isolate CLI configuration on this platform")
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         home = Path(tmp.name)
@@ -77,11 +78,9 @@ class Dispatch(unittest.TestCase):
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         cls.addClassCleanup(server.shutdown)
-        cls.env = dict(HOME=str(home), XDG_CONFIG_HOME=str(home), APPDATA=str(home),
+        cls.env = dict(HOME=str(home), XDG_CONFIG_HOME=str(home),
                        UGOS_HOST=HOST, UGOS_PORT=str(server.server_port), NO_PROXY="*",
                        UGOS_USER="fixture", UGOS_PASSWORD="offline-only")
-        if os.name == "nt":
-            cls.env["SystemRoot"] = os.environ["SystemRoot"]
 
     def invoke(self, args, *steps, fmt="json", error=None):
         self.server.auth = []
