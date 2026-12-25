@@ -15,6 +15,8 @@ mod logcenter;
 mod nas_storage;
 mod net;
 mod net_links;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod net_tests;
 mod policy;
 mod recycle;
 mod san;
