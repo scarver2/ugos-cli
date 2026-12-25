@@ -5,6 +5,9 @@
 //! unless `force` is given, as on the command line. The client of the tool
 //! decides whether a model may call these at all.
 
+#[cfg(test)]
+mod tests;
+
 use rmcp::schemars;
 use serde::Serialize;
 use ugos_client::UgosClient;
