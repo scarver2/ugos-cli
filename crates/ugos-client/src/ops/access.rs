@@ -385,3 +385,6 @@ mod tests {
         assert!(kib(1, "KB").is_err());
     }
 }
+
+#[cfg(test)]
+mod behavior;
