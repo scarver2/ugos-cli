@@ -154,3 +154,64 @@ pub fn provider_rows(providers: &[ProviderHealth]) -> Vec<ProviderRow> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{provider_rows, row};
+    use ugos_client::types::telemetry::{
+        Availability, CpuBasis, Measurement, MeasurementKind, Provider, ProviderHealth, Unit,
+    };
+
+    #[test]
+    fn zero_cpu_is_distinct_from_an_unavailable_sample() {
+        let mut cpu = Measurement::known(
+            0.into(),
+            Unit::Percent,
+            MeasurementKind::Actual,
+            Provider::TaskManager,
+        );
+        cpu.age_seconds = Some(0);
+        cpu.cpu_basis = Some(CpuBasis::WholeHost);
+        let known = row("host", "cpu_used", &cpu);
+        assert_eq!(known.value, "0.0%");
+        assert_eq!(known.age, "0 s");
+        assert_eq!(known.cpu_basis, "whole_host");
+        let missing = Measurement::unknown(
+            Unit::Percent,
+            MeasurementKind::Actual,
+            Provider::TaskManager,
+            Availability::Unavailable,
+            "no sample",
+        );
+        let unknown = row("host", "cpu_used", &missing);
+        assert_eq!(unknown.value, "-");
+        assert_eq!(unknown.age, "-");
+        assert_eq!(unknown.availability, "unavailable");
+        assert_eq!(unknown.note, "no sample");
+    }
+
+    #[test]
+    fn empty_pool_list_and_failed_volume_query_have_different_counts() {
+        let rows = provider_rows(&[
+            ProviderHealth {
+                provider: Provider::StoragePools,
+                availability: Availability::Ok,
+                observed_at: 1,
+                records: Some(0),
+                note: None,
+            },
+            ProviderHealth {
+                provider: Provider::StorageVolumes,
+                availability: Availability::Error,
+                observed_at: 1,
+                records: None,
+                note: Some("no response".into()),
+            },
+        ]);
+        assert_eq!(rows[0].provider, "storage/pool/list");
+        assert_eq!(rows[0].records, "0");
+        assert_eq!(rows[1].records, "-");
+        assert_eq!(rows[1].availability, "error");
+        assert_eq!(rows[1].note, "no response");
+    }
+}

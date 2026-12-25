@@ -323,3 +323,96 @@ impl From<&TestPlan> for PlanRow {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{from_value, json};
+
+    fn value<'a>(rows: &'a [FieldRow], key: &str) -> Option<&'a str> {
+        rows.iter()
+            .find(|r| r.field == key)
+            .map(|r| r.value.as_str())
+    }
+
+    #[test]
+    fn pool_usage_members_and_maintenance() -> serde_json::Result<()> {
+        let pool: Pool = from_value(json!({
+            "used": 536_870_912, "total": 1_073_741_824, "progress": 20, "remaining_time": -1,
+            "disks": [{"slot": "A", "dev_name": "disk-a", "size": 1_099_511_627_776_i64, "status": 3}],
+            "data_scrub": {"is_cron": true, "next_start_time": "Monday"}, "trim": {"enable": false}
+        }))?;
+        let row = PoolRow::from(&pool);
+        assert_eq!(row.used, "512.0 MiB of 1.0 GiB (50 %)");
+        let rows = pool_rows(&pool);
+        assert_eq!(value(&rows, "Used"), Some(row.used.as_str()));
+        assert_eq!(value(&rows, "  A"), Some("disk-a (1.00 TiB, status 3)"));
+        assert_eq!(value(&rows, "Job progress"), Some("20 %"));
+        assert_eq!(value(&rows, "Scrub, next run"), Some("Monday"));
+        assert_eq!(value(&rows, "Scrub on a schedule"), Some("yes"));
+        assert_eq!(value(&rows, "Trim"), Some("no"));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_capacity_omits_percent_and_idle_pool_omits_jobs() {
+        let mut pool = Pool {
+            used: 512,
+            remaining_time: -1,
+            ..Pool::default()
+        };
+        let rows = pool_rows(&pool);
+        assert_eq!(value(&rows, "Used"), Some("512 B"));
+        for key in ["Job progress", "Scrub, next run", "Trim"] {
+            assert_eq!(value(&rows, key), None, "{key}");
+        }
+        pool.remaining_time = 0;
+        assert_eq!(value(&pool_rows(&pool), "Job progress"), Some("0 %"));
+    }
+
+    #[test]
+    fn volume_detail_lists_all_mounts_and_free_space_warning() -> serde_json::Result<()> {
+        let volume: StorageVolume = from_value(json!({
+            "mntpath": "/a", "mntpaths": ["/a", "/b"], "space_alert_percent": 15, "available": 1_048_576
+        }))?;
+        assert_eq!(VolumeRow::from(&volume).path, "/a");
+        let rows = volume_rows(&volume);
+        assert_eq!(value(&rows, "Mounted at"), Some("/a, /b"));
+        assert_eq!(value(&rows, "Warns below"), Some("15 % free"));
+        assert_eq!(value(&rows, "Available"), Some("1.0 MiB"));
+        Ok(())
+    }
+
+    #[test]
+    fn disk_details_combine_attributes_and_live_temperature() -> serde_json::Result<()> {
+        let disk: Disk =
+            from_value(json!({"temperature": 38, "model": "summary", "power_on_hours": 20}))?;
+        let attr = from_value(json!({
+            "model": "detail", "power_on_hours": 21, "interface": "SATA", "standard_agreement": "III"
+        }))?;
+        let row = DiskRow::from(&disk);
+        assert_eq!(row.model, "summary");
+        assert_eq!(row.hours, "20");
+        let rows = disk_rows(&disk, &attr);
+        assert_eq!(value(&rows, "Model"), Some("detail"));
+        assert_eq!(value(&rows, "Hours on"), Some("21"));
+        assert_eq!(value(&rows, "Temperature"), Some("38 °C"));
+        assert_eq!(value(&rows, "Interface"), Some("SATA III"));
+        Ok(())
+    }
+
+    #[test]
+    fn smart_progress_requires_a_running_test() -> serde_json::Result<()> {
+        let mut smart: Smart = from_value(json!({"is_testing": true, "progress": 63,
+            "last": {"last_time": 60}, "report": [{"label": "Counts", "value": [1, 2]}]
+        }))?;
+        let rows = smart_rows(&smart);
+        assert_eq!(value(&rows, "Progress"), Some("63 %"));
+        assert_eq!(value(&rows, "Last test"), Some("1970-01-01 00:01"));
+        assert_eq!(value(&rows, "Next test"), Some(""));
+        assert_eq!(value(&rows, "Counts"), Some("[1,2]"));
+        smart.is_testing = false;
+        assert_eq!(value(&smart_rows(&smart), "Progress"), None);
+        Ok(())
+    }
+}
