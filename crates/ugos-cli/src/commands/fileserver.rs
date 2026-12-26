@@ -212,3 +212,6 @@ pub async fn smb(
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod service_tests;

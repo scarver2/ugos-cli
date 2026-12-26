@@ -278,3 +278,6 @@ pub async fn power_cmd(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod system_tests;

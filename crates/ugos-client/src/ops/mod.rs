@@ -37,6 +37,9 @@ pub mod update;
 pub mod users;
 pub mod versions;
 
+#[cfg(test)]
+mod service_tests;
+
 /// Bound guarded reports while the request holds the ownership lock.
 /// Direct clients keep their existing transport timeout.
 #[derive(Clone, Copy, Default)]
