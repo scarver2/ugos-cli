@@ -86,6 +86,22 @@ impl NonceStore {
         &self.path
     }
 
+    /// Durable evidence of first use, independent of the ledger.
+    #[must_use]
+    pub fn marker_path(&self) -> PathBuf {
+        let mut marker = self.path.as_os_str().to_owned();
+        marker.push(".initialized");
+        PathBuf::from(marker)
+    }
+
+    /// Independent provisioning record retained across nonce-file loss.
+    #[must_use]
+    pub fn provisioning_path(&self) -> PathBuf {
+        let mut name = std::ffi::OsString::from("provisioned-");
+        name.push(self.path.file_name().unwrap_or_default());
+        self.path.with_file_name(name)
+    }
+
     /// Create an empty ledger exactly once, under the operator's state lock.
     ///
     /// # Errors
@@ -108,9 +124,9 @@ impl NonceStore {
         }
         // Keep a separate, durable first-use marker even for an interruption
         // before the first intent. Losing the ledger must never look fresh.
-        let mut marker = self.path.as_os_str().to_owned();
-        marker.push(".initialized");
-        opts.open(marker)?.sync_all()?;
+        opts.open(self.provisioning_path())?.sync_all()?;
+        sync_parent(&self.path)?;
+        opts.open(self.marker_path())?.sync_all()?;
         sync_parent(&self.path)?;
         let mut file = opts.open(&self.path)?;
         file.write_all(&serde_json::to_vec(&Spent {
@@ -122,12 +138,40 @@ impl NonceStore {
     }
 
     fn load(&self) -> std::io::Result<Spent> {
+        if !fs::symlink_metadata(self.marker_path())?.is_file()
+            || !fs::symlink_metadata(&self.path)?.is_file()
+        {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
         let text = fs::read_to_string(&self.path)?;
         serde_json::from_str(&text)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
+    /// Preserve evidence of an intact legacy store under the caller's state lock.
+    ///
+    /// # Errors
+    /// Refuses missing or unreadable state and never creates a nonce ledger.
+    pub fn migrate(&self) -> std::io::Result<()> {
+        let _ = self.load()?;
+        self.ensure_record()
+    }
+
+    fn ensure_record(&self) -> std::io::Result<()> {
+        let record = self.provisioning_path();
+        match fs::symlink_metadata(&record) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(std::io::ErrorKind::InvalidData.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::File::create_new(&record)?.sync_all()?;
+            }
+            Err(e) => return Err(e),
+        }
+        sync_parent(&record)
+    }
+
     fn save(&self, spent: &Spent) -> std::io::Result<()> {
+        self.ensure_record()?;
         write_atomic(&self.path, &serde_json::to_vec_pretty(spent)?)
     }
 

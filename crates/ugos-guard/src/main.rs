@@ -71,6 +71,8 @@ enum Command {
     InitState,
     /// Provision a fresh replay ledger under the state lock, before first use.
     InitGrants,
+    /// Record prior provisioning without changing an intact legacy ledger.
+    MigrateGrants,
     /// Add a cumulative owner snapshot under the state lock.
     InstallRevocations { snapshot: PathBuf },
     /// Verify the receipt chain and list unfinished intents.
@@ -97,9 +99,18 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some(Command::InitGrants) => update_grants(cli.config.as_deref(), None),
+        Some(Command::InitGrants) => {
+            update_grants(cli.config.as_deref(), |cfg| provision_grants(cfg, None))
+        }
+        Some(Command::MigrateGrants) => update_grants(cli.config.as_deref(), |cfg| {
+            let (dir, _loaded) = load_state(cfg, LOCK_WAIT)?;
+            NonceStore::new(dir.file(GRANT_NONCE_FILE)?).migrate()?;
+            Ok(())
+        }),
         Some(Command::InstallRevocations { snapshot }) => {
-            update_grants(cli.config.as_deref(), Some(&snapshot))
+            update_grants(cli.config.as_deref(), |cfg| {
+                provision_grants(cfg, Some(&snapshot))
+            })
         }
         Some(Command::VerifyAudit) => verify_audit(cli.config.as_deref()),
         None => serve_stdio(cli.config.as_deref(), cli.identity.as_deref()),
@@ -253,11 +264,14 @@ fn load_state(config: &GuardConfig, wait: Duration) -> Result<(StateDir, Loaded)
     Ok((dir, loaded))
 }
 
-fn update_grants(path: Option<&Path>, snapshot: Option<&Path>) -> ExitCode {
+fn update_grants(
+    path: Option<&Path>,
+    update: impl FnOnce(&GuardConfig) -> Result<(), StateError>,
+) -> ExitCode {
     let Some(config) = path.and_then(|p| GuardConfig::load(p).ok()) else {
         return ExitCode::from(2);
     };
-    match provision_grants(&config, snapshot) {
+    match update(&config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "grant state update refused: {e}");
@@ -405,9 +419,16 @@ fn spends_without_intent(
     config: &GuardConfig,
     log: &AuditLog,
 ) -> Result<std::collections::BTreeMap<String, String>, StateError> {
-    let file = open_state(config)?.file(GRANT_NONCE_FILE)?;
+    let store = NonceStore::new(open_state(config)?.file(GRANT_NONCE_FILE)?);
+    // Only a never-provisioned guard may have neither file. A dangling
+    // symlink or inaccessible path is evidence of damage, not absence.
+    let absent = |path: &Path| {
+        fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
     if config.grants.is_none()
-        && !file.try_exists()?
+        && absent(store.path())
+        && absent(&store.marker_path())
+        && absent(&store.provisioning_path())
         && !log
             .receipts()
             .iter()
@@ -415,7 +436,7 @@ fn spends_without_intent(
     {
         return Ok(std::collections::BTreeMap::new());
     }
-    Ok(NonceStore::new(file).unrecorded(log, false)?)
+    Ok(store.unrecorded(log, false)?)
 }
 
 fn unfinished_intents(log: &AuditLog) -> Vec<serde_json::Value> {
@@ -479,12 +500,7 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
         Ok(log) => log,
         Err(e) => return report(json!({"ok": false, "error": e.to_string()}), EXIT_BROKEN),
     };
-    let Ok(unrecorded) = spends_without_intent(&config, &log) else {
-        return report(
-            json!({"ok":false,"error":"grant ledger unavailable"}),
-            EXIT_BROKEN,
-        );
-    };
+
     let unfinished = unfinished_intents(&log);
     let Ok(ownership) = config.ownership_file().load() else {
         return report(
@@ -506,6 +522,21 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
     };
     let pending_vms = pending(ugos_guard::ResourceKind::Vm);
     let pending_projects = pending(ugos_guard::ResourceKind::ComposeProject);
+    let Ok(unrecorded) = spends_without_intent(&config, &log) else {
+        return report(
+            json!({
+                "ok": false,
+                "error": "grant ledger unavailable",
+                "receipts": receipts.len(),
+                "head": receipts.last().map(|r| &r.hash),
+                "unfinished": unfinished,
+                "pending_vms": pending_vms,
+                "pending_projects": pending_projects,
+                "spends_without_intent": null,
+            }),
+            EXIT_BROKEN,
+        );
+    };
     let code = if unrecorded.is_empty()
         && unfinished.is_empty()
         && pending_vms.is_empty()
@@ -633,6 +664,73 @@ mod tests {
         assert_eq!(Revocations::load(&list).unwrap(), current);
         fs::remove_file(dir.file(GRANT_NONCE_FILE).unwrap()).unwrap();
         assert!(provision_grants(&cfg, None).is_err());
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn disabled_grants_still_require_both_files_after_first_use() {
+        let state = temp_state("audit-rollback");
+        let cfg = config(&state);
+        let path = state.join("disabled.json");
+        fs::write(&path, config_json(&state).to_string()).unwrap();
+        let verify = || verify_audit(Some(&path));
+        let store = NonceStore::new(state.join(GRANT_NONCE_FILE));
+        let marker = store.marker_path();
+        let audit = fs::read(cfg.audit_path()).unwrap();
+
+        assert_eq!(verify(), ExitCode::SUCCESS);
+        assert!(!marker.exists() && !store.path().exists());
+        store.initialize().unwrap();
+        assert_eq!(verify(), ExitCode::SUCCESS);
+
+        store.spend("nonce", "r-1", 600, 1).unwrap();
+        assert_eq!(verify(), ExitCode::from(EXIT_UNFINISHED));
+        let evidence = fs::read(&marker).unwrap();
+        fs::remove_file(store.path()).unwrap();
+        assert_eq!(verify(), ExitCode::from(EXIT_BROKEN));
+        assert!(!store.path().exists());
+        assert_eq!(fs::read(marker).unwrap(), evidence);
+        assert_eq!(fs::read(cfg.audit_path()).unwrap(), audit);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn interrupted_spend_survives_loss_of_both_nonce_files() {
+        let state = temp_state("audit-both");
+        let mut cfg = config(&state);
+        let path = state.join("disabled.json");
+        fs::write(&path, config_json(&state).to_string()).unwrap();
+        cfg.grants = Some(ugos_guard::grant::GrantConfig {
+            trusted_keys: vec![],
+            max_ttl_secs: 600,
+            clock_skew_secs: 30,
+            revocation_file: None,
+        });
+        provision_grants(&cfg, None).unwrap();
+        let store = NonceStore::new(state.join(GRANT_NONCE_FILE));
+        store.spend("nonce", "r-1", 600, 1).unwrap();
+        fs::remove_file(store.path()).unwrap();
+        fs::remove_file(store.marker_path()).unwrap();
+        let result = verify_audit(Some(&path));
+        let reset = provision_grants(&cfg, None);
+        assert_eq!(result, ExitCode::from(EXIT_BROKEN));
+        assert!(reset.is_err());
+        assert!(!store.path().exists() && !store.marker_path().exists());
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn disabled_grants_reject_an_intact_ledger_without_its_marker() {
+        let state = temp_state("audit-marker");
+        let cfg = config(&state);
+        let log = AuditLog::open(cfg.audit_path()).unwrap();
+        let store = NonceStore::new(state.join(GRANT_NONCE_FILE));
+        store.initialize().unwrap();
+        let ledger = fs::read(store.path()).unwrap();
+        fs::remove_file(store.marker_path()).unwrap();
+        assert!(spends_without_intent(&cfg, &log).is_err());
+        assert!(!store.marker_path().exists());
+        assert_eq!(fs::read(store.path()).unwrap(), ledger);
         fs::remove_dir_all(state).unwrap();
     }
 
