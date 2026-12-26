@@ -289,3 +289,6 @@ mod tests {
         assert_eq!(key_text(&key(KeyCode::CapsLock, KeyModifiers::NONE)), None);
     }
 }
+
+#[cfg(test)]
+mod offline;

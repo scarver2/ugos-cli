@@ -3,6 +3,8 @@
 pub mod access;
 mod certificate;
 mod clock;
+#[cfg(test)]
+mod docker_fixture;
 mod dockerlog;
 mod dockernet;
 mod dockershell;

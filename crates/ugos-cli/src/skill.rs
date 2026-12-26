@@ -535,3 +535,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod offline;
