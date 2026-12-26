@@ -63,6 +63,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: ${{ matrix.name != 'linux-x86_64' && 1 || 0 }}
       - run: rustup show
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
@@ -74,13 +75,51 @@ jobs:
         run: |
           cargo build --locked -p ugos-cli
           bash scripts/tests/certificate_rotation.sh
-      # Measured 2026-09-03: 31.5 % line coverage. The threshold sits just below
-      # that so it catches regressions; it claims no good coverage. The large
-      # uncovered block is ugos-mcp and everything that needs a real NAS
-      # connection.
-      - name: Coverage with a hard floor
+      - name: Test coverage gate offline
         if: matrix.name == 'linux-x86_64'
-        run: cargo llvm-cov --workspace --all-features --locked --fail-under-lines 31
+        run: python3 -B -m unittest discover -s scripts/tests -p test_coverage.py
+      # Keep nextest and TLS checks on the merge result. LCOV coordinates must
+      # instead match the PR head, even after unrelated changes on main.
+      - name: Select PR head for coverage
+        if: matrix.name == 'linux-x86_64' && github.event_name == 'pull_request'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git checkout --detach "$HEAD_SHA"
+      - name: Coverage with a hard floor
+        id: coverage
+        if: matrix.name == 'linux-x86_64'
+        run: |
+          cargo llvm-cov --workspace --all-features --locked --fail-under-lines 31 \
+            --json --summary-only --output-path "$RUNNER_TEMP/workspace.json"
+      - name: Report workspace and per-file line counts
+        if: always() && steps.coverage.outcome != 'skipped' && matrix.name == 'linux-x86_64'
+        run: |
+          set -euo pipefail
+          jq -er '.data[0] | (.files[] | [.filename, .summary.lines.covered, .summary.lines.count]),
+            (["TOTAL", .totals.lines.covered, .totals.lines.count]) | @tsv' \
+            "$RUNNER_TEMP/workspace.json" | tee "$RUNNER_TEMP/lines.tsv"
+          jq -er '.data[0].totals.lines | select(.count > 0) |
+            "Workspace lines: \(.covered)/\(.count) (\(.percent)%)"' \
+            "$RUNNER_TEMP/workspace.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Require 90% changed executable Rust lines
+        if: matrix.name == 'linux-x86_64' && github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          cargo llvm-cov report --workspace --lcov --no-default-ignore-filename-regex \
+            --output-path "$RUNNER_TEMP/changes.info"
+          python3 scripts/ci/changed_coverage.py "$RUNNER_TEMP/changes.info" "$BASE_SHA" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Save Linux coverage counts
+        if: always() && steps.coverage.outcome != 'skipped' && matrix.name == 'linux-x86_64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-linux-x86_64
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/workspace.json
+            ${{ runner.temp }}/lines.tsv
 
   msrv:
     name: MSRV
