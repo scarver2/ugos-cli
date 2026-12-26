@@ -365,3 +365,78 @@ pub fn finder_rows(f: &Finder) -> Vec<FieldRow> {
         field("Found from the web", flag(f.web_find)),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{from_value, json};
+
+    fn value<'a>(rows: &'a [FieldRow], key: &str) -> Option<&'a str> {
+        rows.iter()
+            .find(|r| r.field == key)
+            .map(|r| r.value.as_str())
+    }
+
+    #[test]
+    fn optional_startup_and_custom_fan_curves() -> serde_json::Result<()> {
+        let buzzer = from_value(json!({"system_startup": 0, "fan_fault": 1}))?;
+        let rows = buzzer_rows(&buzzer);
+        assert_eq!(value(&rows, "NAS starts"), Some("no"));
+        assert_eq!(value(&rows, "Fan fails"), Some("yes"));
+        assert_eq!(value(&buzzer_rows(&Buzzer::default()), "NAS starts"), None);
+        let fan = from_value(json!({"mode": 4, "sys_fan_table": [[35, 25], [70, 100]]}))?;
+        let rows = fan_rows(&fan);
+        assert_eq!(value(&rows, "Mode"), Some("custom curve"));
+        assert_eq!(value(&rows, "Device fan curve"), Some("35°C:25% 70°C:100%"));
+        assert_eq!(value(&rows, "CPU fan curve"), Some(""));
+        Ok(())
+    }
+
+    #[test]
+    fn power_schedule_skips_invalid_days_and_numbers_entries() -> serde_json::Result<()> {
+        let power = from_value(json!({
+            "hard_drive_flag": true, "hard_drive_time": 2, "hard_drive_unit": "H",
+            "enable_scheduled_power": true, "time_switches": [
+                {"frequency": [0, 1, 7, 8], "time": "07:15", "action": "open"},
+                {"frequency": [5], "time": "23:00", "action": "close"}
+            ]
+        }))?;
+        let rows = power_rows(&power);
+        assert_eq!(value(&rows, "Disks sleep"), Some("after 2 h"));
+        assert_eq!(value(&rows, "USB disks sleep"), Some("never"));
+        assert_eq!(value(&rows, "  entry 1"), Some("Mon,Sun 07:15 power on"));
+        assert_eq!(value(&rows, "  entry 2"), Some("Fri 23:00 power off"));
+        Ok(())
+    }
+
+    #[test]
+    fn ups_wait_policy_and_missing_battery_info() -> serde_json::Result<()> {
+        let mut ups: Ups = from_value(json!({
+            "type": 2, "standby_time": 5, "ups_info": {"product_mode": "Lab", "battery_capacity": 82}
+        }))?;
+        let rows = ups_rows(&ups);
+        assert_eq!(value(&rows, "Kind"), Some("network UPS (NUT)"));
+        assert_eq!(value(&rows, "When"), Some("after 5 min"));
+        assert_eq!(value(&rows, "Battery"), Some("82"));
+        assert_eq!(value(&rows, "Model"), Some("Lab"));
+        ups.right_now = true;
+        assert_eq!(value(&ups_rows(&ups), "When"), Some("at once"));
+        let rows = ups_rows(&Ups::default());
+        assert_eq!(value(&rows, "Battery"), Some(""));
+        assert_eq!(value(&rows, "When"), Some("until the battery is low"));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_only_shows_a_positive_expiry() {
+        let mut terminal = Terminal::default();
+        assert_eq!(value(&terminal_rows(&terminal), "SSH closes at"), None);
+        terminal.ssh.ex_time_stamp = 3600;
+        terminal.ssh.ex_time_duration = 3;
+        terminal.ssh.encrypt_level = 3;
+        let rows = terminal_rows(&terminal);
+        assert_eq!(value(&rows, "SSH closes at"), Some("1970-01-01 01:00"));
+        assert_eq!(value(&rows, "SSH stays on"), Some("1 hour"));
+        assert_eq!(value(&rows, "SSH encryption"), Some("high"));
+    }
+}
