@@ -848,6 +848,9 @@ impl UgosClient {
 }
 
 #[cfg(test)]
+mod transport_tests;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod flow_tests {
     use super::UgosClient;
