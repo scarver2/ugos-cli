@@ -42,8 +42,9 @@ class Handler(BaseHTTPRequestHandler):
 
 with tempfile.TemporaryDirectory() as root:
     cert, key = Path(root) / "cert", Path(root) / "key"
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
-                    "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
+    # Match the other fixtures: macOS system Python's LibreSSL fails the EC handshake.
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-nodes", "-days", "1",
                     "-subj", "/CN=localhost", "-keyout", key, "-out", cert],
                    check=True, stderr=subprocess.PIPE)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
