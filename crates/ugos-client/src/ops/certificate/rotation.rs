@@ -221,3 +221,6 @@ async fn confirmed_web(client: &UgosClient, new: &Bundle) -> Result<CertificateI
             UgosError::Refused("the NAS did not confirm the renewed WebServer certificate".into())
         })
 }
+
+#[cfg(test)]
+mod offline;
