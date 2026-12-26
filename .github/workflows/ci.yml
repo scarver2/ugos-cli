@@ -78,17 +78,12 @@ jobs:
       - name: Test coverage gate offline
         if: matrix.name == 'linux-x86_64'
         run: python3 -B -m unittest discover -s scripts/tests -p test_coverage.py
-      # Keep nextest and TLS checks on the merge result. LCOV coordinates must
-      # instead match the PR head, even after unrelated changes on main.
-      - name: Select PR head for coverage
-        if: matrix.name == 'linux-x86_64' && github.event_name == 'pull_request'
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: git checkout --detach "$HEAD_SHA"
+      # Keep the workspace floor on the same merge result as nextest.
       - name: Coverage with a hard floor
         id: coverage
         if: matrix.name == 'linux-x86_64'
         run: |
+          echo "Workspace coverage commit: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
           cargo llvm-cov --workspace --all-features --locked --fail-under-lines 31 \
             --json --summary-only --output-path "$RUNNER_TEMP/workspace.json"
       - name: Report workspace and per-file line counts
@@ -105,10 +100,15 @@ jobs:
         if: matrix.name == 'linux-x86_64' && github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          cargo llvm-cov report --workspace --lcov --no-default-ignore-filename-regex \
-            --output-path "$RUNNER_TEMP/changes.info"
+          # PR line numbers must come from a fresh run in the head tree.
+          git worktree add --detach "$RUNNER_TEMP/pr-head" "$HEAD_SHA"
+          cd "$RUNNER_TEMP/pr-head"
+          echo "Changed-line coverage commit: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          cargo llvm-cov --workspace --all-features --locked --lcov \
+            --no-default-ignore-filename-regex --output-path "$RUNNER_TEMP/changes.info"
           python3 scripts/ci/changed_coverage.py "$RUNNER_TEMP/changes.info" "$BASE_SHA" \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Save Linux coverage counts
