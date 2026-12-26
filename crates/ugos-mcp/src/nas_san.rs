@@ -5,7 +5,8 @@
 //! first. CHAP passwords are parameters here: gate or switch off the tools if
 //! a model should not handle them.
 
-#[cfg(test)]
+// The fixture selects on both a socket and piped stdin; Windows only supports sockets.
+#[cfg(all(test, unix))]
 mod tests;
 
 use rmcp::schemars;
