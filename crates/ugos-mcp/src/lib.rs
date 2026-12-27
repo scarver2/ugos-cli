@@ -28,6 +28,8 @@ mod nas_docker;
 mod nas_doctor;
 mod nas_files;
 mod nas_hw;
+#[cfg(test)]
+mod nas_hw_https;
 mod nas_logs;
 mod nas_net;
 mod nas_policy;
