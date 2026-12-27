@@ -735,7 +735,7 @@ mod tests {
         store.initialize().unwrap();
         let ledger = fs::read(store.path()).unwrap();
         fs::remove_file(store.marker_path()).unwrap();
-        assert!(spends_without_intent(&cfg, &log).is_err());
+        assert!(spends_without_intent(&cfg, &log, &store).is_err());
         assert!(!store.marker_path().exists());
         assert_eq!(fs::read(store.path()).unwrap(), ledger);
         fs::remove_dir_all(state).unwrap();
