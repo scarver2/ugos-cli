@@ -103,12 +103,24 @@ use a clean main checkout and stop after the workspace command.
 python3 -B -m unittest discover -s scripts/tests -p test_coverage.py
 cargo llvm-cov --workspace --all-features --locked --fail-under-lines 31 \
   --json --summary-only --output-path workspace.json
-git worktree add --detach ../pr-head "${HEAD_SHA:?}"
-cd ../pr-head
-cargo llvm-cov --workspace --all-features --locked --lcov --no-default-ignore-filename-regex \
-  --output-path changes.info
-python3 scripts/ci/changed_coverage.py changes.info "${BASE_SHA:?}"
+(
+  set -eu
+  checker="$PWD/scripts/ci/changed_coverage.py"
+  scratch="$(mktemp -d)"
+  trap 'git worktree remove --force "$scratch/head"; rm -f "$scratch/changes.info"; rmdir "$scratch"' EXIT
+  git worktree add --detach "$scratch/head" "${HEAD_SHA:?}"
+  test "$(git -C "$scratch/head" rev-parse HEAD)" = "$HEAD_SHA"
+  (
+    cd "$scratch/head"
+    cargo llvm-cov --workspace --all-features --locked --lcov --no-default-ignore-filename-regex \
+      --output-path "$scratch/changes.info"
+    python3 "$checker" "$scratch/changes.info" "${BASE_SHA:?}"
+  )
+)
 ```
+
+A manual workflow run measures the workspace floor. Use the matching PR run
+for the changed-line verdict and verify the reported PR-head commit.
 
 CI saves `workspace.json` and `lines.tsv` (path, covered, total; final row
 `TOTAL`) in `coverage-linux-x86_64`. Compare two clean runs at the same main

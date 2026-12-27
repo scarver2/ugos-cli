@@ -1,4 +1,5 @@
 """Offline coverage gate tests against disposable Git history."""
+import os
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,16 @@ class Coverage(unittest.TestCase):
         self.source.write_text(self.source.read_text() + '// note\n')
         self.commit()
         self.record('old.rs', {1: 0})
+        self.check(0, '0/0')
+
+    @unittest.skipUnless(os.name == 'posix', 'requires byte-oriented filesystem names')
+    def test_ignores_non_unicode_non_rust_path(self):
+        raw_path = os.fsencode(self.root) + b'/fixture-\xff.txt'
+        with open(raw_path, 'wb') as fixture:
+            fixture.write(b'fixture\n')
+        self.git('add', '--', raw_path)
+        self.git('commit', '-qm', 'add non-Rust fixture')
+        self.record('old.rs', {1: 1})
         self.check(0, '0/0')
 
     def test_new_file_on_diverged_branch(self):

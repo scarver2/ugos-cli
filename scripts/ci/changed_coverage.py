@@ -45,7 +45,7 @@ def load_report(report):
 
 
 def git(*args):
-    return subprocess.check_output(['git', '--literal-pathspecs', *args]).decode()
+    return subprocess.check_output(['git', '--literal-pathspecs', *args]).decode(errors='surrogateescape')
 
 
 def changes(base):
