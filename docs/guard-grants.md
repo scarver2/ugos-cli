@@ -193,8 +193,8 @@ back up the state. Prepare the configuration and initial cumulative revocation
 list. Run `ugos-guard --config <config> init-grants` once before serving.
 This also applies to existing pre-grant state. The command keeps ownership
 and receipts intact. It creates `provisioned-grant-nonces.json` (an empty
-presence record) before the marker and ledger. It never overwrites these
-files. Preserve all three.
+presence record) before the marker and ledger. It refuses an existing path
+for any of the three before creating a file. Preserve all three.
 
 For an existing grant installation, stop admission and back up the complete
 state. Before resuming, even with grants disabled, run
@@ -226,10 +226,11 @@ Exit 3 indicates reconciliation work. Keep the report with the incident.
   the `grants` configuration section. Recheck the same audit head and
   receipt count before resuming. The guard now refuses grants and retains
   request-ID replay history. Preserve the ledger, marker and revocations.
-  Audit verification still checks the ledger and first-use marker together.
-  With the provisioning record, losing either or both files is a broken
-  state even before the first intent. The failed report retains verified
-  chain and ownership evidence; null `spends_without_intent` means unknown.
+  Audit verification checks the ledger, first-use marker and provisioning
+  record together. Losing any of them breaks verification for provisioned
+  state. The failed report retains verified chain and ownership evidence
+  and reports pending spends read-only when the ledger survives. A null
+  `spends_without_intent` means the ledger could not be read.
   Earlier binaries cannot verify grant-bearing receipts, including refusals.
   A binary downgrade requires a backported grant-aware audit reader. Never
   truncate the chain or restore a stale copy to make a downgrade work.

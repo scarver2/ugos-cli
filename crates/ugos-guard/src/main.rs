@@ -418,9 +418,9 @@ async fn serve_with<B: Backend>(
 fn spends_without_intent(
     config: &GuardConfig,
     log: &AuditLog,
+    store: &NonceStore,
 ) -> Result<std::collections::BTreeMap<String, String>, StateError> {
-    let store = NonceStore::new(open_state(config)?.file(GRANT_NONCE_FILE)?);
-    // Only a never-provisioned guard may have neither file. A dangling
+    // Only a never-provisioned guard may have no grant files. A dangling
     // symlink or inaccessible path is evidence of damage, not absence.
     let absent = |path: &Path| {
         fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -522,7 +522,14 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
     };
     let pending_vms = pending(ugos_guard::ResourceKind::Vm);
     let pending_projects = pending(ugos_guard::ResourceKind::ComposeProject);
-    let Ok(unrecorded) = spends_without_intent(&config, &log) else {
+    let store = open_state(&config)
+        .and_then(|dir| dir.file(GRANT_NONCE_FILE))
+        .map(NonceStore::new)
+        .ok();
+    let unrecorded = store
+        .as_ref()
+        .and_then(|store| spends_without_intent(&config, &log, store).ok());
+    let Some(unrecorded) = unrecorded else {
         return report(
             json!({
                 "ok": false,
@@ -532,7 +539,7 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
                 "unfinished": unfinished,
                 "pending_vms": pending_vms,
                 "pending_projects": pending_projects,
-                "spends_without_intent": null,
+                "spends_without_intent": store.and_then(|store| store.inspect_unrecorded(&log).ok()),
             }),
             EXIT_BROKEN,
         );

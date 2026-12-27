@@ -9,6 +9,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -98,12 +99,27 @@ fn migrate_legacy_spend_before_resuming_admission() {
     store.spend("nonce", "pending", 600, 1).unwrap();
     fs::remove_file(store.provisioning_path()).unwrap();
     let before = fs::read(store.path()).unwrap();
+    assert!(store.is_spent("nonce").is_err());
+    assert!(store.initialize().is_err());
+    assert!(!store.provisioning_path().exists());
+    let (code, report) = verify(&s);
+    assert_eq!(code, 1);
+    assert_eq!(report["spends_without_intent"], json!({"nonce": "pending"}));
     assert!(command("migrate-grants").status.success());
     assert!(command("migrate-grants").status.success());
     assert_eq!(fs::read(store.path()).unwrap(), before);
-    assert!(store.provisioning_path().is_file());
-    fs::remove_file(store.path()).unwrap();
+    assert!(store.is_spent("nonce").unwrap());
+    let mode = fs::metadata(store.provisioning_path())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
     fs::remove_file(store.marker_path()).unwrap();
+    let (code, report) = verify(&s);
+    assert_eq!(code, 1);
+    assert_eq!(report["spends_without_intent"], json!({"nonce": "pending"}));
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+    fs::remove_file(store.path()).unwrap();
     assert!(!command("migrate-grants").status.success());
     assert!(store.initialize().is_err());
     let out = command("verify-audit");
@@ -115,6 +131,25 @@ fn migrate_legacy_spend_before_resuming_admission() {
     for field in ["unfinished", "pending_vms", "pending_projects"] {
         assert_eq!(report[field], json!([]));
     }
+}
+
+#[test]
+fn refusal_to_initialize_an_orphaned_ledger_preserves_all_paths() {
+    let s = setup("orphan-ledger");
+    let store = ugos_guard::grant::NonceStore::new(
+        s.dir
+            .join("state")
+            .join(ugos_guard::config::GRANT_NONCE_FILE),
+    );
+    store.initialize().unwrap();
+    fs::remove_file(store.marker_path()).unwrap();
+    fs::remove_file(store.provisioning_path()).unwrap();
+    let before = fs::read(store.path()).unwrap();
+
+    assert!(store.initialize().is_err());
+    assert!(!store.marker_path().exists());
+    assert!(!store.provisioning_path().exists());
+    assert_eq!(fs::read(store.path()).unwrap(), before);
 }
 
 fn ask(setup: &Setup, identity: &str, request: &Value) -> Value {
