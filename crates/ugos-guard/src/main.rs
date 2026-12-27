@@ -455,6 +455,30 @@ fn unfinished_intents(log: &AuditLog) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn pending_reservations(
+    ownership: &ugos_guard::ownership::Ownership,
+    receipts: &[ugos_guard::audit::Receipt],
+    kind: ugos_guard::ResourceKind,
+) -> Vec<serde_json::Value> {
+    ownership
+        .managed
+        .values()
+        .filter(|m| m.resource.kind == kind && m.backend_id.is_none())
+        .map(|m| {
+            let has_intent = receipts.iter().any(|r| {
+                r.entry.phase == ugos_guard::audit::Phase::Intent
+                    && r.entry.request_id == m.created_by_request.as_str()
+                    && r.entry.resource == m.resource.to_string()
+            });
+            json!({
+                "resource": m.resource,
+                "request_id": m.created_by_request,
+                "has_intent": has_intent,
+            })
+        })
+        .collect()
+}
+
 /// Check the receipt chain and report unfinished intents, as JSON.
 fn verify_audit(config: Option<&Path>) -> ExitCode {
     let report = |value: serde_json::Value, code: u8| {
@@ -508,20 +532,9 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
             EXIT_BROKEN,
         );
     };
-    let pending = |kind| {
-        ownership.managed.values()
-        .filter(|m| m.resource.kind == kind && m.backend_id.is_none())
-        .map(|m| {
-            let has_intent = receipts.iter().any(|r| {
-                r.entry.phase == ugos_guard::audit::Phase::Intent
-                    && r.entry.request_id == m.created_by_request.as_str()
-                    && r.entry.resource == m.resource.to_string()
-            });
-            json!({"resource": m.resource, "request_id": m.created_by_request, "has_intent": has_intent})
-        }).collect::<Vec<_>>()
-    };
-    let pending_vms = pending(ugos_guard::ResourceKind::Vm);
-    let pending_projects = pending(ugos_guard::ResourceKind::ComposeProject);
+    let pending_vms = pending_reservations(&ownership, &receipts, ugos_guard::ResourceKind::Vm);
+    let pending_projects =
+        pending_reservations(&ownership, &receipts, ugos_guard::ResourceKind::ComposeProject);
     let store = open_state(&config)
         .and_then(|dir| dir.file(GRANT_NONCE_FILE))
         .map(NonceStore::new)
