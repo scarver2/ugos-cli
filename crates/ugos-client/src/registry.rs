@@ -829,3 +829,6 @@ mod tests {
         assert_eq!(tar_padding(1025).len(), 511);
     }
 }
+
+#[cfg(test)]
+mod behavior;

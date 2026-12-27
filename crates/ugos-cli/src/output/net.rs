@@ -350,3 +350,86 @@ impl From<&WifiNetwork> for WifiRow {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{from_value, json};
+
+    fn value<'a>(rows: &'a [FieldRow], key: &str) -> Option<&'a str> {
+        rows.iter()
+            .find(|r| r.field == key)
+            .map(|r| r.value.as_str())
+    }
+
+    #[test]
+    fn bond_summary_and_member_details() -> serde_json::Result<()> {
+        let iface: Iface = from_value(json!({
+            "type": 1, "connection": 1, "speed": 10000, "bond_mode": "802.3ad",
+            "mtu": 9000, "mtu_manual": 1, "ipv4": {"protocol": "static", "ipaddr": "192.0.2.8"},
+            "slaves": [{"interface": "eth0", "label": "A", "speed": 100, "connection": 1},
+                      {"interface": "eth1", "label": "B"}]
+        }))?;
+        let row = IfaceRow::from(&iface);
+        assert_eq!(row.kind, "bond");
+        assert_eq!(row.ipv4, "192.0.2.8 (static)");
+        assert_eq!(row.speed, "10 Gbit/s");
+        let rows = iface_rows(&iface);
+        assert_eq!(value(&rows, "MTU"), Some("9000 (set by hand)"));
+        assert_eq!(value(&rows, "Bond mode"), Some("802.3ad"));
+        assert_eq!(value(&rows, "  port eth0"), Some("A (up, 100 Mbit/s)"));
+        assert_eq!(value(&rows, "  port eth1"), Some("B (down, -)"));
+        assert_eq!(PortRow::from(&iface.slaves[1]).link, "down");
+        Ok(())
+    }
+
+    #[test]
+    fn unaddressed_interface_keeps_protocol_and_unknown_type() -> serde_json::Result<()> {
+        let iface: Iface = from_value(json!({"type": 91, "ipv4": {"protocol": "dhcp"}}))?;
+        let row = IfaceRow::from(&iface);
+        assert_eq!(row.kind, "type 91");
+        assert_eq!(row.ipv4, "dhcp");
+        assert_eq!(row.speed, "-");
+        assert_eq!(value(&iface_rows(&iface), "Bond mode"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn gateways_keep_priority_and_blank_proxies_are_skipped() -> serde_json::Result<()> {
+        let settings = from_value(json!({"proxy": {"enable": 1, "list": [
+            {"protocol": "http", "host": "proxy.invalid", "port": 8080}, {"protocol": "ftp"}
+        ]}}))?;
+        let gateways: Gateways = from_value(json!({"ipv4": [
+            {"label": "A", "gateway": "192.0.2.1"}, {"label": "B", "gateway": "192.0.2.2"}
+        ]}))?;
+        let rows = general_rows(&settings, &gateways, &Ipv6Nominee::default());
+        assert_eq!(
+            value(&rows, "IPv4 gateways"),
+            Some("192.0.2.1 via A, 192.0.2.2 via B")
+        );
+        assert_eq!(GatewayRow::from((1, &gateways.ipv4[1])).order, "2");
+        assert_eq!(value(&rows, "IPv6 interface"), Some("none"));
+        assert_eq!(value(&rows, "  http proxy"), Some("proxy.invalid:8080"));
+        assert_eq!(value(&rows, "  ftp proxy"), None);
+        assert_eq!(value(&rows, "Proxy login"), Some("none"));
+        Ok(())
+    }
+
+    #[test]
+    fn service_rules_and_saved_open_networks() -> serde_json::Result<()> {
+        let mut rule: FlowRule = from_value(
+            json!({"type": "sys", "internal_Servers": ["web", "files"], "min_rate": 10, "max_rate": 50}),
+        )?;
+        let row = FlowRow::from((0, &rule));
+        assert_eq!(row.position, "1");
+        assert_eq!(row.what, "web, files");
+        assert_eq!(row.rate, "10..50");
+        rule.internal_servers = None;
+        assert_eq!(FlowRow::from((0, &rule)).what, "");
+        let wifi: WifiNetwork = from_value(json!({"encryption_key": "off", "save_net": 1}))?;
+        let row = WifiRow::from(&wifi);
+        assert_eq!(row.security, "open");
+        assert_eq!(row.saved, "yes");
+        Ok(())
+    }
+}
