@@ -533,8 +533,11 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
         );
     };
     let pending_vms = pending_reservations(&ownership, &receipts, ugos_guard::ResourceKind::Vm);
-    let pending_projects =
-        pending_reservations(&ownership, &receipts, ugos_guard::ResourceKind::ComposeProject);
+    let pending_projects = pending_reservations(
+        &ownership,
+        &receipts,
+        ugos_guard::ResourceKind::ComposeProject,
+    );
     let store = open_state(&config)
         .and_then(|dir| dir.file(GRANT_NONCE_FILE))
         .map(NonceStore::new)
