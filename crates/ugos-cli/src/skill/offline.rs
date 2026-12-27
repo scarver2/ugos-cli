@@ -93,8 +93,12 @@ fn isolated_skill_lifecycle() -> Result<()> {
     if std::env::var_os(CHILD).is_none() {
         let root = std::env::temp_dir().join(format!("ugos-skill-{}", process::id()));
         fs::create_dir(&root)?;
-        let result = process::Command::new(std::env::current_exe()?)
-            .env_clear()
+        let mut child = process::Command::new(std::env::current_exe()?);
+        let _ = child.env_clear();
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            let _ = child.env("LLVM_PROFILE_FILE", std::path::absolute(profile)?);
+        }
+        let result = child
             .env(CHILD, "1")
             .env("HOME", root.join("home"))
             .env("XDG_CONFIG_HOME", root.join("home/config"))

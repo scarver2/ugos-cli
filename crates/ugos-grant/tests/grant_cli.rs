@@ -15,8 +15,13 @@ impl Home {
     }
 
     fn run(&self, args: &[&str], code: i32) -> String {
-        let output = Command::new(env!("CARGO_BIN_EXE_ugos-grant"))
-            .env_clear()
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ugos-grant"));
+        let _ = child.env_clear();
+        // Resolve before changing cwd so coverage never writes into the fixture.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            let _ = child.env("LLVM_PROFILE_FILE", std::path::absolute(profile).unwrap());
+        }
+        let output = child
             .env("HOME", &self.0)
             .current_dir(&self.0)
             .stdin(Stdio::null())
