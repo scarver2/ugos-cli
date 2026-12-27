@@ -109,7 +109,14 @@ jobs:
           echo "Changed-line coverage commit: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
           cargo llvm-cov --workspace --all-features --locked --lcov \
             --no-default-ignore-filename-regex --output-path "$RUNNER_TEMP/changes.info"
-          python3 "$GITHUB_WORKSPACE/scripts/ci/changed_coverage.py" "$RUNNER_TEMP/changes.info" "$BASE_SHA" \
+          cargo llvm-cov report --workspace --all-features --locked --text \
+            --no-default-ignore-filename-regex --output-path "$RUNNER_TEMP/changes.txt"
+          checker="$GITHUB_WORKSPACE/scripts/ci/changed_coverage.py"
+          if git cat-file -e "$BASE_SHA:scripts/ci/changed_coverage.py" 2>/dev/null; then
+            checker="$RUNNER_TEMP/base-changed-coverage.py"
+            git show "$BASE_SHA:scripts/ci/changed_coverage.py" > "$checker"
+          fi
+          python3 "$checker" "$RUNNER_TEMP/changes.info" "$RUNNER_TEMP/changes.txt" "$BASE_SHA" \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Save Linux coverage counts
         if: always() && steps.coverage.outcome != 'skipped' && matrix.name == 'linux-x86_64'

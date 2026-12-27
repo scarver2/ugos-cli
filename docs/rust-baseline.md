@@ -107,14 +107,20 @@ cargo llvm-cov --workspace --all-features --locked --fail-under-lines 31 \
   set -eu
   checker="$PWD/scripts/ci/changed_coverage.py"
   scratch="$(mktemp -d)"
-  trap 'git worktree remove --force "$scratch/head"; rm -f "$scratch/changes.info"; rmdir "$scratch"' EXIT
+  trap 'git worktree remove --force "$scratch/head"; rm -f "$scratch/changes.info" "$scratch/changes.txt" "$scratch/checker.py"; rmdir "$scratch"' EXIT
+  if git cat-file -e "${BASE_SHA:?}:scripts/ci/changed_coverage.py" 2>/dev/null; then
+    checker="$scratch/checker.py"
+    git show "$BASE_SHA:scripts/ci/changed_coverage.py" > "$checker"
+  fi
   git worktree add --detach "$scratch/head" "${HEAD_SHA:?}"
   test "$(git -C "$scratch/head" rev-parse HEAD)" = "$HEAD_SHA"
   (
     cd "$scratch/head"
     cargo llvm-cov --workspace --all-features --locked --lcov --no-default-ignore-filename-regex \
       --output-path "$scratch/changes.info"
-    python3 "$checker" "$scratch/changes.info" "${BASE_SHA:?}"
+    cargo llvm-cov report --workspace --all-features --locked --text \
+      --no-default-ignore-filename-regex --output-path "$scratch/changes.txt"
+    python3 "$checker" "$scratch/changes.info" "$scratch/changes.txt" "${BASE_SHA:?}"
   )
 )
 ```
@@ -130,10 +136,12 @@ Require `100 * covered >= floor * total`, not a rounded display:
 
 The second run collects fresh PR-head profiles without default filename filters so
 changed Rust tests count too. The gate intersects new-side Git hunks since
-the merge base with LCOV DA lines, using rename detection. It lists misses,
-passes 9/10 and fails 8/10. No executable changes is N/A. Missing history,
-report or changed-file records fail closed: even an uninstrumented new
-Rust file needs investigation rather than an assumed pass.
+the merge base with LCOV DA lines, using rename detection. An LLVM text view
+from the same profiles verifies that omitted LCOV rows are truly non-executable.
+Both reports must agree for every changed line, and every changed source file
+must have a complete source view. CI uses the checker from the target commit
+once it exists there. The initial checker PR uses its reviewed merge checkout.
+The gate lists misses, passes 9/10 and fails 8/10. No executable changes is N/A.
 
 The [first full-history run](https://github.com/scarver2/ugos-cli/actions/runs/51349841882)
 flagged a generic API key in [historical TLS documentation](https://github.com/scarver2/ugos-cli/blob/246de018ed35ab9d347465f4929dab85ec5634cd/docs/api-tls.md#L47-L48).

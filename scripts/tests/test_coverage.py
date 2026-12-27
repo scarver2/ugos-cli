@@ -24,13 +24,14 @@ class Coverage(unittest.TestCase):
         self.commit()
         self.base = self.git('rev-parse', 'HEAD').decode().strip()
         self.report = self.root / 'coverage.info'
+        self.source_view = self.root / 'coverage.txt'
 
     def commit(self):
         self.git('add', '*.rs')
         self.git('commit', '-qm', 'fixture')
 
     def check(self, code, message):
-        run = subprocess.run([sys.executable, GATE, self.report, self.base], cwd=self.root,
+        run = subprocess.run([sys.executable, GATE, self.report, self.source_view, self.base], cwd=self.root,
                              capture_output=True, text=True)
         self.assertEqual(run.returncode, code, run.stderr + run.stdout)
         self.assertIn(message, run.stdout + run.stderr)
@@ -38,6 +39,17 @@ class Coverage(unittest.TestCase):
     def record(self, path, hits):
         rows = ''.join(f'DA:{line},{hit}\n' for line, hit in hits.items())
         self.report.write_text(f'SF:{path}\n{rows}LF:{len(hits)}\nLH:{sum(hits.values())}\nend_of_record\n')
+
+        self.record_source_view(path, hits)
+
+    def record_source_view(self, path, hits):
+        target = self.root / path
+        lines = target.read_text().splitlines() if target.exists() else []
+        rows = ''.join(
+            f'{number:5}|{str(hits.get(number, "")):>7}|{source}\n'
+            for number, source in enumerate(lines, start=1)
+        )
+        self.source_view.write_text(f'{target}:\n{rows}')
 
     def test_rename_and_boundary(self):
         new = self.source.rename(self.root / 'new name.rs')
@@ -61,6 +73,7 @@ class Coverage(unittest.TestCase):
     def test_overlapping_functions_share_a_physical_line(self):
         self.source.write_text('fn f() { let _ = || 1; }\n')
         self.commit()
+        self.record_source_view('old.rs', {1: 1})
         self.report.write_text('SF:old.rs\nDA:1,1\nLF:2\nLH:1\nend_of_record\n')
         self.check(0, '1/1')
 
@@ -73,6 +86,22 @@ class Coverage(unittest.TestCase):
         self.check(0, '1/1')
         self.report.write_text(report.replace('DA:1,1', 'DA:1,1,abc,extra'))
         self.check(2, 'Coverage unavailable')
+
+    def test_rejects_lcov_omission_despite_a_valid_looking_record(self):
+        self.source.write_text(self.source.read_text() + 'fn added() {}\n')
+        self.commit()
+        self.record('old.rs', {1: 1, 31: 0})
+        report = self.report.read_text()
+        self.report.write_text(report.replace('DA:31,0\n', ''))
+        self.check(2, 'LCOV disagrees with LLVM source view: old.rs:31')
+
+    def test_rejects_truncated_llvm_source_view(self):
+        self.source.write_text(self.source.read_text() + '// added\n')
+        self.commit()
+        self.record('old.rs', {1: 1})
+        lines = self.source_view.read_text().splitlines(keepends=True)
+        self.source_view.write_text(''.join(lines[:-1]))
+        self.check(2, 'incomplete LLVM source view: old.rs')
 
     def test_missing_arguments(self):
         run = subprocess.run([sys.executable, GATE], cwd=self.root, capture_output=True, text=True)

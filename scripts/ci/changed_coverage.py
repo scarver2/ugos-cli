@@ -44,6 +44,38 @@ def load_report(report):
     return files
 
 
+def load_source_view(report, paths):
+    files = {}
+    current = None
+    row_pattern = re.compile(r'^\s*(\d+)\|([^|]*)\|')
+    with report.open(encoding='utf-8', errors='surrogateescape') as stream:
+        for row in stream:
+            if match := row_pattern.match(row):
+                if current is None:
+                    continue
+                number = int(match[1])
+                count = match[2].strip()
+                lines = files[current]
+                if number != len(lines) + 1 or (
+                    count and not re.fullmatch(r'\d+(?:\.\d+)?[kKMGTPE]?', count)
+                ):
+                    raise ValueError(f'invalid LLVM source-view row: {current}:{number}')
+                lines[number] = count != '0' if count else None
+            elif row.rstrip('\n').endswith(':'):
+                name = os.path.relpath(os.path.realpath(row.rstrip('\n')[:-1]))
+                current = name if name in paths else None
+                if current is not None:
+                    if current in files:
+                        raise ValueError(f'duplicate LLVM source-view record: {current}')
+                    files[current] = {}
+    for path in paths:
+        source = Path(path).read_bytes()
+        length = source.count(b'\n') + int(bool(source) and not source.endswith(b'\n'))
+        if path not in files or len(files[path]) != length:
+            raise ValueError(f'missing or incomplete LLVM source view: {path}')
+    return files
+
+
 def git(*args):
     return subprocess.check_output(['git', '--literal-pathspecs', *args]).decode(errors='surrogateescape')
 
@@ -70,17 +102,23 @@ def changes(base):
                 yield path, range(int(start), int(start) + int(size or 1))
 
 
-def check(report, base):
+def check(report, source_view, base):
     files = load_report(report)
+    changed = list(changes(base))
+    paths = {path for path, _ in changed}
+    for path in sorted(paths - files.keys()):
+        raise ValueError(f'missing LCOV record: {path}')
+    source_lines = load_source_view(source_view, paths)
     total = 0
     missed = []
-    for path, added in changes(base):
-        if path not in files:
-            raise ValueError(f'missing LCOV record: {path}')
+    for path, added in changed:
         for number in added:
-            if number in files[path]:
+            coverage = source_lines[path][number]
+            if coverage != files[path].get(number):
+                raise ValueError(f'LCOV disagrees with LLVM source view: {path}:{number}')
+            if coverage is not None:
                 total += 1
-                if not files[path][number]:
+                if not coverage:
                     missed.append(f'{path}:{number}')
     covered = total - len(missed)
     percent = f'{100 * covered / total:.2f}%' if total else 'not applicable'
@@ -92,9 +130,9 @@ def check(report, base):
 
 if __name__ == '__main__':
     try:
-        if len(sys.argv) != 3:
-            raise ValueError('usage: changed_coverage.py REPORT BASE_SHA')
-        sys.exit(check(Path(sys.argv[1]), sys.argv[2]))
+        if len(sys.argv) != 4:
+            raise ValueError('usage: changed_coverage.py LCOV LLVM_TEXT BASE_SHA')
+        sys.exit(check(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f'Coverage unavailable: {error}', file=sys.stderr)
         sys.exit(2)
