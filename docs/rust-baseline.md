@@ -118,7 +118,7 @@ cargo llvm-cov --workspace --all-features --locked --fail-under-lines 31 \
     cd "$scratch/head"
     cargo llvm-cov --workspace --all-features --locked --lcov --no-default-ignore-filename-regex \
       --output-path "$scratch/changes.info"
-    cargo llvm-cov report --locked --text \
+    cargo llvm-cov report --locked --text --color never \
       --no-default-ignore-filename-regex --output-path "$scratch/changes.txt"
     python3 "$checker" "$scratch/changes.info" "$scratch/changes.txt" "${BASE_SHA:?}"
   )
