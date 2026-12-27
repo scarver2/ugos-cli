@@ -462,3 +462,9 @@ pub async fn import_running(client: &UgosClient) -> Result<bool> {
         .and_then(Value::as_bool)
         .unwrap_or(false))
 }
+
+#[cfg(test)]
+pub(super) mod mock;
+
+#[cfg(test)]
+mod tests;

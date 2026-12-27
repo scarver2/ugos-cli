@@ -11,3 +11,6 @@ pub mod storage;
 pub mod syslog;
 pub mod system;
 pub mod users;
+
+#[cfg(test)]
+mod wire_tests;
