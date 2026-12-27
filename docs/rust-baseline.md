@@ -118,7 +118,7 @@ cargo llvm-cov --workspace --all-features --locked --fail-under-lines 31 \
     cd "$scratch/head"
     cargo llvm-cov --workspace --all-features --locked --lcov --no-default-ignore-filename-regex \
       --output-path "$scratch/changes.info"
-    cargo llvm-cov report --workspace --all-features --locked --text \
+    cargo llvm-cov report --locked --text \
       --no-default-ignore-filename-regex --output-path "$scratch/changes.txt"
     python3 "$checker" "$scratch/changes.info" "$scratch/changes.txt" "${BASE_SHA:?}"
   )
@@ -140,7 +140,10 @@ the merge base with LCOV DA lines, using rename detection. An LLVM text view
 from the same profiles verifies that omitted LCOV rows are truly non-executable.
 Both reports must agree for every changed line, and every changed source file
 must have a complete source view. CI uses the checker from the target commit
-once it exists there. The initial checker PR uses its reviewed merge checkout.
+once it exists there. The initial checker PR uses its reviewed merge checkout. Both reports are
+derived from the same profile and cross-check report completeness. The gate
+assumes reviewed build and test code, with independent review required for
+changes to the measurement or its policy.
 The gate lists misses, passes 9/10 and fails 8/10. No executable changes is N/A.
 
 The [first full-history run](https://github.com/scarver2/ugos-cli/actions/runs/51349841882)
