@@ -164,8 +164,7 @@ impl NonceStore {
         let _ = self.load_marked()?;
         let record = self.provisioning_path();
         match fs::symlink_metadata(&record) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => return Err(std::io::ErrorKind::InvalidData.into()),
+            Ok(_) => require_regular_file(&record)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 create_private_file(&record)?.sync_all()?;
             }
@@ -296,8 +295,20 @@ fn retain_unrecorded(pending: &mut BTreeMap<String, String>, log: &crate::audit:
 }
 
 fn require_regular_file(path: &Path) -> std::io::Result<()> {
-    if !fs::symlink_metadata(path)?.is_file() {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
         return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let uid = fs::metadata(dir)?.uid();
+        crate::state::check_owner_and_mode(path, &meta, uid)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
     }
     Ok(())
 }

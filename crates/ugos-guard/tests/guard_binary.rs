@@ -152,6 +152,28 @@ fn refusal_to_initialize_an_orphaned_ledger_preserves_all_paths() {
     assert_eq!(fs::read(store.path()).unwrap(), before);
 }
 
+#[test]
+fn writable_grant_sidecars_are_refused_without_hiding_pending_spends() {
+    let s = setup("grant-file-mode");
+    let store = ugos_guard::grant::NonceStore::new(
+        s.dir
+            .join("state")
+            .join(ugos_guard::config::GRANT_NONCE_FILE),
+    );
+    store.initialize().unwrap();
+    store.spend("nonce", "pending", 600, 1).unwrap();
+    for path in [store.provisioning_path(), store.marker_path()] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o620)).unwrap();
+        assert!(store.is_spent("nonce").is_err());
+        assert!(store.migrate().is_err());
+        let (code, report) = verify(&s);
+        assert_eq!(code, 1);
+        assert_eq!(report["spends_without_intent"], json!({"nonce": "pending"}));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(store.is_spent("nonce").unwrap());
+}
+
 fn ask(setup: &Setup, identity: &str, request: &Value) -> Value {
     let config = setup.config.to_str().unwrap();
     let out = run(

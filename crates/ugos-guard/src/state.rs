@@ -31,6 +31,22 @@ use crate::audit::AuditLog;
 use crate::id::CanonicalId;
 use crate::ownership::{Ownership, OwnershipFile};
 
+#[cfg(unix)]
+pub(crate) fn check_owner_and_mode(
+    path: &Path,
+    meta: &Metadata,
+    uid: u32,
+) -> Result<(), StateError> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.uid() != uid {
+        return Err(StateError::NotOwned(path.to_owned()));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(StateError::Writable(path.to_owned()));
+    }
+    Ok(())
+}
+
 /// The ownership record, inside the state directory.
 pub const OWNERSHIP_FILE: &str = "ownership.json";
 /// The audit log, inside the state directory.
@@ -218,14 +234,7 @@ impl StateDir {
 
     #[cfg(unix)]
     fn check_meta(&self, path: &Path, meta: &Metadata) -> Result<(), StateError> {
-        use std::os::unix::fs::MetadataExt;
-        if meta.uid() != self.uid {
-            return Err(StateError::NotOwned(path.to_owned()));
-        }
-        if meta.mode() & 0o022 != 0 {
-            return Err(StateError::Writable(path.to_owned()));
-        }
-        Ok(())
+        check_owner_and_mode(path, meta, self.uid)
     }
 
     #[cfg(not(unix))]
