@@ -195,6 +195,12 @@ This also applies to existing pre-grant state. The command keeps ownership
 and receipts intact. It creates `provisioned-grant-nonces.json` (an empty
 presence record) before the marker and ledger. It refuses an existing path
 for any of the three before creating a file. Preserve all three.
+If a first initialization is interrupted, keep admission stopped and restore
+and verify the complete pre-initialization backup before retrying. If no
+consistent backup exists, leave grants disabled, preserve the partial files
+and audit chain, and escalate for operator recovery. The partial state is
+unavailable for grant use, and the audit report cannot establish a complete
+history from it.
 
 For an existing grant installation, stop admission and back up the complete
 state. Before resuming, even with grants disabled, run
@@ -227,10 +233,11 @@ Exit 3 indicates reconciliation work. Keep the report with the incident.
   receipt count before resuming. The guard now refuses grants and retains
   request-ID replay history. Preserve the ledger, marker and revocations.
   Audit verification checks the ledger, first-use marker and provisioning
-  record together. Losing any of them breaks verification for provisioned
-  state. The failed report retains verified chain and ownership evidence
-  and reports pending spends read-only when the ledger survives. A null
-  `spends_without_intent` means the ledger could not be read.
+  record together. Partial loss breaks verification. If all independent
+  provisioning evidence is lost, the limitation above applies. The failed
+  report retains verified chain and ownership evidence. It reports pending
+  spends read-only only when the surviving ledger passes ownership and mode
+  checks and parses successfully. Otherwise `spends_without_intent` is null.
   Earlier binaries cannot verify grant-bearing receipts, including refusals.
   A binary downgrade requires a backported grant-aware audit reader. Never
   truncate the chain or restore a stale copy to make a downgrade work.
