@@ -249,10 +249,10 @@ fn mint(args: &MintArgs<'_>) -> Result<()> {
         bail!("the request already carries a grant; remove the `grant` field and try again");
     }
     let digest = grant::request_digest(&request).map_err(|r| anyhow::anyhow!("{r}"))?;
-    let approval = grant::approval_digest(&digest, &created_by_request);
     let canonical = grant::canonical_request(&request).map_err(|r| anyhow::anyhow!("{r}"))?;
     let public = pair.public_key().as_ref();
     let key_id = grant::key_id(public);
+    let approval = grant::approval_digest(&digest, &created_by_request, &principal, ttl, &key_id);
 
     let mut err = std::io::stderr().lock();
     writeln!(err, "This grant would allow exactly one request:")?;
@@ -414,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn mint_requires_a_file_and_confirmation_binds_the_generation() {
+    fn mint_requires_an_output_file() {
         assert!(
             Cli::try_parse_from([
                 "ugos-grant",
@@ -432,9 +432,24 @@ mod tests {
             ])
             .is_err()
         );
-        let first = grant::approval_digest("digest", &CanonicalId::parse("r-0").unwrap());
-        let second = grant::approval_digest("digest", &CanonicalId::parse("r-1").unwrap());
-        assert!(confirmation(Some(&first), &second, false).is_err());
+    }
+
+    #[test]
+    fn confirmation_requires_every_reviewed_input_to_match() {
+        let generation = CanonicalId::parse("r-0").unwrap();
+        let other = CanonicalId::parse("r-1").unwrap();
+        let owner = CanonicalId::parse("owner").unwrap();
+        let worker = CanonicalId::parse("worker").unwrap();
+        let first = grant::approval_digest("digest", &generation, &owner, 60, "key-a");
+        for changed in [
+            grant::approval_digest("edited", &generation, &owner, 60, "key-a"),
+            grant::approval_digest("digest", &other, &owner, 60, "key-a"),
+            grant::approval_digest("digest", &generation, &worker, 60, "key-a"),
+            grant::approval_digest("digest", &generation, &owner, 600, "key-a"),
+            grant::approval_digest("digest", &generation, &owner, 60, "key-b"),
+        ] {
+            assert!(confirmation(Some(&first), &changed, false).is_err());
+        }
     }
 
     #[test]

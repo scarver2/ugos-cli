@@ -44,7 +44,9 @@ controls can produce it, and the guard checks it independently.
 
    Review the principal, action, resource, creation ID, canonical request,
    lifetime and signing key. The approval digest covers the request digest
-   and creation ID. Confirm its first 12 characters at the prompt. For
+   and creation ID, canonical principal, lifetime in seconds and signing key
+   ID. Previously reviewed v1 digests must be reviewed again. The signed
+   grant format is unchanged. Confirm the first 12 characters at the prompt. For
    noninteractive use, pass the full reviewed approval digest to
    `--yes-i-reviewed`. The lifetime starts at confirmation.
 3. **Present.** The requester puts the grant into the request's `grant` field
@@ -190,8 +192,26 @@ On an initialized guard with no previous grants, stop request admission and
 back up the state. Prepare the configuration and initial cumulative revocation
 list. Run `ugos-guard --config <config> init-grants` once before serving.
 This also applies to existing pre-grant state. The command keeps ownership
-and receipts intact, creates the ledger and a separate first-use marker,
-and refuses to overwrite either. Never delete the marker to retry. If state
+and receipts intact. It creates `provisioned-grant-nonces.json` (an empty
+presence record) before the marker and ledger. It refuses an existing path
+for any of the three before creating a file. Preserve all three.
+If a first initialization is interrupted, keep admission stopped and restore
+and verify the complete pre-initialization backup before retrying. If no
+consistent backup exists, leave grants disabled, preserve the partial files
+and audit chain, and escalate for operator recovery. The partial state is
+unavailable for grant use, and the audit report cannot establish a complete
+history from it.
+
+For an existing grant installation, stop admission and back up the complete
+state. Before resuming, even with grants disabled, run
+`ugos-guard --config <config> migrate-grants` and then `verify-audit`.
+Migration takes the state lock, verifies the chain and ownership state,
+requires the existing marker and readable ledger, and records provisioning
+without rewriting any spends. It is safe to repeat. On failure keep admission
+stopped and recover from a consistent backup; never substitute `init-grants`.
+Loss of both nonce files before that upgrade without a
+use receipt, or loss of all independent evidence, cannot be distinguished
+from a fresh installation. Never run initialization after state loss. If state
 is lost or a prior experimental ledger has an incompatible schema, keep
 grants disabled pending operator recovery from a consistent backup. Never
 substitute an empty ledger. Old tokens without a creation ID are rejected.
@@ -212,6 +232,12 @@ Exit 3 indicates reconciliation work. Keep the report with the incident.
   the `grants` configuration section. Recheck the same audit head and
   receipt count before resuming. The guard now refuses grants and retains
   request-ID replay history. Preserve the ledger, marker and revocations.
+  Audit verification checks the ledger, first-use marker and provisioning
+  record together. Partial loss breaks verification. If all independent
+  provisioning evidence is lost, the limitation above applies. The failed
+  report retains verified chain and ownership evidence. It reports pending
+  spends read-only only when the surviving ledger passes ownership and mode
+  checks and parses successfully. Otherwise `spends_without_intent` is null.
   Earlier binaries cannot verify grant-bearing receipts, including refusals.
   A binary downgrade requires a backported grant-aware audit reader. Never
   truncate the chain or restore a stale copy to make a downgrade work.

@@ -86,6 +86,22 @@ impl NonceStore {
         &self.path
     }
 
+    /// Durable evidence of first use, independent of the ledger.
+    #[must_use]
+    pub fn marker_path(&self) -> PathBuf {
+        let mut marker = self.path.as_os_str().to_owned();
+        marker.push(".initialized");
+        PathBuf::from(marker)
+    }
+
+    /// Independent provisioning record retained across nonce-file loss.
+    #[must_use]
+    pub fn provisioning_path(&self) -> PathBuf {
+        let mut name = std::ffi::OsString::from("provisioned-");
+        name.push(self.path.file_name().unwrap_or_default());
+        self.path.with_file_name(name)
+    }
+
     /// Create an empty ledger exactly once, under the operator's state lock.
     ///
     /// # Errors
@@ -99,20 +115,22 @@ impl NonceStore {
     /// # Errors
     /// Fails if the file exists or cannot be written and synced.
     pub fn initialize_with(&self, revocations: Revocations) -> std::io::Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        let _ = opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            let _ = opts.mode(0o600);
+        let marker = self.marker_path();
+        let record = self.provisioning_path();
+        for path in [&record, &marker, &self.path] {
+            match fs::symlink_metadata(path) {
+                Ok(_) => return Err(std::io::ErrorKind::AlreadyExists.into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
-        // Keep a separate, durable first-use marker even for an interruption
-        // before the first intent. Losing the ledger must never look fresh.
-        let mut marker = self.path.as_os_str().to_owned();
-        marker.push(".initialized");
-        opts.open(marker)?.sync_all()?;
+        // The caller holds the state lock. Record provisioning before the
+        // first-use marker and ledger so an interrupted init cannot look fresh.
+        create_private_file(&record)?.sync_all()?;
         sync_parent(&self.path)?;
-        let mut file = opts.open(&self.path)?;
+        create_private_file(&marker)?.sync_all()?;
+        sync_parent(&self.path)?;
+        let mut file = create_private_file(&self.path)?;
         file.write_all(&serde_json::to_vec(&Spent {
             revocations,
             ..Spent::default()
@@ -122,12 +140,41 @@ impl NonceStore {
     }
 
     fn load(&self) -> std::io::Result<Spent> {
+        require_regular_file(&self.provisioning_path())?;
+        self.load_marked()
+    }
+
+    fn load_marked(&self) -> std::io::Result<Spent> {
+        require_regular_file(&self.marker_path())?;
+        self.read_ledger()
+    }
+
+    fn read_ledger(&self) -> std::io::Result<Spent> {
+        require_regular_file(&self.path)?;
         let text = fs::read_to_string(&self.path)?;
         serde_json::from_str(&text)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
+    /// Preserve evidence of an intact legacy store under the caller's state lock.
+    ///
+    /// # Errors
+    /// Refuses missing or unreadable state and never creates a nonce ledger.
+    pub fn migrate(&self) -> std::io::Result<()> {
+        let _ = self.load_marked()?;
+        let record = self.provisioning_path();
+        match fs::symlink_metadata(&record) {
+            Ok(_) => require_regular_file(&record)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                create_private_file(&record)?.sync_all()?;
+            }
+            Err(e) => return Err(e),
+        }
+        sync_parent(&record)
+    }
+
     fn save(&self, spent: &Spent) -> std::io::Result<()> {
+        require_regular_file(&self.provisioning_path())?;
         write_atomic(&self.path, &serde_json::to_vec_pretty(spent)?)
     }
 
@@ -166,20 +213,23 @@ impl NonceStore {
     ) -> std::io::Result<BTreeMap<String, String>> {
         let mut spent = self.load()?;
         let count = spent.pending.len();
-        if count > 0 {
-            for receipt in log.receipts() {
-                let entry = &receipt.entry;
-                if entry.phase == crate::audit::Phase::Intent
-                    && let Some(used) = entry.grant.as_ref().and_then(|g| g.used.as_ref())
-                    && spent.pending.get(&used.nonce) == Some(&entry.request_id)
-                {
-                    let _ = spent.pending.remove(&used.nonce);
-                }
-            }
-            if checkpoint && count != spent.pending.len() {
-                self.save(&spent)?;
-            }
+        retain_unrecorded(&mut spent.pending, log);
+        if checkpoint && count != spent.pending.len() {
+            self.save(&spent)?;
         }
+        Ok(spent.pending)
+    }
+
+    /// Read surviving ledger entries for a failed audit report.
+    ///
+    /// # Errors
+    /// Fails if the ledger itself is missing, damaged or unreadable.
+    pub fn inspect_unrecorded(
+        &self,
+        log: &crate::audit::AuditLog,
+    ) -> std::io::Result<BTreeMap<String, String>> {
+        let mut spent = self.read_ledger()?;
+        retain_unrecorded(&mut spent.pending, log);
         Ok(spent.pending)
     }
 
@@ -229,6 +279,51 @@ impl NonceStore {
     }
 }
 
+fn retain_unrecorded(pending: &mut BTreeMap<String, String>, log: &crate::audit::AuditLog) {
+    if pending.is_empty() {
+        return;
+    }
+    for receipt in log.receipts() {
+        let entry = &receipt.entry;
+        if entry.phase == crate::audit::Phase::Intent
+            && let Some(used) = entry.grant.as_ref().and_then(|g| g.used.as_ref())
+            && pending.get(&used.nonce) == Some(&entry.request_id)
+        {
+            let _ = pending.remove(&used.nonce);
+        }
+    }
+}
+
+fn require_regular_file(path: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let uid = fs::metadata(dir)?.uid();
+        crate::state::check_owner_and_mode(path, &meta, uid)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+    }
+    Ok(())
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    let _ = options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// Write `bytes` to a synced sibling file and rename it over `path`, so a
 /// crash leaves the old content or the new, never half of either.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -238,14 +333,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut suffix = [0_u8; 16];
     getrandom::fill(&mut suffix).map_err(|e| std::io::Error::other(e.to_string()))?;
     let tmp = path.with_file_name(format!(".ugos-{}.tmp", hex::encode(suffix)));
-    let mut options = fs::OpenOptions::new();
-    let _ = options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let _ = options.mode(0o600);
-    }
-    let mut file = options.open(&tmp)?;
+    let mut file = create_private_file(&tmp)?;
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
