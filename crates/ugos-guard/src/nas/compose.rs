@@ -40,7 +40,9 @@ use crate::principal::PrincipalId;
 use crate::refusal::{Refusal, RefusalCode};
 
 use self::render::Names;
-use self::spec::{MIN_HOST_PORT, PrincipalQuota, ProjectTemplate, Usage};
+use self::spec::{
+    DEFAULT_MAX_SERVICES, MAX_SERVICES, MIN_HOST_PORT, PrincipalQuota, ProjectTemplate, Usage,
+};
 
 /// Longest Compose project name the guard makes.
 pub const MAX_PROJECT_NAME_LEN: usize = 63;
@@ -67,6 +69,9 @@ pub struct ComposeConfig {
     /// The NAS folder project folders are made under. Absent means the
     /// Docker app's own shared folder, as UGOS reports it.
     pub project_root: Option<String>,
+    /// Most services one template may hold, 1 to [`MAX_SERVICES`]. Quotas
+    /// still count every service's CPU, memory, volumes and ports.
+    pub max_services: usize,
     /// The images templates may use, each pinned by digest.
     pub images: BTreeSet<String>,
     /// The approved templates, by id.
@@ -82,6 +87,7 @@ impl Default for ComposeConfig {
             enabled: false,
             project_prefix: DEFAULT_PREFIX.to_owned(),
             project_root: None,
+            max_services: DEFAULT_MAX_SERVICES,
             images: BTreeSet::new(),
             templates: BTreeMap::new(),
             quotas: BTreeMap::new(),
@@ -91,6 +97,10 @@ impl Default for ComposeConfig {
 
 fn default_prefix() -> String {
     DEFAULT_PREFIX.to_owned()
+}
+
+const fn default_max_services() -> usize {
+    DEFAULT_MAX_SERVICES
 }
 
 /// [`ComposeConfig`] as written in the file, before it is checked.
@@ -103,6 +113,8 @@ struct RawComposeConfig {
     project_prefix: String,
     #[serde(default)]
     project_root: Option<String>,
+    #[serde(default = "default_max_services")]
+    max_services: usize,
     #[serde(default)]
     images: BTreeSet<String>,
     #[serde(default)]
@@ -119,6 +131,7 @@ impl TryFrom<RawComposeConfig> for ComposeConfig {
             enabled: raw.enabled,
             project_prefix: raw.project_prefix,
             project_root: raw.project_root,
+            max_services: raw.max_services,
             images: raw.images,
             templates: raw.templates,
             quotas: raw.quotas,
@@ -176,8 +189,8 @@ impl ComposeConfig {
     /// # Errors
     ///
     /// Refuses with [`RefusalCode::ForbiddenParameter`] for the first rule
-    /// broken: a malformed prefix or project root, an image without a
-    /// digest, a template that breaks [`ProjectTemplate::validate`], a port
+    /// broken: a malformed prefix or project root, a service limit of zero or
+    /// above [`MAX_SERVICES`], an image without a digest, a template that breaks [`ProjectTemplate::validate`], a port
     /// range below [`MIN_HOST_PORT`] or backwards, or two principals whose
     /// port ranges overlap.
     pub fn validate(&self) -> Result<(), Refusal> {
@@ -188,12 +201,15 @@ impl ComposeConfig {
         if let Some(root) = &self.project_root {
             check_host_folder(root)?;
         }
+        if !(1..=MAX_SERVICES).contains(&self.max_services) {
+            return Err(forbid(format!("max_services must be 1 to {MAX_SERVICES}")));
+        }
         for image in &self.images {
             spec::check_image(image)?;
         }
         for (id, template) in &self.templates {
             template
-                .validate(&self.images)
+                .validate(&self.images, self.max_services)
                 .map_err(|r| forbid(format!("template {id}: {}", r.message)))?;
         }
         let quotas: Vec<_> = self.quotas.iter().collect();

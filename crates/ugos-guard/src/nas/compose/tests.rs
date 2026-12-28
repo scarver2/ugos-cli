@@ -817,6 +817,81 @@ fn requests_cannot_carry_compose_settings() {
     assert_eq!(ex.backend.api.mutations(), [] as [&str; 0]);
 }
 
+/// The test configuration plus a template `stack` of `n` small services.
+fn stack_json(n: usize, max_services: Option<u64>) -> Value {
+    let services: serde_json::Map<String, Value> = (0..n)
+        .map(|i| {
+            let spec = json!({"image": NGINX, "cpu_millis": 10, "memory_mib": 16});
+            (format!("s{i:02}"), spec)
+        })
+        .collect();
+    let mut v = config_json();
+    v["templates"]["stack"] = json!({"services": services});
+    if let Some(max) = max_services {
+        v["max_services"] = json!(max);
+    }
+    v
+}
+
+#[test]
+fn the_service_limit_is_configurable_and_bounded() {
+    // Left out, the limit stays what it always was.
+    assert_eq!(config().max_services, 16);
+    assert_eq!(ComposeConfig::default().max_services, 16);
+    assert!(load(stack_json(16, None)).is_ok());
+    let err = load(stack_json(17, None)).unwrap_err();
+    assert!(
+        err.contains("template stack") && err.contains("17"),
+        "{err}"
+    );
+
+    assert!(load(stack_json(33, Some(33))).is_ok());
+    assert!(load(stack_json(34, Some(33))).is_err());
+    assert!(load(stack_json(64, Some(64))).is_ok());
+    for bad in [json!(0), json!(65), json!(-1), json!("33"), json!(null)] {
+        let mut v = config_json();
+        v["max_services"] = bad.clone();
+        assert!(load(v).is_err(), "{bad}");
+    }
+
+    // A configuration built in code is held to the same limit.
+    let mut built = load(stack_json(33, Some(33))).unwrap();
+    built.max_services = 32;
+    assert!(built.validate().is_err());
+}
+
+#[test]
+fn a_33_service_project_runs_its_lifecycle_within_quota() {
+    // 33 services at 10 millis and 16 MiB each: 330 millis, 528 MiB.
+    let mut v = stack_json(33, Some(33));
+    v["quotas"]["worker-a"]["max_memory_mib"] = json!(1055);
+    let mut ex = executor_with(FakeNas::default(), load(v).unwrap(), AuditLog::in_memory());
+    let stack = json!({"action": "compose.create", "params": {"template": "stack"}});
+
+    let _ = result(send(&mut ex, "key-a", "r1", "p1", stack.clone()));
+    let written: Value = {
+        let contents = ex.backend.api.contents.lock().unwrap();
+        serde_json::from_str(contents.values().next().unwrap()).unwrap()
+    };
+    assert_eq!(written["services"].as_object().unwrap().len(), 33);
+    for (i, action) in ["start", "status", "restart", "stop"].iter().enumerate() {
+        let op = simple(&format!("compose.{action}"));
+        let _ = result(send(&mut ex, "key-a", &format!("op{i}"), "p1", op));
+    }
+
+    // The raised limit buys no resources: a second one is 1 MiB too much.
+    let before = ex.backend.api.mutations();
+    let out = send(&mut ex, "key-a", "r2", "p2", stack.clone());
+    assert_eq!(code(&out), Some(RefusalCode::QuotaExceeded));
+    // Nor does it open the project to another worker.
+    let foreign = send(&mut ex, "key-b", "r3", "p1", simple("compose.stop"));
+    assert_eq!(code(&foreign), Some(RefusalCode::ForeignResource));
+    assert_eq!(ex.backend.api.mutations(), before);
+
+    let _ = result(send(&mut ex, "key-a", "r4", "p1", simple("compose.remove")));
+    let _ = result(send(&mut ex, "key-a", "r5", "p2", stack));
+}
+
 #[test]
 fn quotas_are_enforced_per_principal() {
     let mut v = config_json();

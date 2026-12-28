@@ -71,6 +71,7 @@ gets new, empty volumes and never mounts what an earlier project left.
   "enabled": true,
   "project_prefix": "guard-",
   "project_root": "/volume1/docker",
+  "max_services": 16,
   "images": [
     "docker.io/library/nginx:1.27@sha256:<64 hex>",
     "docker.io/library/redis:7@sha256:<64 hex>"
@@ -109,7 +110,9 @@ gets new, empty volumes and never mounts what an earlier project left.
 
 `enabled` is off unless set; while it is off every compose action is
 refused. `project_root` may be left out, and the Docker app's shared folder
-is used.
+is used. `max_services` is the most services one template may hold: 16 unless
+set, 64 at most. It bounds the size of a project, not what it may use: every
+service still counts against the owner's CPU, memory, volume and port quotas.
 
 A template service has exactly these settings: `image`, `command`,
 `environment`, `mounts`, `ports`, `cpu_millis`, `memory_mib`, `pids_limit`
