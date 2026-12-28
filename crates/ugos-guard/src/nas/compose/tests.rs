@@ -1270,6 +1270,7 @@ fn logs_come_from_the_container_recorded_for_the_service() {
             "lines": 1,
             "bytes": 23,
             "truncated": false,
+            "complete": true,
             "stopped": "end",
             "log": ["app-said-this pa cache"],
         })
@@ -1415,6 +1416,40 @@ fn logs_of_a_replaced_or_uncertain_container_are_refused() {
 }
 
 #[test]
+fn a_template_value_that_cannot_be_redacted_blocks_logs_before_any_is_opened() {
+    // Loads, but the guard would change the character in the log text.
+    let mut v = config_json();
+    v["templates"]["web-cache"]["services"]["web"]["environment"]["KEY"] =
+        json!("first-half\u{202e}second-half");
+    let mut ex = executor_with(FakeNas::default(), load(v).unwrap(), AuditLog::in_memory());
+    let _ = result(create(&mut ex, "key-a", "a1", "pa", 20_001));
+    let _ = result(send(&mut ex, "key-a", "s1", "pa", simple("compose.status")));
+    // The other service of the project is refused as well.
+    for (rid, service) in [("r1", "web"), ("r2", "cache")] {
+        let out = send(&mut ex, "key-a", rid, "pa", logs(service));
+        assert_eq!(code(&out), Some(RefusalCode::BackendError));
+        assert!(!format!("{out:?}").contains("half"));
+    }
+    no_log_was_opened(&ex);
+
+    // A line break never even loads, and is refused if it got in otherwise.
+    for value in ["first-half\nsecond-half", "first-half\rsecond-half"] {
+        assert!(with_web(&json!({"environment": {"KEY": value}})).is_err());
+        let mut ex = executor_with_logs();
+        let templates = &mut ex.backend.config.templates;
+        let web = templates
+            .get_mut(&id("web-cache"))
+            .unwrap()
+            .services
+            .get_mut("web");
+        let _ = web.unwrap().environment.insert("KEY".into(), value.into());
+        let out = send(&mut ex, "key-a", "r1", "pa", logs("web"));
+        assert!(code(&out).is_some() && !format!("{out:?}").contains("half"));
+        assert_eq!(calls(&ex), [] as [&str; 0]);
+    }
+}
+
+#[test]
 fn log_text_reaches_the_owner_only_and_never_the_receipts() {
     let mut ex = executor_with_logs();
     let web = container_id("guard-pa-web-1");
@@ -1454,7 +1489,7 @@ fn log_text_reaches_the_owner_only_and_never_the_receipts() {
     assert_eq!(of("r1", Phase::Intent), json!({"service": "web"}));
     assert_eq!(
         of("r1", Phase::Outcome),
-        json!({"service": "web", "lines": 200, "bytes": out["bytes"], "truncated": true})
+        json!({"service": "web", "lines": 200, "bytes": out["bytes"], "truncated": true, "complete": false})
     );
     assert_eq!(of("r3", Phase::Outcome), json!({"service": "web"}));
     crate::audit::verify_chain(receipts).unwrap();

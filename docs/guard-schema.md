@@ -188,7 +188,7 @@ directory:
 | `phase` | `refused` (one receipt, nothing attempted), `intent` (before the NAS is asked) or `outcome` (after). |
 | `ok` | Whether the step succeeded; always false for `refused`. |
 | `refusal` | The refusal, when there was one. |
-| `log_read` | For `compose.logs` only: `service`, and in the outcome of a read `lines`, `bytes` and `truncated`. Never the text. |
+| `log_read` | For `compose.logs` only: `service`, and in the outcome of a read `lines`, `bytes`, `truncated` and `complete`. Never the text. |
 | `prev` | The previous receipt's `hash`, or 64 zeros for the first. |
 | `hash` | SHA-256 over `seq`, the entry and `prev`. |
 

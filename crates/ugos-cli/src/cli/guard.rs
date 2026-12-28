@@ -157,14 +157,17 @@ pub enum GuardComposeAction {
         /// The project's id.
         id: String,
     },
-    /// The last log lines of one service. They can hold secrets.
+    /// The end of the captured part of one service's log. It can hold secrets.
+    ///
+    /// Newer lines may exist unless the answer says `complete: true`.
     Logs {
         /// The project's id.
         id: String,
         /// The service of the project's template.
         #[arg(long)]
         service: String,
-        /// How many of the last lines, 1 to 1000 [default: 200].
+        /// How many lines from the end of what was captured, 1 to 1000
+        /// [default: 200].
         #[arg(long)]
         lines: Option<u32>,
     },

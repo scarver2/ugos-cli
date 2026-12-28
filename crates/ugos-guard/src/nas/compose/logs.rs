@@ -17,6 +17,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use ugos_client::ops::dockerstream::{BACKLOG_PAUSE, LogStream};
 
 use super::spec::ProjectTemplate;
+use crate::refusal::{Refusal, RefusalCode};
 
 /// Longest single message taken from the NAS. A longer one ends the read.
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -30,13 +31,13 @@ pub const MIN_REDACTED_LEN: usize = 8;
 pub struct Limits {
     /// Most text returned.
     pub returned: usize,
-    /// How much of the end of the log is held while reading.
+    /// How much of the end of what was read is held.
     pub held: usize,
     /// Most text taken from the NAS.
     pub taken: usize,
     /// Longest time from opening the log to the last piece.
     pub elapsed: Duration,
-    /// A pause this long means the log so far has been sent.
+    /// A pause this long ends the read. It does not prove the log ended.
     pub pause: Duration,
 }
 
@@ -51,7 +52,7 @@ pub const LIMITS: Limits = Limits {
 
 /// A log that arrives in pieces, which may end in the middle of a line.
 pub trait LogSource {
-    /// The next piece, or `None` at the end.
+    /// The next piece, or `None` only when the log has provably ended.
     fn next(&mut self) -> impl Future<Output = Result<Option<String>, String>> + Send;
 }
 
@@ -63,14 +64,16 @@ impl LogSource for LogStream {
 
 /// What a read returns. No `Debug`, so the text cannot reach a debug print.
 pub(super) struct Log {
-    /// The last lines, oldest first.
+    /// The last lines of what was read, oldest first.
     pub lines: Vec<String>,
     /// Their size, counting a line break for each.
     pub bytes: usize,
-    /// Whether the log held, or may have held, more than this.
+    /// Whether text was dropped or left unread.
     pub truncated: bool,
+    /// Whether the log ended and nothing of it was dropped.
+    pub complete: bool,
     /// Why reading stopped: `end`, `pause`, `byte_limit`, `time_limit` or
-    /// `broken`. After the last three the newest lines may be missing.
+    /// `broken`. Newer lines may exist after all of them but `end`.
     pub stopped: &'static str,
 }
 
@@ -112,7 +115,7 @@ impl Tail {
     }
 }
 
-/// Read the end of the log that `open` opens.
+/// Read the log that `open` opens, and keep the end of what was read.
 ///
 /// Fails, without saying why, only when nothing could be read at all.
 pub(super) async fn read<S: LogSource>(
@@ -160,13 +163,11 @@ pub(super) async fn read<S: LogSource>(
 }
 
 fn finish(tail: &Tail, stopped: &'static str, count: usize, secrets: &[String], max: usize) -> Log {
-    let complete = matches!(stopped, "end" | "pause");
-    let mut text = tail.text.as_str();
-    if !complete {
-        // Stopped mid-stream: an unfinished line could be half a secret.
-        text = &text[..text.rfind('\n').map_or(0, |end| end + 1)];
-    }
-    let mut truncated = tail.cut || !complete;
+    // Nothing in the stream says that a line without a line break is whole,
+    // and part of a line could be part of a secret.
+    let whole = tail.text.rfind('\n').map_or(0, |end| end + 1);
+    let text = &tail.text[..whole];
+    let mut truncated = tail.cut || whole < tail.text.len() || !matches!(stopped, "end" | "pause");
     let mut lines = Vec::new();
     let mut bytes = 0;
     for line in text.lines().rev() {
@@ -180,7 +181,7 @@ fn finish(tail: &Tail, stopped: &'static str, count: usize, secrets: &[String], 
             if !lines.is_empty() {
                 break;
             }
-            // The newest line alone is too long. Keep its end; it is
+            // The last line alone is too long. Keep its end; it is
             // already redacted, so the cut cannot expose anything.
             let mut from = line.len() + 1 - max;
             while !line.is_char_boundary(from) {
@@ -196,6 +197,7 @@ fn finish(tail: &Tail, stopped: &'static str, count: usize, secrets: &[String], 
         lines,
         bytes,
         truncated,
+        complete: stopped == "end" && !truncated,
         stopped,
     }
 }
@@ -234,28 +236,60 @@ fn code_len(rest: &str) -> Option<usize> {
     matches!(body.as_bytes()[end], b'@'..=b'~').then_some(end + 2)
 }
 
-/// The environment values of `template` to take out of a log, longest first
-/// so that one value inside another does not leave the rest standing.
-pub(super) fn secrets(template: &ProjectTemplate) -> Vec<String> {
-    let mut values: Vec<String> = template
+/// The environment values of `template` to take out of a log.
+///
+/// # Errors
+///
+/// Refuses, without naming it, a value that [`clean`] would change. The most
+/// important case is one with a line break: lines are searched one by one,
+/// and part of such a value could be shown.
+pub(super) fn secrets(template: &ProjectTemplate) -> Result<Vec<String>, Refusal> {
+    let values: Vec<String> = template
         .services
         .values()
         .flat_map(|s| s.environment.values())
         .filter(|v| v.len() >= MIN_REDACTED_LEN)
-        .map(|v| clean(v))
+        .cloned()
         .collect();
-    values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    values.dedup();
-    values
+    if values.iter().any(|v| clean(v) != *v) {
+        return Err(Refusal::new(
+            RefusalCode::BackendError,
+            "logs are not available: the project's template has an environment value the guard cannot reliably redact",
+        ));
+    }
+    Ok(values)
 }
 
-fn redact(mut line: String, secrets: &[String]) -> String {
+/// Replace every match of every secret. Matches that overlap or touch, of one
+/// secret or of several, are replaced as one, so no part of any is left.
+fn redact(line: String, secrets: &[String]) -> String {
+    let mut found = Vec::new();
     for secret in secrets {
-        if line.contains(secret.as_str()) {
-            line = line.replace(secret.as_str(), "[redacted]");
+        let step = secret.chars().next().map_or(1, char::len_utf8);
+        let mut from = 0;
+        while let Some(at) = line[from..].find(secret.as_str()) {
+            let start = from + at;
+            found.push((start, start + secret.len()));
+            from = start + step;
         }
     }
-    line
+    if found.is_empty() {
+        return line;
+    }
+    found.sort_unstable();
+    let mut out = String::with_capacity(line.len());
+    let mut done = 0;
+    let mut matches = found.into_iter().peekable();
+    while let Some((start, mut end)) = matches.next() {
+        while let Some((_, next)) = matches.next_if(|(next, _)| *next <= end) {
+            end = end.max(next);
+        }
+        out.push_str(&line[done..start]);
+        out.push_str("[redacted]");
+        done = end;
+    }
+    out.push_str(&line[done..]);
+    out
 }
 
 #[cfg(test)]

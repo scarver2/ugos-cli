@@ -16,6 +16,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use crate::client::UgosClient;
 use crate::crypto::urlencode_component;
@@ -31,6 +32,8 @@ fn fail(what: &str) -> UgosError {
 /// An open WebSocket to the NAS that speaks JSON text frames.
 pub struct Socket {
     inner: WebSocketStream<TlsStream<TcpStream>>,
+    /// Report what [`Socket::next_json`] would otherwise pass over.
+    strict: bool,
 }
 
 impl std::fmt::Debug for Socket {
@@ -51,7 +54,9 @@ impl Socket {
     }
 
     /// As [`Socket::open`], but a message longer than `max_message` bytes
-    /// breaks the connection instead of being buffered.
+    /// breaks the connection instead of being buffered. A message that is
+    /// not JSON and a close other than a normal one are errors too, so `None`
+    /// means that everything the NAS had to send was read.
     ///
     /// # Errors
     ///
@@ -105,7 +110,10 @@ impl Socket {
                 .map_err(|e| {
                     UgosError::Socket(format!("the NAS refused the upgrade: {}", short(&e)))
                 })?;
-            Ok::<_, UgosError>(Self { inner })
+            Ok::<_, UgosError>(Self {
+                inner,
+                strict: limits.is_some(),
+            })
         };
         tokio::time::timeout(OPEN_TIMEOUT, open)
             .await
@@ -125,7 +133,8 @@ impl Socket {
     }
 
     /// The next JSON frame, or `None` when the NAS closed the connection.
-    /// Frames that are not JSON text are skipped.
+    /// Frames that are not JSON text are skipped, except after
+    /// [`Socket::open_limited`].
     ///
     /// # Errors
     ///
@@ -133,16 +142,27 @@ impl Socket {
     pub async fn next_json(&mut self) -> Result<Option<Value>> {
         loop {
             match self.inner.next().await {
+                Some(Ok(Message::Close(why)))
+                    if self.strict && why.as_ref().is_none_or(|w| w.code != CloseCode::Normal) =>
+                {
+                    return Err(fail("the connection was not closed normally"));
+                }
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
                 Some(Err(_)) => return Err(fail("the connection broke")),
                 Some(Ok(Message::Text(text))) => {
                     if let Ok(value) = serde_json::from_str(text.as_str()) {
                         return Ok(Some(value));
                     }
+                    if self.strict {
+                        return Err(fail("a message was not JSON"));
+                    }
                 }
                 Some(Ok(Message::Binary(bytes))) => {
                     if let Ok(value) = serde_json::from_slice(&bytes) {
                         return Ok(Some(value));
+                    }
+                    if self.strict {
+                        return Err(fail("a message was not JSON"));
                     }
                 }
                 // Pings are answered by the library on the next read.

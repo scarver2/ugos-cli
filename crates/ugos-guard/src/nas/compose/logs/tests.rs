@@ -27,7 +27,7 @@ fn tail_of(pieces: &[&str], stopped: &'static str, lines: usize, secrets: &[&str
 
 #[test]
 fn pieces_join_into_lines_and_the_last_ones_are_kept() {
-    let log = tail_of(&["on", "e\r\ntwo\nth", "ree\nfour"], "end", 3, &[]);
+    let log = tail_of(&["on", "e\r\ntwo\nth", "ree\nfour\n"], "end", 3, &[]);
     assert_eq!(log.lines, ["two", "three", "four"]);
     assert_eq!(log.bytes, "two\nthree\nfour\n".len());
     assert!(log.truncated);
@@ -66,9 +66,11 @@ fn a_line_whose_start_was_dropped_is_never_shown() {
     assert!(log.truncated);
 }
 
+const STOPS: [&str; 5] = ["end", "pause", "byte_limit", "time_limit", "broken"];
+
 #[test]
-fn an_unfinished_line_is_dropped_when_the_read_was_cut_short() {
-    for stopped in ["byte_limit", "time_limit", "broken"] {
+fn an_unfinished_last_line_is_dropped_however_the_read_stopped() {
+    for stopped in STOPS {
         let log = tail_of(
             &["done\nhunter2-corr"],
             stopped,
@@ -76,8 +78,26 @@ fn an_unfinished_line_is_dropped_when_the_read_was_cut_short() {
             &["hunter2-correct-horse"],
         );
         assert_eq!(log.lines, ["done"], "{stopped}");
-        assert!(log.truncated);
+        assert!(log.truncated && !log.complete, "{stopped}");
+        let log = tail_of(&["no break"], stopped, 10, &[]);
+        assert_eq!(log.bytes, 0, "{stopped}");
+        assert!(log.truncated && !log.complete, "{stopped}");
     }
+}
+
+#[test]
+fn only_a_log_that_ended_and_lost_nothing_is_complete() {
+    for pieces in [&[][..], &["one\n", "two\n"]] {
+        for stopped in STOPS {
+            let log = tail_of(pieces, stopped, 10, &[]);
+            assert_eq!(log.lines.len(), pieces.len());
+            assert_eq!(log.complete, stopped == "end", "{stopped}");
+            let read_all = matches!(stopped, "end" | "pause");
+            assert_eq!(log.truncated, !read_all, "{stopped}");
+        }
+    }
+    let log = tail_of(&["one\n", "two\n"], "end", 1, &[]);
+    assert!(log.truncated && !log.complete);
 }
 
 #[test]
@@ -120,16 +140,68 @@ fn terminal_sequences_and_control_characters_are_neutralised() {
     }
 }
 
+fn redacted(line: &str, secrets: &[&str]) -> String {
+    let secrets: Vec<String> = secrets.iter().map(|s| (*s).to_owned()).collect();
+    redact(line.to_owned(), &secrets)
+}
+
 #[test]
-fn exact_environment_values_are_redacted_longest_first() {
-    let secrets = ["s3cret-value-long", "s3cret-value"];
-    let log = tail_of(
-        &["a=s3cret-value-long b=s3cret-\u{1b}[0mvalue\n"],
-        "end",
-        5,
-        &secrets,
-    );
-    assert_eq!(log.lines, ["a=[redacted] b=[redacted]"]);
+fn overlapping_secrets_leave_no_fragment() {
+    let both = ["s3cret-value", "value-long-tail"];
+    for secrets in [both, [both[1], both[0]]] {
+        // One runs into the other, in either order of the template.
+        assert_eq!(
+            redacted("a=s3cret-value-long-tail b", &secrets),
+            "a=[redacted] b"
+        );
+        assert_eq!(
+            redacted("s3cret-value value-long-tail", &secrets),
+            "[redacted] [redacted]"
+        );
+    }
+    // One inside the other, at its start, middle and end.
+    for inner in ["s3cret-v", "ret-valu", "ue-long!"] {
+        for secrets in [[inner, "s3cret-value-long!"], ["s3cret-value-long!", inner]] {
+            assert_eq!(redacted("<s3cret-value-long!>", &secrets), "<[redacted]>");
+            assert_eq!(redacted(&format!("<{inner}>"), &secrets), "<[redacted]>");
+        }
+    }
+    // One that overlaps itself, also with characters of several bytes.
+    assert_eq!(redacted("xabcabcabcabcy", &["abcabcabc"]), "x[redacted]y");
+    assert_eq!(redacted("xééééééy", &["éééé"]), "x[redacted]y");
+    assert_eq!(redacted("nothing here", &both), "nothing here");
+}
+
+#[test]
+fn redaction_sees_through_colour_codes() {
+    let log = tail_of(&["b=s3cret-\u{1b}[0mvalue\n"], "end", 5, &["s3cret-value"]);
+    assert_eq!(log.lines, ["b=[redacted]"]);
+}
+
+fn template(value: &str) -> ProjectTemplate {
+    serde_json::from_value(serde_json::json!({"services": {"web": {
+        "image": "x", "environment": {"NAMED": value}, "cpu_millis": 1, "memory_mib": 6
+    }}}))
+    .unwrap()
+}
+
+#[test]
+fn a_value_that_cannot_be_matched_reliably_is_refused_unnamed() {
+    for bad in [
+        "first-half\nsecond-half",
+        "first-half\r\nsecond-half",
+        "first-half\rsecond-half",
+        "first-half\u{1b}[0msecond-half",
+        "first-half\u{202e}second-half",
+    ] {
+        let refusal = secrets(&template(bad)).unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::BackendError);
+        for word in ["first", "second", "NAMED"] {
+            assert!(!refusal.message.contains(word), "{bad:?}");
+        }
+    }
+    assert_eq!(secrets(&template("long enough")).unwrap(), ["long enough"]);
+    assert_eq!(secrets(&template("short")).unwrap(), Vec::<String>::new());
 }
 
 /// A fake log: `pieces`, then whatever `after` says.
@@ -156,6 +228,10 @@ impl LogSource for Script {
 
 /// Read `script` within `limits`, and fail rather than hang if it never ends.
 fn run(script: Option<Script>, limits: &Limits) -> Result<Log, ()> {
+    run_with(script, &[], limits)
+}
+
+fn run_with(script: Option<Script>, secrets: &[String], limits: &Limits) -> Result<Log, ()> {
     let open = async {
         match script {
             Some(s) => Ok(s),
@@ -167,7 +243,7 @@ fn run(script: Option<Script>, limits: &Limits) -> Result<Log, ()> {
         .build()
         .unwrap()
         .block_on(async {
-            timeout(Duration::from_secs(20), read(open, 100, &[], limits))
+            timeout(Duration::from_secs(20), read(open, 100, secrets, limits))
                 .await
                 .unwrap()
         })
@@ -224,7 +300,34 @@ fn a_log_that_never_opens_fails_at_the_time_limit() {
 }
 
 #[test]
-fn a_pause_or_the_end_completes_the_read() {
+fn a_secret_split_by_the_stop_is_never_shown_in_part() {
+    let start = || Ok(Some("ok\ntoken=hunter2-corr".to_owned()));
+    let secret = ["hunter2-correct-horse".to_owned()];
+    let quick = Limits {
+        pause: Duration::from_millis(20),
+        ..limits()
+    };
+    let small = Limits {
+        taken: 10,
+        ..limits()
+    };
+    let rest = || Ok(Some("ect-horse\n".to_owned()));
+    for (pieces, limits, stopped) in [
+        (vec![start()], &quick, "pause"),
+        (vec![start(), Ok(None)], &limits(), "end"),
+        (vec![start(), rest()], &small, "byte_limit"),
+    ] {
+        let log = run_with(Some(script(pieces)), &secret, limits)
+            .ok()
+            .unwrap();
+        assert_eq!(log.stopped, stopped);
+        assert_eq!(log.lines, ["ok"], "{stopped}");
+        assert!(log.truncated && !log.complete, "{stopped}");
+    }
+}
+
+#[test]
+fn only_the_end_completes_the_read() {
     let piece = || Ok(Some("a\n".to_owned()));
     let quick = Limits {
         pause: Duration::from_millis(20),
@@ -232,10 +335,12 @@ fn a_pause_or_the_end_completes_the_read() {
     };
     let log = run(Some(script(vec![piece()])), &quick).ok().unwrap();
     assert_eq!((log.stopped, log.truncated), ("pause", false));
+    assert!(!log.complete);
     let log = run(Some(script(vec![piece(), Ok(None)])), &limits())
         .ok()
         .unwrap();
     assert_eq!((log.stopped, log.truncated), ("end", false));
+    assert!(log.complete);
 }
 
 #[test]

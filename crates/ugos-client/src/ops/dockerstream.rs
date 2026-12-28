@@ -62,7 +62,8 @@ impl LogStream {
 
     /// As [`LogStream::container`], but the stream breaks at a message
     /// longer than `max_message` bytes, so no single message can fill the
-    /// memory. `id` must be the container's full id.
+    /// memory, and `None` from [`LogStream::next_text`] means the NAS closed
+    /// the stream normally. `id` must be the container's full id.
     ///
     /// # Errors
     ///
@@ -239,12 +240,14 @@ pub const BACKLOG_MAX: usize = 4 * 1024 * 1024;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::time::Duration;
+
     use futures_util::{SinkExt, StreamExt};
     use serde_json::json;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::protocol::frame::{
-        Frame,
-        coding::{Data, OpCode},
+        CloseFrame, Frame,
+        coding::{CloseCode, Data, OpCode},
     };
 
     use super::{LogStream, plain};
@@ -301,6 +304,33 @@ mod tests {
         // The same message passes under a larger limit.
         let mut source = stream(vec![text(&long)], 4096).await;
         assert_eq!(source.next_text().await.unwrap().unwrap(), long);
+    }
+
+    #[tokio::test]
+    async fn only_a_normal_close_ends_a_limited_stream() {
+        let close = |code| {
+            Message::Close(Some(CloseFrame {
+                code,
+                reason: "".into(),
+            }))
+        };
+        let mut source = stream(vec![text("a"), close(CloseCode::Normal)], 4096).await;
+        assert_eq!(source.next_text().await.unwrap().unwrap(), "a");
+        assert_eq!(source.next_text().await.unwrap(), None);
+        for last in [
+            close(CloseCode::Error),
+            Message::Close(None),
+            Message::text("not json"),
+            Message::binary("not json"),
+        ] {
+            let mut source = stream(vec![text("a"), last.clone()], 4096).await;
+            assert_eq!(source.next_text().await.unwrap().unwrap(), "a");
+            // A message that is passed over would leave this waiting forever.
+            let next = tokio::time::timeout(Duration::from_secs(5), source.next_text())
+                .await
+                .unwrap();
+            assert!(next.is_err(), "{last:?}");
+        }
     }
 
     #[tokio::test]

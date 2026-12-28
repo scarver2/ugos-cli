@@ -50,9 +50,12 @@ pub struct LogRead {
     /// Bytes returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
-    /// Whether the log held more than was returned.
+    /// Whether text was dropped or left unread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
+    /// Whether the log ended and all of it was returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
 }
 
 impl LogRead {
@@ -64,6 +67,7 @@ impl LogRead {
             lines: None,
             bytes: None,
             truncated: None,
+            complete: None,
         }
     }
 
@@ -74,6 +78,7 @@ impl LogRead {
             lines: result["lines"].as_u64(),
             bytes: result["bytes"].as_u64(),
             truncated: result["truncated"].as_bool(),
+            complete: result["complete"].as_bool(),
             ..self
         }
     }

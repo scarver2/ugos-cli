@@ -81,7 +81,8 @@ pub const MAX_LOG_LINES: u32 = 1000;
 pub struct ComposeLogs {
     /// The service of the project's template to read.
     pub service: CanonicalId,
-    /// How many of the last lines to return, 1 to [`MAX_LOG_LINES`]. Absent
+    /// How many lines to return from the end of what the guard captured of the
+    /// log, 1 to [`MAX_LOG_LINES`]. Absent
     /// means [`DEFAULT_LOG_LINES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lines: Option<u32>,
@@ -166,7 +167,7 @@ pub enum Action {
     /// The project's state.
     #[serde(rename = "compose.status")]
     ComposeStatus,
-    /// The last log lines of one service.
+    /// Lines from the end of the captured part of one service's log.
     #[serde(rename = "compose.logs")]
     ComposeLogs(ComposeLogs),
     /// Stop and remove the project, its containers and its volumes.

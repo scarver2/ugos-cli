@@ -33,7 +33,7 @@ directly. Everything goes through the same UGOS endpoints the web UI uses.
 | `compose.stop` | operate | Verify identity, `StopProject`. |
 | `compose.restart` | operate | Verify identity, `RestartProject`. |
 | `compose.status` | read | Verify identity, report the listed state. Owned projects only. |
-| `compose.logs` | read | Verify identity, return the last log lines of one service, within fixed limits. See [Logs](#logs). |
+| `compose.logs` | read | Verify identity, return the end of the captured part of one service's log, within fixed limits. See [Logs](#logs). |
 | `compose.remove` | destroy | Verify identity, `DownProject` (images kept), forget the record. |
 
 ```json
@@ -213,7 +213,8 @@ checks against the target NAS.
 
 ## Logs
 
-`compose.logs` returns the last lines of the log of one service:
+`compose.logs` reads the log of one service within fixed limits and returns
+the end of the part it captured, which may not be the end of the log:
 
 ```json
 { "action": "compose.logs", "params": { "service": "web", "lines": 100 } }
@@ -222,7 +223,8 @@ checks against the target NAS.
 ```json
 {
   "project": "guard-dev-web-1", "service": "web",
-  "lines": 2, "bytes": 24, "truncated": false, "stopped": "pause",
+  "lines": 2, "bytes": 24, "truncated": false, "complete": false,
+  "stopped": "pause",
   "log": ["listening on 80", "ready"]
 }
 ```
@@ -248,22 +250,30 @@ one of these is reached and then drops the connection:
 | Bytes taken from the NAS | 4 MiB of log text, exceeded by at most one message | the guard, as pieces arrive |
 | One message | 4 MiB | the WebSocket client, before it is buffered |
 | Time, from opening the log to the last piece | 5 seconds | the guard, around every wait |
-| A pause that counts as the end | 0.7 seconds | the guard |
+| A pause that ends the read | 0.7 seconds | the guard |
 
 These bound what the guard takes, not what the NAS does: UGOS may still
 read or send more until it notices the closed connection. The time limit does
 not cover signing in or listing the projects. The state lock is held
 meanwhile, so other requests wait for a log read as for any other action.
 
-`truncated` is true when the log held, or may have held, more than was
-returned. `stopped` says why reading ended:
+- `complete` is true only when UGOS closed the stream normally and nothing
+  was dropped. Without it, newer lines may exist.
+- `truncated` is true when text is known to have been dropped or left unread.
+- `stopped` says why reading ended. `end`: UGOS closed the stream. `pause`:
+  nothing came for 0.7 seconds, which proves nothing, because a stalled NAS
+  looks the same as a quiet application; `complete` is then always false.
+  `byte_limit`, `time_limit` or `broken`: the read was cut short.
 
-- `end` or `pause`: everything sent so far was read. A NAS that stalls for
-  the length of the pause looks the same as a log with nothing more in it.
-- `byte_limit`, `time_limit` or `broken`: the log was not read to its end.
-  UGOS sends the oldest text first, so for a log longer than 4 MiB the lines
-  returned are **not the newest ones**, and the newest cannot be reached
-  through the guard.
+UGOS sends the oldest text first and follows a running container without end,
+so expect `complete: false` for one. For a log longer than 4 MiB the lines
+returned come from the end of the first 4 MiB, and later ones cannot be
+reached through the guard.
+
+A last line without a line break is always dropped, and counted as
+`truncated`: the stream does not say whether such a line is whole, and part of
+a line could be part of a secret. An application's final message is lost if it
+does not end in a line break.
 
 ### What the text can hold
 
@@ -277,14 +287,19 @@ that principal's own projects.
 
 As a precaution the guard replaces environment values of the project's own
 template with `[redacted]` where they appear exactly, because the worker is
-not shown the template. This is not a guarantee: it misses values shorter
-than 8 bytes, values that were encoded, split over lines or changed, secrets
-in a service's `command`, and everything the application made or fetched
-itself. Do not give a template a secret its worker may not see.
+not shown the template. Overlapping matches are replaced as one. A template
+with such a value that holds a line break, or any other character the guard
+replaces in log text, cannot be redacted reliably; its projects' logs are
+refused before any log is opened.
+
+This is best effort and **not a secret boundary**: it misses values shorter
+than 8 bytes, values that were encoded, split over lines or run into a terminal
+code, secrets in a service's `command`, and everything the application made or
+fetched itself. Do not give a template a secret its worker may not see.
 
 The log text is never written to the audit log or to a refusal. The receipts
 of a log read hold only `log_read`: the service, and in the outcome the
-number of lines and bytes returned and whether the log was truncated.
+number of lines and bytes returned, `truncated` and `complete`.
 
 The text is untrusted. It is returned as JSON strings, one per line. Colour
 and cursor codes are taken out, and every other control character and

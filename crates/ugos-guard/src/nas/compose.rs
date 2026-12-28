@@ -890,9 +890,9 @@ async fn operate<A: ProjectApi + Sync>(
     }
 }
 
-/// The last log lines of one service, from the container the ownership record
-/// binds to it. Called only once [`operate`] has found that record and the
-/// NAS's listing to agree.
+/// Lines from the end of the captured part of one service's log, from the
+/// container the ownership record binds to it. Called only once [`operate`]
+/// has found that record and the NAS's listing to agree.
 async fn read_logs<A: ProjectApi + Sync>(
     api: &A,
     name: &str,
@@ -920,7 +920,8 @@ async fn read_logs<A: ProjectApi + Sync>(
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
         .ok_or_else(|| conflict("the service has no container the guard can be certain of"))?;
-    let secrets = logs::secrets(template);
+    // Refuses before the log is opened.
+    let secrets = logs::secrets(template)?;
     let log = logs::read(api.open_log(container), lines, &secrets, &logs::LIMITS)
         .await
         .map_err(|()| backend("read the service's log", ""))?;
@@ -930,6 +931,7 @@ async fn read_logs<A: ProjectApi + Sync>(
         "lines": log.lines.len(),
         "bytes": log.bytes,
         "truncated": log.truncated,
+        "complete": log.complete,
         "stopped": log.stopped,
         "log": log.lines,
     })))
