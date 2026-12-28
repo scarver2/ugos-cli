@@ -53,6 +53,10 @@ pub struct Names {
     pub owner: String,
     /// The template id.
     pub template: String,
+    /// The template the project was created from. The network and volumes
+    /// keep its label across updates: Compose offers to recreate a volume,
+    /// losing its data, when the volume's definition changes.
+    pub origin: String,
     /// The Docker network name.
     pub network: String,
     /// Docker volume name per template volume name.
@@ -67,11 +71,11 @@ fn cpus(millis: u32) -> String {
     format!("{}.{:03}", millis / 1000, millis % 1000)
 }
 
-fn labels(names: &Names) -> Value {
+fn labels(names: &Names, template: &str) -> Value {
     json!({
         LABEL_OWNER: escape(&names.owner),
         LABEL_PROJECT: escape(&names.project),
-        LABEL_TEMPLATE: escape(&names.template),
+        LABEL_TEMPLATE: escape(template),
     })
 }
 
@@ -134,7 +138,7 @@ pub fn render(template: &ProjectTemplate, names: &Names, ports: &BTreeMap<String
         let _ = svc.insert("pids_limit".into(), json!(spec.pids_limit));
         let _ = svc.insert("security_opt".into(), json!(["no-new-privileges:true"]));
         let _ = svc.insert("restart".into(), json!("no"));
-        let _ = svc.insert("labels".into(), labels(names));
+        let _ = svc.insert("labels".into(), labels(names, &names.template));
         let _ = services.insert(name.clone(), Value::Object(svc));
     }
 
@@ -145,7 +149,7 @@ pub fn render(template: &ProjectTemplate, names: &Names, ports: &BTreeMap<String
             names.volumes.get(key).map(|docker_name| {
                 (
                     key.clone(),
-                    json!({"name": docker_name, "labels": labels(names)}),
+                    json!({"name": docker_name, "labels": labels(names, &names.origin)}),
                 )
             })
         })
@@ -161,7 +165,7 @@ pub fn render(template: &ProjectTemplate, names: &Names, ports: &BTreeMap<String
                 "name": names.network,
                 "driver": "bridge",
                 "internal": template.internal_network,
-                "labels": labels(names),
+                "labels": labels(names, &names.origin),
             }
         }),
     );

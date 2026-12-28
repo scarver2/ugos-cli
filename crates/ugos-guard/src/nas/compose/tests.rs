@@ -6,7 +6,9 @@
     clippy::needless_pass_by_value
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+mod update;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::sync::Mutex;
 
@@ -120,6 +122,14 @@ struct FakeNas {
     fail_create: bool,
     still_listed: bool,
     started_on_create: bool,
+    /// Image id per container id.
+    images: Mutex<BTreeMap<String, String>>,
+    /// Image ids present on the NAS.
+    local: Mutex<BTreeSet<String>>,
+    /// How the next updates go; one that is not scripted succeeds.
+    updates: Mutex<VecDeque<update::Script>>,
+    /// A project state that lands after so many pauses.
+    later: Mutex<Option<(u32, ComposeProject)>>,
 }
 
 impl FakeNas {
@@ -133,7 +143,12 @@ impl FakeNas {
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| !matches!(c.split(' ').next(), Some("list" | "check" | "root")))
+            .filter(|c| {
+                !matches!(
+                    c.split(' ').next(),
+                    Some("list" | "check" | "root" | "images" | "local")
+                )
+            })
             .cloned()
             .collect()
     }
@@ -186,6 +201,7 @@ impl ProjectApi for FakeNas {
             listed.run_container_sum = 1;
         }
         self.put(listed);
+        self.record_images(name, &doc);
         let _ = self
             .contents
             .lock()
@@ -199,7 +215,30 @@ impl ProjectApi for FakeNas {
 
     async fn start(&self, name: &str) -> Result<(), String> {
         self.call(format!("start {name}"));
+        if let Some(p) = self.projects.lock().unwrap().get_mut(name) {
+            p.status = 1;
+            p.run_container_sum = p.container_sum;
+        }
         Ok(())
+    }
+
+    async fn update(&self, name: &str, content: &str) -> Result<(), String> {
+        self.call(format!("update {name}"));
+        self.run_update(name, content).await
+    }
+
+    async fn container_images(&self) -> Result<BTreeMap<String, String>, String> {
+        self.call("images".into());
+        Ok(self.images.lock().unwrap().clone())
+    }
+
+    async fn local_images(&self) -> Result<BTreeSet<String>, String> {
+        self.call("local".into());
+        Ok(self.local.lock().unwrap().clone())
+    }
+
+    async fn pause(&self) {
+        self.tick();
     }
 
     async fn stop(&self, name: &str) -> Result<(), String> {

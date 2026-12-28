@@ -137,6 +137,15 @@ pub enum GuardComposeAction {
         #[arg(long = "publish", value_name = "NAME=PORT")]
         ports: Vec<String>,
     },
+    /// Move the running project to another approved template revision. Its
+    /// volumes and host ports stay.
+    Update {
+        /// The project's id.
+        id: String,
+        /// The approved template revision.
+        #[arg(long)]
+        template: String,
+    },
     /// Start the project.
     Start {
         /// The project's id.
