@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::action::Action;
 use crate::refusal::Refusal;
 
 /// The hash a chain starts from.
@@ -59,16 +60,19 @@ pub struct LogRead {
 }
 
 impl LogRead {
-    /// A read of `service` that has returned nothing yet.
+    /// The read `op` asks for, if it is one, with nothing returned yet.
     #[must_use]
-    pub fn asked(service: &crate::id::CanonicalId) -> Self {
-        Self {
-            service: service.to_string(),
+    pub fn asked(op: &Action) -> Option<Self> {
+        let Action::ComposeLogs(params) = op else {
+            return None;
+        };
+        Some(Self {
+            service: params.service.to_string(),
             lines: None,
             bytes: None,
             truncated: None,
             complete: None,
-        }
+        })
     }
 
     /// The same read with the counts of its `result`, and nothing else of it.

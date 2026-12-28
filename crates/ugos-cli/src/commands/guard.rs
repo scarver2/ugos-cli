@@ -11,7 +11,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use ugos_guard::action::{ComposeCreate, ComposeLogs, InventoryList, VmCreate, VmRevert, VmStop};
+use ugos_guard::action::{
+    ComposeCreate, ComposeLogs, ComposeUpdate, InventoryList, VmCreate, VmRevert, VmStop,
+};
 use ugos_guard::client::{self, Operation};
 use ugos_guard::id::CanonicalId;
 use ugos_guard::transport::GuardCommand;
@@ -89,6 +91,12 @@ pub fn operation(action: &GuardAction) -> Result<Option<Operation>> {
                 Action::ComposeCreate(ComposeCreate {
                     template: canonical(template)?,
                     ports: parse_ports(ports)?,
+                }),
+            )?,
+            GuardComposeAction::Update { id, template } => compose(
+                id,
+                Action::ComposeUpdate(ComposeUpdate {
+                    template: canonical(template)?,
                 }),
             )?,
             GuardComposeAction::Start { id } => compose(id, Action::ComposeStart)?,
@@ -289,6 +297,11 @@ mod tests {
                 ],
                 "ugos_guard_compose_create",
                 json!({"id": "web", "template": "stack-1", "ports": {"http": 18080}}),
+            ),
+            (
+                vec!["compose", "update", "web", "--template", "stack-2"],
+                "ugos_guard_compose_update",
+                json!({"id": "web", "template": "stack-2"}),
             ),
             (
                 vec!["compose", "start", "web"],

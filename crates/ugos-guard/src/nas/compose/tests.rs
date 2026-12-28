@@ -6,7 +6,9 @@
     clippy::needless_pass_by_value
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+mod update;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::sync::Mutex;
 
@@ -127,6 +129,16 @@ struct FakeNas {
     started_on_create: bool,
     /// Log pieces by container id. A log that is not here cannot be read.
     logs: Mutex<BTreeMap<String, Vec<String>>>,
+    /// Image id per container id.
+    images: Mutex<BTreeMap<String, String>>,
+    /// Image ids present on the NAS.
+    local: Mutex<BTreeSet<String>>,
+    /// How the next updates go; one that is not scripted succeeds.
+    updates: Mutex<VecDeque<update::Script>>,
+    /// Fail listing local images from this many calls on.
+    local_fails_after: Mutex<Option<usize>>,
+    /// A project state that lands after so many pauses.
+    later: Mutex<Option<(u32, ComposeProject)>>,
 }
 
 struct FakeLog(std::vec::IntoIter<String>);
@@ -148,7 +160,12 @@ impl FakeNas {
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| !matches!(c.split(' ').next(), Some("list" | "check" | "root")))
+            .filter(|c| {
+                !matches!(
+                    c.split(' ').next(),
+                    Some("list" | "check" | "root" | "images" | "local")
+                )
+            })
             .cloned()
             .collect()
     }
@@ -201,6 +218,7 @@ impl ProjectApi for FakeNas {
             listed.run_container_sum = 1;
         }
         self.put(listed);
+        self.record_images(name, &doc);
         let _ = self
             .contents
             .lock()
@@ -214,7 +232,40 @@ impl ProjectApi for FakeNas {
 
     async fn start(&self, name: &str) -> Result<(), String> {
         self.call(format!("start {name}"));
+        if let Some(p) = self.projects.lock().unwrap().get_mut(name) {
+            p.status = 1;
+            p.run_container_sum = p.container_sum;
+        }
         Ok(())
+    }
+
+    async fn update(&self, name: &str, content: &str) -> Result<(), String> {
+        self.call(format!("update {name}"));
+        self.run_update(name, content).await
+    }
+
+    async fn container_images(&self) -> Result<BTreeMap<String, String>, String> {
+        self.call("images".into());
+        Ok(self.images.lock().unwrap().clone())
+    }
+
+    async fn local_images(&self) -> Result<BTreeSet<String>, String> {
+        self.call("local".into());
+        let calls = self.calls.lock().unwrap().clone();
+        let looks = calls.iter().filter(|c| *c == "local").count();
+        if self
+            .local_fails_after
+            .lock()
+            .unwrap()
+            .is_some_and(|n| looks > n)
+        {
+            return Err("secret detail".into());
+        }
+        Ok(self.local.lock().unwrap().clone())
+    }
+
+    async fn pause(&self) {
+        self.tick();
     }
 
     async fn stop(&self, name: &str) -> Result<(), String> {
@@ -360,7 +411,7 @@ fn fixture_config_loads_and_renders_only_guard_keys() {
         &id("r1"),
     );
     let ports = BTreeMap::from([("http".to_owned(), 20_001)]);
-    let text = render(template, &names, &ports);
+    let text = render(template, &names, &ports, false);
     let doc: Value = serde_json::from_str(&text).unwrap();
 
     assert_eq!(doc["name"], "guard-p1");
@@ -843,6 +894,81 @@ fn requests_cannot_carry_compose_settings() {
     );
     assert_eq!(code(&no_quota), Some(RefusalCode::QuotaExceeded));
     assert_eq!(ex.backend.api.mutations(), [] as [&str; 0]);
+}
+
+/// The test configuration plus a template `stack` of `n` small services.
+fn stack_json(n: usize, max_services: Option<u64>) -> Value {
+    let services: serde_json::Map<String, Value> = (0..n)
+        .map(|i| {
+            let spec = json!({"image": NGINX, "cpu_millis": 10, "memory_mib": 16});
+            (format!("s{i:02}"), spec)
+        })
+        .collect();
+    let mut v = config_json();
+    v["templates"]["stack"] = json!({"services": services});
+    if let Some(max) = max_services {
+        v["max_services"] = json!(max);
+    }
+    v
+}
+
+#[test]
+fn the_service_limit_is_configurable_and_bounded() {
+    // Left out, the limit stays what it always was.
+    assert_eq!(config().max_services, 16);
+    assert_eq!(ComposeConfig::default().max_services, 16);
+    assert!(load(stack_json(16, None)).is_ok());
+    let err = load(stack_json(17, None)).unwrap_err();
+    assert!(
+        err.contains("template stack") && err.contains("17"),
+        "{err}"
+    );
+
+    assert!(load(stack_json(33, Some(33))).is_ok());
+    assert!(load(stack_json(34, Some(33))).is_err());
+    assert!(load(stack_json(64, Some(64))).is_ok());
+    for bad in [json!(0), json!(65), json!(-1), json!("33"), json!(null)] {
+        let mut v = config_json();
+        v["max_services"] = bad.clone();
+        assert!(load(v).is_err(), "{bad}");
+    }
+
+    // A configuration built in code is held to the same limit.
+    let mut built = load(stack_json(33, Some(33))).unwrap();
+    built.max_services = 32;
+    assert!(built.validate().is_err());
+}
+
+#[test]
+fn a_33_service_project_runs_its_lifecycle_within_quota() {
+    // 33 services at 10 millis and 16 MiB each: 330 millis, 528 MiB.
+    let mut v = stack_json(33, Some(33));
+    v["quotas"]["worker-a"]["max_memory_mib"] = json!(1055);
+    let mut ex = executor_with(FakeNas::default(), load(v).unwrap(), AuditLog::in_memory());
+    let stack = json!({"action": "compose.create", "params": {"template": "stack"}});
+
+    let _ = result(send(&mut ex, "key-a", "r1", "p1", stack.clone()));
+    let written: Value = {
+        let contents = ex.backend.api.contents.lock().unwrap();
+        serde_json::from_str(contents.values().next().unwrap()).unwrap()
+    };
+    assert_eq!(written["services"].as_object().unwrap().len(), 33);
+    for (i, action) in ["start", "status", "restart", "stop"].iter().enumerate() {
+        let op = simple(&format!("compose.{action}"));
+        let _ = result(send(&mut ex, "key-a", &format!("op{i}"), "p1", op));
+    }
+
+    // The raised limit buys no resources: a second one is 1 MiB too much.
+    let before = ex.backend.api.mutations();
+    let out = send(&mut ex, "key-a", "r2", "p2", stack.clone());
+    assert_eq!(code(&out), Some(RefusalCode::QuotaExceeded));
+    // Nor does it open the project to another worker.
+    let foreign = send(&mut ex, "key-b", "r3", "p1", simple("compose.stop"));
+    assert_eq!(code(&foreign), Some(RefusalCode::ForeignResource));
+    assert_eq!(ex.backend.api.mutations(), before);
+
+    let _ = result(send(&mut ex, "key-a", "r4", "p1", simple("compose.remove")));
+    let _ = result(send(&mut ex, "key-a", "r5", "p2", stack));
 }
 
 #[test]

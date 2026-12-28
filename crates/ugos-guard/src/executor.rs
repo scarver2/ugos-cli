@@ -12,7 +12,8 @@ use crate::action::ActionClass;
 use crate::audit::{AuditLog, Entry, LogRead, Phase};
 use crate::backend::{Backend, Context, Done};
 use crate::grant::{GrantRecord, GrantUse};
-use crate::ownership::{Managed, Ownership, OwnershipFile};
+use crate::id::CanonicalId;
+use crate::ownership::{Managed, Ownership, OwnershipFile, PendingUpdate};
 use crate::policy::{Allowance, Policy};
 use crate::principal::{IdentityMap, Principal, TransportIdentity};
 use crate::refusal::{Refusal, RefusalCode};
@@ -199,9 +200,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         base.request_id = request.request_id.to_string();
         base.action = request.op.name().to_owned();
         base.resource = request.resource.to_string();
-        if let crate::action::Action::ComposeLogs(p) = &request.op {
-            base.log_read = Some(LogRead::asked(&p.service));
-        }
+        base.log_read = LogRead::asked(&request.op);
 
         if self.audit.seen(request.request_id.as_str()) {
             let r = Refusal::new(RefusalCode::Replay, "the request id was already used");
@@ -234,6 +233,13 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
                     ),
                 ));
             }
+        }
+        if self.ownership.pending_update(&request.resource).is_some() {
+            let r = Refusal::new(
+                RefusalCode::Conflict,
+                "a project update is unresolved; reconcile it before acting",
+            );
+            return Err(self.refuse(base, r));
         }
         if allowance == Allowance::NeedsGrant {
             // The receipt names the grant by its hash only; the token itself
@@ -302,8 +308,10 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         if let Err(r) = self.record(intent) {
             // No project mutation reached the NAS. A failed restoration
             // leaves the pending record in place for operator review.
-            if matches!(request.op, crate::action::Action::ComposeCreate(_))
-                && let Some(snapshot) = previous
+            if matches!(
+                request.op,
+                crate::action::Action::ComposeCreate(_) | crate::action::Action::ComposeUpdate(_)
+            ) && let Some(snapshot) = previous
             {
                 let _ = self.replace_ownership(snapshot);
             }
@@ -334,7 +342,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             result = Err(save_error);
         }
 
-        let result = result.and_then(|done| {
+        let result = self.settle_rollback(&request, result).and_then(|done| {
             self.apply_ownership(
                 &request,
                 class,
@@ -423,7 +431,51 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             let _ = next.retiring_vms.insert(id);
             return self.replace_ownership(next).map(Some);
         }
+        if let crate::action::Action::ComposeUpdate(p) = &request.op {
+            let mut next = self.ownership.clone();
+            let _ = next.updating_projects.insert(
+                request.resource.id.clone(),
+                PendingUpdate {
+                    request: request.request_id.clone(),
+                    template: p.template.clone(),
+                },
+            );
+            return self.replace_ownership(next).map(Some);
+        }
         Ok(None)
+    }
+
+    /// A verified rollback settles an update although the request failed.
+    fn settle_rollback(
+        &mut self,
+        request: &Request,
+        mut result: Result<Done, Refusal>,
+    ) -> Result<Done, Refusal> {
+        if let Err(r) = &mut result
+            && let Some(binding) = r.rolled_back.take()
+        {
+            self.settle_update(request, None, Some(binding))?;
+        }
+        result
+    }
+
+    /// Record how an update ended: the project's new identity, and its new
+    /// revision unless it was rolled back.
+    fn settle_update(
+        &mut self,
+        request: &Request,
+        template: Option<&CanonicalId>,
+        binding: Option<String>,
+    ) -> Result<(), Refusal> {
+        let mut next = self.ownership.clone();
+        let _ = next.updating_projects.remove(&request.resource.id);
+        if let Some(record) = next.managed.get_mut(&request.resource.to_string()) {
+            record.backend_id = binding;
+            if let Some(template) = template {
+                record.template = Some(template.clone());
+            }
+        }
+        self.replace_ownership(next).map(drop)
     }
 
     fn replace_ownership(&mut self, next: Ownership) -> Result<Ownership, Refusal> {
@@ -463,6 +515,8 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
                     .insert(request.resource.id.clone(), size);
             }
             let _ = self.replace_ownership(next)?;
+        } else if let crate::action::Action::ComposeUpdate(p) = &request.op {
+            self.settle_update(request, Some(&p.template), done.backend_id.clone())?;
         } else if removes && managed.is_some() {
             let mut next = self.ownership.clone();
             let _ = next.remove(&request.resource);

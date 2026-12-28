@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::refusal::{Refusal, RefusalCode};
 
-/// Most services one template may hold.
-pub const MAX_SERVICES: usize = 16;
+/// Most services one template may hold unless the operator raises it.
+pub const DEFAULT_MAX_SERVICES: usize = 16;
+/// The highest service limit an operator may set.
+pub const MAX_SERVICES: usize = 64;
 /// Longest command argument, environment value or mount target accepted.
 pub const MAX_VALUE_LEN: usize = 4096;
 /// Most CPU a single service may be given, in thousandths of a core.
@@ -470,18 +472,21 @@ fn check_service(
 }
 
 impl ProjectTemplate {
-    /// Check the template against the image allowlist.
+    /// Check the template against the image allowlist and service limit.
     ///
     /// # Errors
     ///
     /// Refuses with [`RefusalCode::ForbiddenParameter`] for the first rule
     /// the template breaks.
-    pub fn validate(&self, images: &BTreeSet<String>) -> Result<(), Refusal> {
+    pub fn validate(&self, images: &BTreeSet<String>, max_services: usize) -> Result<(), Refusal> {
         if self.services.is_empty() {
             return Err(forbid("a template needs at least one service"));
         }
-        if self.services.len() > MAX_SERVICES {
-            return Err(forbid("a template has too many services"));
+        if self.services.len() > max_services {
+            return Err(forbid(format!(
+                "it has {} services and the limit is {max_services}",
+                self.services.len()
+            )));
         }
         for name in self.volumes.keys() {
             if !is_simple_name(name) {

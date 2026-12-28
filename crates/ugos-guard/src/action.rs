@@ -106,6 +106,17 @@ impl ComposeLogs {
     }
 }
 
+/// Parameters of [`Action::ComposeUpdate`].
+///
+/// The request names the approved revision to move to and nothing else. The
+/// project keeps the host ports and volumes it was created with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeUpdate {
+    /// The approved template revision to move the project to.
+    pub template: CanonicalId,
+}
+
 /// Parameters of [`Action::InventoryList`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,6 +166,9 @@ pub enum Action {
     /// Instantiate an approved Compose template.
     #[serde(rename = "compose.create")]
     ComposeCreate(ComposeCreate),
+    /// Move the project to another approved template revision.
+    #[serde(rename = "compose.update")]
+    ComposeUpdate(ComposeUpdate),
     /// Start the project.
     #[serde(rename = "compose.start")]
     ComposeStart,
@@ -190,6 +204,7 @@ impl Action {
             Self::VmRevert(_) => "vm.revert",
             Self::VmRetire => "vm.retire",
             Self::ComposeCreate(_) => "compose.create",
+            Self::ComposeUpdate(_) => "compose.update",
             Self::ComposeStart => "compose.start",
             Self::ComposeStop => "compose.stop",
             Self::ComposeRestart => "compose.restart",
@@ -212,6 +227,7 @@ impl Action {
             Self::VmStart
             | Self::VmStop(_)
             | Self::VmSnapshot
+            | Self::ComposeUpdate(_)
             | Self::ComposeStart
             | Self::ComposeStop
             | Self::ComposeRestart => ActionClass::Operate,
@@ -233,6 +249,7 @@ impl Action {
             | Self::VmRevert(_)
             | Self::VmRetire => ResourceKind::Vm,
             Self::ComposeCreate(_)
+            | Self::ComposeUpdate(_)
             | Self::ComposeStart
             | Self::ComposeStop
             | Self::ComposeRestart
