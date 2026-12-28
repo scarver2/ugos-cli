@@ -197,7 +197,7 @@ alone and why the guard's action list is closed.
 | Role | May |
 |---|---|
 | `observer` | `inventory.list`, `diagnostics.run`, `telemetry.snapshot`, `compose.status` |
-| `dev_operator` | the observer's actions, plus `vm.create`, `vm.start`, `vm.stop`, `vm.retire`, `compose.create`, `compose.start`, `compose.stop`, `compose.restart`, `compose.remove` |
+| `dev_operator` | the observer's actions, plus `vm.create`, `vm.start`, `vm.stop`, `vm.retire`, `compose.create`, `compose.update`, `compose.start`, `compose.stop`, `compose.restart`, `compose.remove` |
 | `resource_manager` | the dev operator's actions, plus `vm.snapshot`, `vm.revert` |
 | `administrator` | the resource manager's actions; held by the owner alone |
 

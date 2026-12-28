@@ -17,8 +17,8 @@ a flag. The guard:
    already holds,
 4. renders the Compose file itself from the typed template,
 5. hands it to the Docker app's own project API (`CreateProject`,
-   `StartProject`, `StopProject`, `RestartProject`, `GetProjectListV3`,
-   `DownProject`; see [api-docker.md](api-docker.md)),
+   `StartProject`, `StopProject`, `RestartProject`, `UpdateProject`,
+   `GetProjectListV3`, `DownProject`; see [api-docker.md](api-docker.md)),
 6. records the project as owned by the worker, with private evidence of
    its identity, approved template and assigned host ports.
 
@@ -28,6 +28,7 @@ directly. Everything goes through the same UGOS endpoints the web UI uses.
 | Action | Class | What happens |
 |---|---|---|
 | `compose.create` | create | Render from the template, `CreateProject` without starting, verify, record. |
+| `compose.update` | operate | Verify identity, move the running project to another approved revision with `UpdateProject`, verify again. See [Updates](#updates). |
 | `compose.start` | operate | Verify identity, `StartProject`. |
 | `compose.stop` | operate | Verify identity, `StopProject`. |
 | `compose.restart` | operate | Verify identity, `RestartProject`. |
@@ -108,6 +109,8 @@ gets new, empty volumes and never mounts what an earlier project left.
 }
 ```
 
+`image_ids` may be added beside `images`, for [updates](#updates) only.
+
 `enabled` is off unless set; while it is off every compose action is
 refused. `project_root` may be left out, and the Docker app's shared folder
 is used. `max_services` is the most services one template may hold: 16 unless
@@ -144,7 +147,7 @@ every `$` is doubled so Compose interpolation cannot pull the NAS's own
 environment into a container. Each service gets the template's settings plus
 the guard's own: one project network, `cpus`, `mem_limit`, `pids_limit`,
 `security_opt: ["no-new-privileges:true"]`, `restart: "no"` and the labels.
-Nothing else is ever written.
+An update adds `pull_policy: "never"`. Nothing else is ever written.
 
 ## Quotas
 
@@ -181,6 +184,159 @@ ports must set `internal_network: false`.
 If a host port is already taken by something else on the NAS, Docker refuses
 to start the project; see rollback below.
 
+## Updates
+
+`compose.update` moves a project its owner already runs to another approved
+template. The request names that template and nothing else:
+
+```json
+{ "action": "compose.update", "params": { "template": "web-cache-r2" } }
+```
+
+### Revisions
+
+A revision is a template under its own id, for example `web-cache` and
+`web-cache-r2`. Both stay in the configuration while a project may move
+between them. A revision in use is never edited: the ownership record holds
+its hash, so editing it still blocks every action on its projects. The record
+does not remember revisions no project uses any more, so an operator must not
+reuse such an id for other content either.
+
+The guard cannot work out which image id UGOS will report from the pinned
+digest: the digest names a manifest, and on a classic Docker store the id is
+the digest of the image's configuration. The operator therefore approves the
+id as well:
+
+```json
+"image_ids": {
+  "docker.io/library/nginx:1.28@sha256:<manifest digest>": "sha256:<image id>"
+}
+```
+
+Take the id from the image's own manifest (`config.digest`), not from what
+happens to run on the NAS. Every key must be on `images`. Configurations
+without `image_ids` stay valid; they only cannot update.
+
+### What an update may change
+
+The image, command, environment, limits, description and container port
+numbers. The new revision must have the same service names, volumes (with the
+same budget), mounts and `internal_network`. Anything else is refused with
+`forbidden_parameter`, because the UGOS API does not say how it treats the
+containers of a dropped service or a changed volume or network.
+
+- **Host ports** stay exactly as they were. The new revision must publish the
+  same port names, and the ports must still lie in the owner's range. An
+  update never takes, frees or moves a host port, so it cannot collide with
+  another project's. For other ports, create another project.
+- **Volumes** keep their names, which come from the request that created the
+  project. The volume and network definitions sent to UGOS are the same as
+  at creation, labels included (they keep naming the first template), since
+  Compose may offer to recreate a volume, losing its data, when its
+  definition changes. What is written into a container outside a volume is lost.
+- **Quota** is checked for the project's owner with the new revision in place
+  of the old one.
+
+### Sequence
+
+1. Mark the update as pending in the ownership record, then write the intent
+   receipt.
+2. Refuse, sending nothing and clearing the mark again, unless: the project
+   matches the record; both revisions are approved and compatible; the quota
+   holds; an image id is approved for every image of both; every service is
+   running; every running container reports the approved id of the *current*
+   revision; and the images of *both* revisions are already on the NAS. The
+   guard does not pull: a pull by `UpdateProject` could outlast the 30-second
+   request timeout, and without the old images there is no way back. Such a
+   refusal is reported as `failed`, like every refusal after the intent, but
+   nothing has changed.
+3. Send the new revision with `UpdateProject`, once, with
+   `latestImages: false` and `pull_policy: never` for every service, so an
+   image that is missing after all makes the update fail instead of being pulled.
+4. Look at the project every 2 seconds, at most 10 times.
+
+| What the guard sees | What it does |
+|---|---|
+| Right services, every container new, every image id approved, all running, twice in a row | Records the new revision and container ids. `ok`. |
+| The same, but not all running, five times in a row without change | Checks again that the previous revision's images are on the NAS, then sends that revision once and checks it the same way. If that is proven running, records it and answers `failed` with `backend_error`, saying the project is back on the previous revision. |
+| The same, but a previous image is missing or the images cannot be listed | Sends no rollback. The update stays pending. `failed` with `backend_error`. |
+| The same, but the revisions differ in a service whose image id is the same in both | Sends no rollback and says why. The update stays pending. `failed` with `backend_error`. |
+| Anything else: an error or no answer from UGOS, an old container still there, an image id that is missing or wrong, another creation time, a project that is gone or keeps changing, a rollback that is not proven | Sends nothing more. The update stays pending. `failed` with `backend_error`. |
+
+`UpdateProject` always starts the project and `restart` is always `no`, so a
+template with a service that is meant to exit cannot be updated: step 2
+refuses it. A project with a crashed service must be started again first.
+An update that is rolled back can take over a minute; raise
+`UGOS_GUARD_TIMEOUT` in the client accordingly.
+
+### What is proven about the running image
+
+The guard compares the `imageId` that `ContainerListV2` reports for each
+container id with the id the operator approved. That shows UGOS reports the
+approved image for exactly the recorded containers. It does not show more:
+
+- it rests on UGOS's report; the guard has no second source;
+- it does not check that the approved id belongs to the pinned digest. A wrong
+  pair is caught only when no such image, or another one, turns up;
+- it is checked by `compose.update` alone. `compose.create` and the other
+  actions compare container ids and image names, as before;
+- "running" is UGOS's container count. The documented API exposes no health
+  check result, so a service that runs but does not work counts as running.
+
+The image id does not show which revision runs when both use the same image.
+For an update, the guard then relies on new container ids: only one call
+was sent, so whatever replaced the containers is taken to be that call. This
+is an inference about UGOS, not proof of the command, environment or limits
+in effect, and is a live gate below. Once a rollback is sent, two calls are out
+and even that inference fails, because UGOS could act on the first one again.
+So the guard sends a rollback only if every service that differs between the
+revisions also differs in its image id. Otherwise the failed revision is left
+as it is and the update stays pending.
+
+That automatic rollback depends on the "one call, one replacement" gate too:
+the image ids show which revision was seen, not that the first call can no
+longer act. Containers that look settled do not show that a call has finished.
+
+When the id is not reported at all, step 2 refuses and nothing changes.
+
+### Reconciling a pending update
+
+Until it is reconciled, a pending update refuses every action on the project,
+`compose.status` included, with `conflict`, hides it from the inventory and
+stops new allocations by its owner. `ugos-guard verify-audit` lists it
+under `pending_projects` with `update.from` and `update.to`. The guard has no
+command that settles it, and this page gives no recovery procedure. One must be
+written and tested before live use.
+
+**Without an intent** for the request id in the verified audit log, nothing was
+sent, and the entry under `updating_projects` in `ownership.json` can be
+removed. The guard syncs the intent to disk before its first call that
+changes anything, and sends nothing when that fails. This needs the complete
+original log: the hash chain does not show that the end was cut off or that an
+older copy was put back. If that is in doubt, treat the update as sent.
+
+**With an intent**, up to two calls may have been sent: the update and one
+rollback. An operator may record a revision, or clear the pending mark, only
+with both of these:
+
+1. Independent evidence of the configuration that is actually in effect in the
+   running containers: command, environment, limits and image, for every
+   service.
+2. Evidence that UGOS has finished or dropped every call that was sent, and
+   that no delayed one can still run.
+
+**Without both, the update stays pending.** None of the following is enough:
+
+- image ids: two revisions may share them and differ in command, environment
+  or limits;
+- the recorded container ids still being there: a delayed update may still
+  replace them;
+- a project that has not changed for a while, its name, its labels, or the
+  Compose file UGOS stores for it.
+
+Change the record only while no request can reach the guard, and keep a copy
+of the state directory first.
+
 ## Isolation between workers
 
 - Each project has its own bridge network, named after the project and its
@@ -191,7 +347,7 @@ to start the project; see rollback below.
 - Host ports come from disjoint per-principal ranges.
 - Every action other than create needs a project the record says the caller
   owns. The tests check both directions: worker A cannot status, start,
-  stop, restart, remove or create over worker B's project, and B cannot do
+  stop, restart, update, remove or create over worker B's project, and B cannot do
   any of it to A's, and the NAS is not touched by any of those attempts.
 
 ## Identity checks and races
@@ -206,7 +362,7 @@ The official Docker Hub library image may appear by its short name.
 The guard records the creation time, path and container IDs and compares
 them again before status, start, stop, restart or removal. An old name-only
 record needs operator reconciliation. Changes to these fields or the approved
-template block actions. The listing cannot prove the exact image digest or
+template block actions. The project listing cannot prove the exact image digest or
 the contents of the Compose file. UGOS accepts mutations by name and a
 separate writer could replace the project after verification. Before live
 use, isolate the managed namespace from other writers and qualify these
@@ -263,11 +419,36 @@ fails without changing what is already there.
 
 The decision logic is tested offline against a fake of the project API and
 fixtures in the documented response shape, through the real executor:
-lifecycle, both directions of cross-worker denial, every forbidden setting
+lifecycle, updates with every failure in the table above, both directions of cross-worker denial, every forbidden setting
 above, quotas, gone and replaced projects, replay, crash recovery, ambiguous
 create recovery and ownership cleanup.
 
-These need a real NAS and are not yet verified:
+Before `compose.update` is used live, each of these gates must be met. The code
+and its offline tests cannot meet them:
+
+- **Running is not health.** The guard sees only that containers run. Something
+  else must show that the new revision works.
+- **A rollback does not undo changes to volume data.** The previous revision
+  gets the volumes as the failed one left them. Each revision change needs a
+  backup, or proof that the old revision can still use the data.
+- **The approved image id must match the pinned manifest.** For every entry of
+  `image_ids`, show that the id is the `config.digest` of the manifest the
+  digest names, for the NAS's platform.
+- **Total capacity.** Quotas are per owner. Show that the NAS can carry the sum
+  of all owners' quotas beside its other work.
+- **No other writers** in the managed namespace: no person, app or automation
+  changes the guard's projects, containers or images while it is in use.
+- **One call, one replacement.** Show that `UpdateProject` applies the content
+  it was sent whenever it replaces the containers, that it replaces them at
+  most once per call, and that a call which seems finished cannot act later,
+  also after an error, a lost connection or a Docker app restart. If this
+  cannot be shown, automatic rollback must be disabled before live use. That
+  a call has finished must not be inferred from polling instead. There is no
+  setting for it: disabling it takes a code change.
+- **No pull.** Show that UGOS honours `pull_policy: never`.
+- **A tested recovery procedure** for a pending update.
+
+These also need a real NAS and are not yet verified:
 
 - that `CreateProject` with `runProject: false` creates without starting;
 - that UGOS accepts the JSON-form Compose file;
@@ -276,6 +457,17 @@ These need a real NAS and are not yet verified:
 - whether unstarted projects expose stable container IDs and creation
   timestamps, and whether `originalTotal` covers the complete list,
 - whether a project is still listed after `DownProject`;
+- that `UpdateProject` accepts the JSON-form Compose file, replaces every
+  container when only labels or the image differ, keeps named volumes, and
+  keeps the project's folder and `createTime`. If `createTime` changes, every
+  update ends pending;
+- whether `UpdateProject` answers before the containers are replaced, and
+  whether 20 seconds are enough for it to finish;
+- that `ContainerListV2` reports a full `imageId` and the same `containerId`
+  as the project listing, and that its `originalTotal` covers all containers;
+- that `status` is 1 when all services run, and what it is when one exited;
+- that Compose finds an image pinned by digest when it was loaded from an
+  archive rather than pulled;
 - that Docker enforces `cpus`, `mem_limit` and `pids_limit` on the UGOS
   engine.
 

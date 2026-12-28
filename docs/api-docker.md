@@ -51,7 +51,10 @@ All endpoints require authentication (see api-auth.md).
 ### ContainerListV2
 - **Method**: POST
 - **Body**: `{pageNum: 1, pageSize: 20}`
-- **Response**: `{data: {originalTotal: N, result: [Container], total: N}}`
+- **Response**: `{data: {originalTotal: N, result: [Container], total: N}}`. Each
+  container carries `containerId`, `imageId`, `imageName`, `version`, `status`
+  and `projectName`, among others. `imageId` is `sha256:<hex>`; whether it is the
+  configuration digest has not been checked for this call.
 
 ### ShowContainerList
 - **Method**: POST

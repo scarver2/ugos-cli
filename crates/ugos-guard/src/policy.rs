@@ -59,6 +59,11 @@ pub const KNOWN_ACTIONS: &[(&str, ResourceKind, ActionClass)] = &[
         ActionClass::Create,
     ),
     (
+        "compose.update",
+        ResourceKind::ComposeProject,
+        ActionClass::Operate,
+    ),
+    (
         "compose.start",
         ResourceKind::ComposeProject,
         ActionClass::Operate,
@@ -150,6 +155,7 @@ const DEV_OPERATOR: &[&str] = &[
     "vm.stop",
     "vm.retire",
     "compose.create",
+    "compose.update",
     "compose.start",
     "compose.stop",
     "compose.restart",

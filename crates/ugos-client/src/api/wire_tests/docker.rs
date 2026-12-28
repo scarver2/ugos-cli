@@ -47,6 +47,27 @@ async fn compose_inventory_distinguishes_empty_from_unproven_absence() {
 }
 
 #[tokio::test]
+async fn a_complete_container_listing_adds_up_to_the_reported_total() {
+    let _guard = lock().await;
+    let path = "docker/container/ContainerListV2";
+    let rows = json!([{"containerId":"a","imageId":"sha256:1"},{"containerId":"b"}]);
+    let (mock, c) = connect(vec![reply(path, json!({"originalTotal":2,"result":rows}))]).await;
+    let all = c.complete_container_list().await.unwrap();
+    assert_eq!(all[0].image_id, "sha256:1");
+    assert_eq!(all[1].image_id, "");
+    post(&mock, path, &json!({"pageNum":1,"pageSize":100}));
+    // The second page repeats the first, so the total is never made up.
+    for data in [
+        json!({"originalTotal":4,"result":rows}),
+        json!({"originalTotal":1,"result":rows}),
+        json!({"originalTotal":1,"result":null}),
+    ] {
+        let (_mock, c) = connect(vec![reply(path, data)]).await;
+        assert!(c.complete_container_list().await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn compose_create_update_and_down_keep_distinct_flags() {
     let _guard = lock().await;
     let (mock, c) = connect(vec![]).await;

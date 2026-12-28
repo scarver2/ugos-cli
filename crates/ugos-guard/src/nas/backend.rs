@@ -58,6 +58,7 @@ const fn area(action: &Action) -> Area {
         | Action::VmRevert(_)
         | Action::VmRetire => Area::Vm,
         Action::ComposeCreate(_)
+        | Action::ComposeUpdate(_)
         | Action::ComposeStart
         | Action::ComposeStop
         | Action::ComposeRestart
@@ -103,7 +104,11 @@ pub fn inventory(ctx: &Context<'_>, kind: ResourceKind) -> Value {
     let items: Vec<Value> = ctx
         .ownership
         .owned_by(&ctx.principal.id)
-        .filter(|m| m.resource.kind == kind && m.backend_id.is_some())
+        .filter(|m| {
+            m.resource.kind == kind
+                && m.backend_id.is_some()
+                && ctx.ownership.pending_update(&m.resource).is_none()
+        })
         .map(|m| {
             json!({
                 "id": m.resource.id,

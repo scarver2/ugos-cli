@@ -6,7 +6,7 @@ use crate::client::UgosClient;
 use crate::error::{Result, UgosError};
 use crate::types::common::ResultWrapper;
 use crate::types::docker::{
-    ComposeProject, ComposeProjectPage, ContainerDetail, ContainerPage, DockerImage,
+    ComposeProject, ComposeProjectPage, Container, ContainerDetail, ContainerPage, DockerImage,
     DockerOverview, ImagePage, Mirror, RegistryCredentials,
 };
 
@@ -512,6 +512,28 @@ impl UgosClient {
         })
     }
 
+    /// Every container on the NAS, for guard checks that join on their ids.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a list that does not add up to UGOS's own total, a container
+    /// without an id and an id listed twice.
+    pub async fn complete_container_list(&self) -> Result<Vec<Container>> {
+        const PAGE: u32 = 100;
+        const MAX_PAGES: u32 = 50;
+        let mut all: Vec<Container> = Vec::new();
+        for number in 1..=MAX_PAGES {
+            let page = self.container_list(number, PAGE).await?;
+            let rows = page.result.unwrap_or_default();
+            let last = rows.is_empty();
+            all.extend(rows);
+            if last || usize::try_from(page.original_total).is_ok_and(|n| all.len() >= n) {
+                return complete_containers(page.original_total, all);
+            }
+        }
+        complete_containers(-1, all)
+    }
+
     /// Poll the container list until `name` appears, for containers UGOS is
     /// still creating asynchronously in the background.
     async fn wait_for_container(&self, name: &str) -> Result<()> {
@@ -601,6 +623,19 @@ fn complete_projects(page: ComposeProjectPage) -> Result<Vec<ComposeProject>> {
     Ok(projects)
 }
 
+fn complete_containers(total: i64, containers: Vec<Container>) -> Result<Vec<Container>> {
+    let ids: std::collections::BTreeSet<_> = containers.iter().map(|c| &c.container_id).collect();
+    if usize::try_from(total).ok() != Some(containers.len())
+        || ids.len() != containers.len()
+        || ids.iter().any(|id| id.trim().is_empty())
+    {
+        return Err(UgosError::OperationFailed(
+            "incomplete container listing".into(),
+        ));
+    }
+    Ok(containers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,6 +695,21 @@ mod tests {
         assert_eq!(mock.ending_with("/verify/login").len(), 2);
     }
 
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn incomplete_or_ambiguous_container_listings_are_rejected() {
+        let list = |ids: &[&str]| -> Vec<Container> {
+            ids.iter()
+                .map(|id| serde_json::from_value(serde_json::json!({"containerId": id})).unwrap())
+                .collect()
+        };
+        assert_eq!(complete_containers(2, list(&["a", "b"])).unwrap().len(), 2);
+        assert!(complete_containers(3, list(&["a", "b"])).is_err());
+        assert!(complete_containers(-1, list(&[])).is_err());
+        assert!(complete_containers(2, list(&["a", "a"])).is_err());
+        assert!(complete_containers(2, list(&["a", ""])).is_err());
+    }
+
     #[tokio::test]
     #[allow(clippy::unwrap_used)]
     async fn guarded_project_mutations_are_never_replayed_on_expiry() {
@@ -670,6 +720,7 @@ mod tests {
             "StartProject",
             "StopProject",
             "RestartProject",
+            "UpdateProject",
             "DownProject",
         ] {
             let mock = Mock::spawn(Script {
@@ -697,6 +748,7 @@ mod tests {
                 "StartProject" => client.project_start("dev").await,
                 "StopProject" => client.project_stop("dev").await,
                 "RestartProject" => client.project_restart("dev").await,
+                "UpdateProject" => client.project_update("dev", "{}", false).await,
                 _ => client.project_remove("dev", false).await,
             };
             assert!(matches!(result, Err(UgosError::LoginExpired)), "{endpoint}");
