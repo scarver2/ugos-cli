@@ -258,8 +258,10 @@ not cover signing in or listing the projects. The state lock is held
 meanwhile, so other requests wait for a log read as for any other action.
 
 - `complete` is true only when UGOS closed the stream normally and nothing
-  was dropped. Without it, newer lines may exist.
-- `truncated` is true when text is known to have been dropped or left unread.
+  was dropped. Without it, newer lines may exist. A connection that just ends,
+  or a log message without a text, counts as `broken`, not as the end.
+- `truncated` reports known loss only: text was dropped, or the read was cut
+  short. `truncated: false` does not mean that the log is complete.
 - `stopped` says why reading ended. `end`: UGOS closed the stream. `pause`:
   nothing came for 0.7 seconds, which proves nothing, because a stalled NAS
   looks the same as a quiet application; `complete` is then always false.
@@ -289,8 +291,10 @@ As a precaution the guard replaces environment values of the project's own
 template with `[redacted]` where they appear exactly, because the worker is
 not shown the template. Overlapping matches are replaced as one. A template
 with such a value that holds a line break, or any other character the guard
-replaces in log text, cannot be redacted reliably; its projects' logs are
-refused before any log is opened.
+replaces in log text, cannot be redacted reliably. The same goes for one with
+more than 256 different values of 8 bytes or more, because the time to search
+for them has to stay bounded. The logs of its projects are refused before any
+log is opened.
 
 This is best effort and **not a secret boundary**: it misses values shorter
 than 8 bytes, values that were encoded, split over lines or run into a terminal

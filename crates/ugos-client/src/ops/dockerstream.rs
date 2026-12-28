@@ -62,8 +62,8 @@ impl LogStream {
 
     /// As [`LogStream::container`], but the stream breaks at a message
     /// longer than `max_message` bytes, so no single message can fill the
-    /// memory, and `None` from [`LogStream::next_text`] means the NAS closed
-    /// the stream normally. `id` must be the container's full id.
+    /// memory. A log message without a text is an error, and `None` from
+    /// [`LogStream::next_text`] means the NAS closed the stream normally. `id` must be the container's full id.
     ///
     /// # Errors
     ///
@@ -125,11 +125,14 @@ impl LogStream {
             match data["code"].as_i64() {
                 Some(2001) => self.socket.send_json(&pong(self.kind)).await?,
                 Some(2002) => {}
-                Some(200) => {
-                    if let Some(text) = data["text"].as_str().filter(|t| !t.is_empty()) {
-                        return Ok(Some(text.to_owned()));
+                Some(200) => match data["text"].as_str() {
+                    Some("") => {}
+                    Some(text) => return Ok(Some(text.to_owned())),
+                    None if self.socket.is_strict() => {
+                        return Err(UgosError::Socket("a log message has no text".to_owned()));
                     }
-                }
+                    None => {}
+                },
                 other => {
                     let msg = data["msg"].as_str().unwrap_or("");
                     return Err(UgosError::Socket(format!(
@@ -244,6 +247,7 @@ mod tests {
 
     use futures_util::{SinkExt, StreamExt};
     use serde_json::json;
+    use tokio::io::AsyncWriteExt;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::protocol::frame::{
         CloseFrame, Frame,
@@ -261,6 +265,21 @@ mod tests {
 
     /// Open a limited stream to a loopback server that sends `messages`.
     async fn stream(messages: Vec<Message>, max_message: usize) -> LogStream {
+        stream_then(messages, max_message, End::Wait).await
+    }
+
+    /// What the server does after its last message.
+    #[derive(Debug, Clone, Copy)]
+    enum End {
+        /// Wait for the client to hang up.
+        Wait,
+        /// End the TLS connection properly, without a WebSocket close.
+        CloseTls,
+        /// Drop the TCP connection.
+        Drop,
+    }
+
+    async fn stream_then(messages: Vec<Message>, max_message: usize, end: End) -> LogStream {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (acceptor, _) = crate::registry::behavior::identity();
@@ -271,7 +290,11 @@ mod tests {
             for message in messages {
                 let _ = socket.send(message).await;
             }
-            while let Some(Ok(_)) = socket.next().await {}
+            match end {
+                End::Wait => while let Some(Ok(_)) = socket.next().await {},
+                End::CloseTls => socket.get_mut().shutdown().await.unwrap(),
+                End::Drop => {}
+            }
         });
         let client = UgosClient::from_session(
             "127.0.0.1",
@@ -317,6 +340,8 @@ mod tests {
         let mut source = stream(vec![text("a"), close(CloseCode::Normal)], 4096).await;
         assert_eq!(source.next_text().await.unwrap().unwrap(), "a");
         assert_eq!(source.next_text().await.unwrap(), None);
+        // The end is reported once; what follows it is not another one.
+        assert!(source.next_text().await.is_err());
         for last in [
             close(CloseCode::Error),
             Message::Close(None),
@@ -330,6 +355,44 @@ mod tests {
                 .await
                 .unwrap();
             assert!(next.is_err(), "{last:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_just_ends_is_not_the_end_of_a_limited_stream() {
+        for end in [End::CloseTls, End::Drop] {
+            for messages in [vec![], vec![text("a")]] {
+                let count = messages.len();
+                let mut source = stream_then(messages, 4096, end).await;
+                for _ in 0..count {
+                    assert_eq!(source.next_text().await.unwrap().unwrap(), "a");
+                }
+                // The WebSocket library reports the break once and a bare end
+                // from then on, which must not pass for a normal one.
+                for _ in 0..2 {
+                    assert!(source.next_text().await.is_err(), "{end:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_log_message_without_a_text_breaks_a_limited_stream() {
+        let frame = |data: serde_json::Value| {
+            Message::text(json!({"type": "docker-log", "data": data}).to_string())
+        };
+        for bad in [
+            json!({"code": 200}),
+            json!({"code": 200, "text": null}),
+            json!({"code": 200, "text": 5}),
+            json!({"code": 200, "text": ["bad-text"]}),
+        ] {
+            let messages = vec![text("a"), text(""), frame(bad.clone()), text("b")];
+            let mut source = stream(messages, 4096).await;
+            // An empty text is a text, and is passed over.
+            assert_eq!(source.next_text().await.unwrap().unwrap(), "a");
+            let error = source.next_text().await.unwrap_err().to_string();
+            assert!(!error.contains("bad-text"), "{error}");
         }
     }
 

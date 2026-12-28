@@ -55,8 +55,9 @@ impl Socket {
 
     /// As [`Socket::open`], but a message longer than `max_message` bytes
     /// breaks the connection instead of being buffered. A message that is
-    /// not JSON and a close other than a normal one are errors too, so `None`
-    /// means that everything the NAS had to send was read.
+    /// not JSON is an error too, and so is every end of the connection but a
+    /// normal close, so `None` means that everything the NAS had to send was
+    /// read. It is returned once; reading on after it is an error.
     ///
     /// # Errors
     ///
@@ -147,6 +148,9 @@ impl Socket {
                 {
                     return Err(fail("the connection was not closed normally"));
                 }
+                None if self.strict => {
+                    return Err(fail("the connection ended without a close"));
+                }
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
                 Some(Err(_)) => return Err(fail("the connection broke")),
                 Some(Ok(Message::Text(text))) => {
@@ -169,6 +173,11 @@ impl Socket {
                 Some(Ok(_)) => {}
             }
         }
+    }
+
+    /// Whether this is a [`Socket::open_limited`] connection.
+    pub(crate) const fn is_strict(&self) -> bool {
+        self.strict
     }
 
     /// Close the connection. Errors are dropped: it is going away anyway.
