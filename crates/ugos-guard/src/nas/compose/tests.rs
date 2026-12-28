@@ -6,7 +6,9 @@
     clippy::needless_pass_by_value
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+mod update;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::sync::Mutex;
 
@@ -120,6 +122,16 @@ struct FakeNas {
     fail_create: bool,
     still_listed: bool,
     started_on_create: bool,
+    /// Image id per container id.
+    images: Mutex<BTreeMap<String, String>>,
+    /// Image ids present on the NAS.
+    local: Mutex<BTreeSet<String>>,
+    /// How the next updates go; one that is not scripted succeeds.
+    updates: Mutex<VecDeque<update::Script>>,
+    /// Fail listing local images from this many calls on.
+    local_fails_after: Mutex<Option<usize>>,
+    /// A project state that lands after so many pauses.
+    later: Mutex<Option<(u32, ComposeProject)>>,
 }
 
 impl FakeNas {
@@ -133,7 +145,12 @@ impl FakeNas {
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| !matches!(c.split(' ').next(), Some("list" | "check" | "root")))
+            .filter(|c| {
+                !matches!(
+                    c.split(' ').next(),
+                    Some("list" | "check" | "root" | "images" | "local")
+                )
+            })
             .cloned()
             .collect()
     }
@@ -186,6 +203,7 @@ impl ProjectApi for FakeNas {
             listed.run_container_sum = 1;
         }
         self.put(listed);
+        self.record_images(name, &doc);
         let _ = self
             .contents
             .lock()
@@ -199,7 +217,40 @@ impl ProjectApi for FakeNas {
 
     async fn start(&self, name: &str) -> Result<(), String> {
         self.call(format!("start {name}"));
+        if let Some(p) = self.projects.lock().unwrap().get_mut(name) {
+            p.status = 1;
+            p.run_container_sum = p.container_sum;
+        }
         Ok(())
+    }
+
+    async fn update(&self, name: &str, content: &str) -> Result<(), String> {
+        self.call(format!("update {name}"));
+        self.run_update(name, content).await
+    }
+
+    async fn container_images(&self) -> Result<BTreeMap<String, String>, String> {
+        self.call("images".into());
+        Ok(self.images.lock().unwrap().clone())
+    }
+
+    async fn local_images(&self) -> Result<BTreeSet<String>, String> {
+        self.call("local".into());
+        let calls = self.calls.lock().unwrap().clone();
+        let looks = calls.iter().filter(|c| *c == "local").count();
+        if self
+            .local_fails_after
+            .lock()
+            .unwrap()
+            .is_some_and(|n| looks > n)
+        {
+            return Err("secret detail".into());
+        }
+        Ok(self.local.lock().unwrap().clone())
+    }
+
+    async fn pause(&self) {
+        self.tick();
     }
 
     async fn stop(&self, name: &str) -> Result<(), String> {
@@ -332,7 +383,7 @@ fn fixture_config_loads_and_renders_only_guard_keys() {
         &id("r1"),
     );
     let ports = BTreeMap::from([("http".to_owned(), 20_001)]);
-    let text = render(template, &names, &ports);
+    let text = render(template, &names, &ports, false);
     let doc: Value = serde_json::from_str(&text).unwrap();
 
     assert_eq!(doc["name"], "guard-p1");
