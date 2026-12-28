@@ -128,6 +128,8 @@ struct FakeNas {
     local: Mutex<BTreeSet<String>>,
     /// How the next updates go; one that is not scripted succeeds.
     updates: Mutex<VecDeque<update::Script>>,
+    /// Fail listing local images from this many calls on.
+    local_fails_after: Mutex<Option<usize>>,
     /// A project state that lands after so many pauses.
     later: Mutex<Option<(u32, ComposeProject)>>,
 }
@@ -234,6 +236,16 @@ impl ProjectApi for FakeNas {
 
     async fn local_images(&self) -> Result<BTreeSet<String>, String> {
         self.call("local".into());
+        let calls = self.calls.lock().unwrap().clone();
+        let looks = calls.iter().filter(|c| *c == "local").count();
+        if self
+            .local_fails_after
+            .lock()
+            .unwrap()
+            .is_some_and(|n| looks > n)
+        {
+            return Err("secret detail".into());
+        }
         Ok(self.local.lock().unwrap().clone())
     }
 
@@ -371,7 +383,7 @@ fn fixture_config_loads_and_renders_only_guard_keys() {
         &id("r1"),
     );
     let ports = BTreeMap::from([("http".to_owned(), 20_001)]);
-    let text = render(template, &names, &ports);
+    let text = render(template, &names, &ports, false);
     let doc: Value = serde_json::from_str(&text).unwrap();
 
     assert_eq!(doc["name"], "guard-p1");

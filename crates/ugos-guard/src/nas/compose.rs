@@ -809,7 +809,7 @@ async fn create<A: ProjectApi + Sync>(
         r.create_not_sent = true;
         r
     })?;
-    let content = render::render(template, &names, &ports);
+    let content = render::render(template, &names, &ports, false);
     let expected = Expected {
         name: &name,
         path: &path,

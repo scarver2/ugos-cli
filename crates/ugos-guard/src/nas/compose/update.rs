@@ -10,7 +10,9 @@
 //!   keeps running. The new identity goes on record.
 //! - **not running**: the same proof, except that the containers do not run.
 //!   The update certainly happened and certainly failed, so the previous
-//!   revision is sent once, and must pass the same checks.
+//!   revision is sent once, and must pass the same checks. It is not sent
+//!   when its images are gone, and not taken as proven when the image ids
+//!   could not tell it from the failed revision ([`told_apart`]).
 //! - **anything else** is ambiguous. Nothing more is sent, and the update
 //!   stays pending in the ownership record for an operator.
 
@@ -134,6 +136,37 @@ async fn verify_images<A: ProjectApi + Sync>(
     Ok(())
 }
 
+/// Check that every image of `revision` is on the NAS already. A pull would
+/// outlast the client's request timeout and leave the update uncertain.
+async fn require_local<A: ProjectApi + Sync>(
+    api: &A,
+    revision: &Revision<'_>,
+) -> Result<(), Refusal> {
+    let local = api
+        .local_images()
+        .await
+        .map_err(|e| super::backend("list images", &e))?;
+    match revision.images.iter().find(|(_, id)| !local.contains(*id)) {
+        None => Ok(()),
+        Some((name, _)) => Err(conflict(format!(
+            "the approved image for container {name:?} is not on the NAS; an operator must load it first"
+        ))),
+    }
+}
+
+/// Whether the image ids alone show which of two revisions of `project` runs:
+/// every service that differs must differ in its image id too.
+///
+/// Once a rollback is sent, two calls are out. If UGOS acted on the first one
+/// again, its new containers would look just like those of the rollback.
+fn told_apart(project: &str, a: &Revision<'_>, b: &Revision<'_>) -> bool {
+    a.template.services.iter().all(|(service, spec)| {
+        let container = format!("{project}-{service}-1");
+        b.template.services.get(service) == Some(spec)
+            || a.images.get(&container) != b.images.get(&container)
+    })
+}
+
 const fn is_running(project: &ComposeProject) -> bool {
     project.status == 1 && project.run_container_sum == project.container_sum
 }
@@ -199,7 +232,7 @@ async fn prepare<'a, A: ProjectApi + Sync>(
         names.origin = origin.to_string();
         Ok::<_, Refusal>(Revision {
             template,
-            content: render::render(template, &names, &ports),
+            content: render::render(template, &names, &ports, true),
             images: approved_images(config, &current.name, template)?,
         })
     };
@@ -215,17 +248,9 @@ async fn prepare<'a, A: ProjectApi + Sync>(
         ));
     }
     verify_images(api, &current.project, &old.images).await?;
-    // A pull would outlast the client's request timeout and leave the
-    // update uncertain, so the image has to be there first.
-    let local = api
-        .local_images()
-        .await
-        .map_err(|e| super::backend("list images", &e))?;
-    if let Some((name, _)) = new.images.iter().find(|(_, id)| !local.contains(*id)) {
-        return Err(conflict(format!(
-            "the approved image for container {name:?} is not on the NAS; an operator must load it first"
-        )));
-    }
+    // The old images too: without them there is no way back.
+    require_local(api, &new).await?;
+    require_local(api, &old).await?;
     Ok(Plan {
         current,
         from,
@@ -356,9 +381,18 @@ pub(super) async fn update<A: ProjectApi + Sync>(
     };
 
     seen.extend(container_ids(&failed).into_values());
+    require_local(api, &old).await.map_err(|_| {
+        Refusal::new(
+            RefusalCode::BackendError,
+            "the new revision did not stay running and no rollback was sent, because the previous images are not confirmed on the NAS; reconcile before acting on the project",
+        )
+    })?;
     api.update(name, &old.content)
         .await
         .map_err(|_| uncertain("the rollback of a failed update"))?;
+    if !told_apart(name, &old, &new) {
+        return Err(uncertain("the rollback of a failed update"));
+    }
     let Settled::Running(project) = settle(api, &before, &old, &seen).await else {
         return Err(uncertain("the rollback of a failed update"));
     };

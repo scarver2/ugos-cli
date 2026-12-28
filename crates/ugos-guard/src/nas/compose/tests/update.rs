@@ -24,8 +24,13 @@ pub enum Script {
     Run,
     /// Replace the containers, which then exit.
     Exit,
-    /// Replace the containers only after UGOS has been looked at twice.
-    Slow,
+    /// Replace the containers only at that look.
+    Late(u32),
+    /// Replace the containers, which exit; replace them again at that look
+    /// after the call, and run them.
+    ExitThenAgain(u32),
+    /// Replace the containers, which exit, and lose this image.
+    ExitAndLose(&'static str),
     /// Run the new containers, one of which exits after the first look.
     ExitLater,
     /// Replace the containers, with one from another image.
@@ -108,7 +113,7 @@ impl FakeNas {
         p.status = 1;
         p.run_container_sum = p.container_sum;
         match &script {
-            Script::Exit => {
+            Script::Exit | Script::ExitThenAgain(_) | Script::ExitAndLose(_) => {
                 p.status = 2;
                 p.run_container_sum -= 1;
             }
@@ -117,10 +122,23 @@ impl FakeNas {
             _ => {}
         }
         match &script {
-            Script::Slow => {
+            Script::Late(look) => {
                 self.record_containers(&p, &doc);
-                let _ = self.later.lock().unwrap().insert((3, p));
+                let _ = self.later.lock().unwrap().insert((*look, p));
                 return Ok(());
+            }
+            Script::ExitThenAgain(look) => {
+                let mut again = p.clone();
+                for c in again.container_list.iter_mut().flatten() {
+                    c.container_id = format!("again-{}", c.container_id);
+                }
+                again.run_container_sum = again.container_sum;
+                again.status = 1;
+                self.record_containers(&again, &doc);
+                let _ = self.later.lock().unwrap().insert((*look, again));
+            }
+            Script::ExitAndLose(image) => {
+                let _ = self.local.lock().unwrap().remove(&image_id(image));
             }
             Script::ExitLater => {
                 let mut exited = p.clone();
@@ -178,6 +196,26 @@ fn revisions() -> Value {
     next["services"]["web"]["memory_mib"] = json!(512);
     v["templates"]["web-cache-r2"] = next;
     v
+}
+
+/// The same, but the second revision differs in command, environment and
+/// memory only, so both report the same image ids.
+fn same_images() -> Value {
+    let mut v = revisions();
+    let mut next = v["templates"]["web-cache"].clone();
+    next["services"]["web"]["command"] = json!(["nginx-debug"]);
+    next["services"]["web"]["environment"] = json!({"MODE": "next"});
+    next["services"]["web"]["memory_mib"] = json!(512);
+    v["templates"]["web-cache-r2"] = next;
+    v
+}
+
+/// What an update sends for a revision `create` rendered as `doc`.
+fn never_pulling(mut doc: Value) -> Value {
+    for service in doc["services"].as_object_mut().unwrap().values_mut() {
+        service["pull_policy"] = json!("never");
+    }
+    doc
 }
 
 fn reference(name: &str) -> ResourceRef {
@@ -255,6 +293,9 @@ fn an_update_moves_the_project_and_keeps_volumes_network_and_ports() {
     assert_eq!(out["image_ids"]["guard-p1-web-1"], image_id(NGINX2));
     let second = ex.backend.api.doc("guard-p1");
     assert_eq!(second["services"]["web"]["image"], NGINX2);
+    assert_eq!(second["services"]["web"]["pull_policy"], "never");
+    // Creating a project may still pull.
+    assert_eq!(first["services"]["web"]["pull_policy"], Value::Null);
     assert_eq!(
         second["services"]["web"]["ports"],
         json!([{"target": 8080, "published": "20001", "protocol": "tcp"}])
@@ -285,7 +326,7 @@ fn an_update_moves_the_project_and_keeps_volumes_network_and_ports() {
     let _ = result(send(&mut ex, "key-a", "s1", "p1", simple("compose.status")));
     let _ = result(send(&mut ex, "key-a", "u2", "p1", to("web-cache")));
     let third = ex.backend.api.doc("guard-p1");
-    assert_eq!(third, first);
+    assert_eq!(third, never_pulling(first));
     let removed = result(send(&mut ex, "key-a", "rm", "p1", simple("compose.remove")));
     assert_eq!(
         removed["volumes_left"],
@@ -480,7 +521,7 @@ fn an_isolated_network_cannot_be_opened_by_an_update() {
 #[test]
 fn a_project_that_is_not_as_recorded_and_running_is_not_updated() {
     type Edit = fn(&FakeNas);
-    let cases: [(&str, Edit); 5] = [
+    let cases: [(&str, Edit); 7] = [
         ("stopped", |nas| {
             let mut p = nas.projects.lock().unwrap()["guard-p1"].clone();
             p.run_container_sum = 1;
@@ -494,6 +535,12 @@ fn a_project_that_is_not_as_recorded_and_running_is_not_updated() {
         ("gone", |nas| nas.projects.lock().unwrap().clear()),
         ("new image not loaded", |nas| {
             let _ = nas.local.lock().unwrap().remove(&image_id(NGINX2));
+        }),
+        ("old image no longer loaded", |nas| {
+            let _ = nas.local.lock().unwrap().remove(&image_id(NGINX));
+        }),
+        ("unchanged image no longer loaded", |nas| {
+            let _ = nas.local.lock().unwrap().remove(&image_id(REDIS));
         }),
         ("no image ids reported", |nas| {
             nas.images
@@ -551,7 +598,7 @@ fn an_ambiguous_update_stays_pending_and_is_never_repeated_or_rolled_back() {
 #[test]
 fn an_update_that_lands_late_is_waited_for() {
     let mut ex = running();
-    ex.backend.api.script([Script::Slow]);
+    ex.backend.api.script([Script::Late(3)]);
     let _ = result(update(&mut ex, "key-a", "u1", "p1"));
 }
 
@@ -575,7 +622,7 @@ fn a_revision_that_does_not_run_is_rolled_back_once() {
         panic!("expected failure, got {out:?}");
     };
     assert!(refusal.message.contains("back on web-cache"), "{refusal}");
-    assert_eq!(ex.backend.api.doc("guard-p1"), first);
+    assert_eq!(ex.backend.api.doc("guard-p1"), never_pulling(first));
     assert_eq!(
         ex.backend.api.mutations(),
         [BEFORE[0], BEFORE[1], "update guard-p1", "update guard-p1"]
@@ -607,14 +654,146 @@ fn a_rollback_that_is_not_proven_stays_pending() {
 
 #[test]
 fn failed_containers_that_run_after_all_are_not_taken_for_a_rollback() {
-    // Both revisions use the same images, so only the container ids tell.
+    // Two ids for the same services, so only the container ids tell.
     let mut v = revisions();
-    v["templates"]["web-cache-r2"]["services"]["web"]["image"] = json!(NGINX);
+    v["templates"]["web-cache-r2"]["services"] = v["templates"]["web-cache"]["services"].clone();
     let mut ex = running_with(v);
     ex.backend.api.script([Script::Exit, Script::Revive]);
     let out = update(&mut ex, "key-a", "u1", "p1");
     assert_eq!(code(&out), Some(RefusalCode::BackendError));
     assert_pending(&mut ex, "u1");
+}
+
+#[test]
+fn an_update_between_revisions_with_the_same_images_needs_new_containers() {
+    let mut ex = running_with(same_images());
+    let _ = result(update(&mut ex, "key-a", "u1", "p1"));
+    let record = ex.ownership.get(&reference("p1")).unwrap();
+    assert_eq!(record.template, Some(id("web-cache-r2")));
+    assert!(ex.ownership.updating_projects.is_empty());
+
+    for script in [Script::Ignore, Script::Partial] {
+        let mut ex = running_with(same_images());
+        ex.backend.api.script([script]);
+        let out = update(&mut ex, "key-a", "u1", "p1");
+        assert_eq!(code(&out), Some(RefusalCode::BackendError));
+        assert_eq!(ex.backend.api.mutations().len(), 3);
+        assert_pending(&mut ex, "u1");
+    }
+}
+
+#[test]
+fn a_rollback_between_revisions_with_the_same_images_is_sent_but_never_proven() {
+    // One service that image ids cannot tell apart is enough.
+    let mut mixed = revisions();
+    mixed["templates"]["web-cache-r2"]["services"]["cache"]["memory_mib"] = json!(129);
+    for config in [same_images(), mixed] {
+        // The rollback works, or is ignored while the update runs once more.
+        for scripts in [
+            [Script::Exit, Script::Run],
+            [Script::ExitThenAgain(6), Script::Ignore],
+        ] {
+            let mut ex = running_with(config.clone());
+            ex.backend.api.script(scripts);
+            let out = update(&mut ex, "key-a", "u1", "p1");
+            let Outcome::Failed { refusal } = &out else {
+                panic!("expected failure, got {out:?}");
+            };
+            assert!(refusal.message.contains("rollback"), "{refusal}");
+            assert_eq!(ex.backend.api.mutations().len(), 4);
+            for _ in 0..3 {
+                ex.backend.api.tick();
+            }
+            assert_pending(&mut ex, "u1");
+        }
+    }
+}
+
+#[test]
+fn an_update_that_lands_after_the_last_look_stays_pending() {
+    for config in [revisions(), same_images()] {
+        let mut ex = running_with(config);
+        let late = super::super::update::SETTLE_READS + 1;
+        ex.backend.api.script([Script::Late(late)]);
+        let out = update(&mut ex, "key-a", "u1", "p1");
+        assert_eq!(code(&out), Some(RefusalCode::BackendError));
+        assert_pending(&mut ex, "u1");
+        ex.backend.api.tick();
+        assert!(ex.backend.api.later.lock().unwrap().is_none());
+        assert_pending(&mut ex, "u1");
+        assert_eq!(ex.backend.api.mutations().len(), 3);
+    }
+}
+
+#[test]
+fn an_update_that_lands_again_around_the_rollback_is_never_recorded_as_it() {
+    // Before the first look at the rollback, and between two looks.
+    for (look, rollback) in [(6, Script::Ignore), (6, Script::Run), (7, Script::Run)] {
+        let mut ex = running();
+        ex.backend
+            .api
+            .script([Script::ExitThenAgain(look), rollback]);
+        let out = update(&mut ex, "key-a", "u1", "p1");
+        assert_eq!(code(&out), Some(RefusalCode::BackendError));
+        assert_eq!(ex.backend.api.mutations().len(), 4);
+        assert_pending(&mut ex, "u1");
+    }
+
+    // After the rollback was proven, the record no longer matches.
+    let mut ex = running();
+    ex.backend
+        .api
+        .script([Script::ExitThenAgain(8), Script::Run]);
+    let out = update(&mut ex, "key-a", "u1", "p1");
+    assert_eq!(code(&out), Some(RefusalCode::BackendError));
+    assert!(ex.ownership.updating_projects.is_empty());
+    ex.backend.api.tick();
+    assert!(ex.backend.api.later.lock().unwrap().is_none());
+    for (rid, op) in [
+        ("s", simple("compose.status")),
+        ("x", simple("compose.stop")),
+        ("rm", simple("compose.remove")),
+        ("u2", to("web-cache-r2")),
+    ] {
+        let out = send(&mut ex, "key-a", rid, "p1", op);
+        assert_eq!(code(&out), Some(RefusalCode::Conflict), "{rid}");
+    }
+    assert_eq!(ex.backend.api.mutations().len(), 4);
+}
+
+#[test]
+fn no_rollback_is_sent_unless_the_old_images_are_confirmed_present() {
+    for (script, fails_after) in [
+        (Script::ExitAndLose(NGINX), None),
+        (Script::ExitAndLose(REDIS), None),
+        // The preflight looks twice, once per revision.
+        (Script::Exit, Some(2)),
+    ] {
+        let mut ex = running();
+        *ex.backend.api.local_fails_after.lock().unwrap() = fails_after;
+        ex.backend.api.script([script]);
+        let out = update(&mut ex, "key-a", "u1", "p1");
+        let Outcome::Failed { refusal } = &out else {
+            panic!("expected failure, got {out:?}");
+        };
+        assert_eq!(refusal.code, RefusalCode::BackendError);
+        assert!(
+            refusal.message.contains("no rollback was sent"),
+            "{refusal}"
+        );
+        assert!(!refusal.message.contains("secret"));
+        assert_eq!(ex.backend.api.mutations().len(), 3);
+        assert_pending(&mut ex, "u1");
+    }
+
+    // The same failure before the update refuses it and changes nothing.
+    let mut ex = running();
+    let before = ex.ownership.clone();
+    *ex.backend.api.local_fails_after.lock().unwrap() = Some(1);
+    let out = update(&mut ex, "key-a", "u1", "p1");
+    assert!(matches!(out, Outcome::Failed { .. }), "{out:?}");
+    assert_eq!(ex.backend.api.mutations(), BEFORE);
+    assert_eq!(ex.ownership, before);
 }
 
 /// Keep the ledger and the receipts of `ex` in a fresh directory.

@@ -144,7 +144,7 @@ every `$` is doubled so Compose interpolation cannot pull the NAS's own
 environment into a container. Each service gets the template's settings plus
 the guard's own: one project network, `cpus`, `mem_limit`, `pids_limit`,
 `security_opt: ["no-new-privileges:true"]`, `restart: "no"` and the labels.
-Nothing else is ever written.
+An update adds `pull_policy: "never"`. Nothing else is ever written.
 
 ## Quotas
 
@@ -242,18 +242,22 @@ containers of a dropped service or a changed volume or network.
    matches the record; both revisions are approved and compatible; the quota
    holds; an image id is approved for every image of both; every service is
    running; every running container reports the approved id of the *current*
-   revision; and the new images are already on the NAS. The guard does not
-   pull, and a pull by `UpdateProject` could outlast the 30-second request
-   timeout. Such a refusal is reported as `failed`, like every refusal after
-   the intent, but nothing has changed.
+   revision; and the images of *both* revisions are already on the NAS. The
+   guard does not pull: a pull by `UpdateProject` could outlast the 30-second
+   request timeout, and without the old images there is no way back. Such a
+   refusal is reported as `failed`, like every refusal after the intent, but
+   nothing has changed.
 3. Send the new revision with `UpdateProject`, once, with
-   `latestImages: false`.
+   `latestImages: false` and `pull_policy: never` for every service, so an
+   image that is missing after all makes the update fail instead of being pulled.
 4. Look at the project every 2 seconds, at most 10 times.
 
 | What the guard sees | What it does |
 |---|---|
 | Right services, every container new, every image id approved, all running, twice in a row | Records the new revision and container ids. `ok`. |
-| The same, but not all running, five times in a row without change | Sends the previous revision once and checks it the same way. If that is proven running, records it and answers `failed` with `backend_error`, saying the project is back on the previous revision. |
+| The same, but not all running, five times in a row without change | Checks again that the previous revision's images are on the NAS, then sends that revision once and checks it the same way. If that is proven running, records it and answers `failed` with `backend_error`, saying the project is back on the previous revision. |
+| The same, but a previous image is missing or the images cannot be listed | Sends no rollback. The update stays pending. `failed` with `backend_error`. |
+| The same, but the revisions differ in a service whose image id is the same in both | Sends the previous revision once, without claiming how that ended. The update stays pending. `failed` with `backend_error`. |
 | Anything else: an error or no answer from UGOS, an old container still there, an image id that is missing or wrong, another creation time, a project that is gone or keeps changing, a rollback that is not proven | Sends nothing more. The update stays pending. `failed` with `backend_error`. |
 
 `UpdateProject` always starts the project and `restart` is always `no`, so a
@@ -276,6 +280,15 @@ approved image for exactly the recorded containers. It does not show more:
 - "running" is UGOS's container count. The documented API exposes no health
   check result, so a service that runs but does not work counts as running.
 
+The image id does not show which revision runs when both use the same image.
+For an update, the guard then relies on new container ids: only one call
+was sent, so whatever replaced the containers is taken to be that call. This
+is an inference about UGOS, not proof of the command, environment or limits
+in effect, and is a live gate below. Once a rollback was sent, two calls are out
+and even that inference fails, because UGOS could act on the first one again.
+So a rollback is recorded only if every service that differs between the
+revisions also differs in its image id.
+
 When the id is not reported at all, step 2 refuses and nothing changes.
 
 ### Reconciling a pending update
@@ -284,20 +297,37 @@ Until it is reconciled, a pending update refuses every action on the project,
 `compose.status` included, with `conflict`, hides it from the inventory and
 stops new allocations by its owner. `ugos-guard verify-audit` lists it
 under `pending_projects` with `update.from` and `update.to`. The guard has no
-command that settles it; the operator does so while no request can reach the guard:
+command that settles it, and this page gives no recovery procedure. One must be
+written and tested before live use.
 
-1. Match the request id with its intent in the verified audit log. Without an
-   intent nothing was sent, and the entry under `updating_projects` in
-   `ownership.json` can be removed.
-2. With an intent, up to two calls may have been sent: the update and one
-   rollback. Wait until the project no longer changes. Establish in UGOS
-   which revision runs from the container image ids, and that the folder,
-   creation time and volumes are those on record. The name proves nothing.
-3. If it still has the recorded container ids, only the entry under
-   `updating_projects` has to go. Otherwise the recorded container ids are out
-   of date too, and the record's `template`, `backend_id` and that entry have to
-   be corrected together, or the project cleaned up under separate
-   authorization. Keep a copy of the state directory first.
+**Without an intent** for the request id in the verified audit log, nothing was
+sent, and the entry under `updating_projects` in `ownership.json` can be
+removed. The guard syncs the intent to disk before its first call that
+changes anything, and sends nothing when that fails. This needs the complete
+original log: the hash chain does not show that the end was cut off or that an
+older copy was put back. If that is in doubt, treat the update as sent.
+
+**With an intent**, up to two calls may have been sent: the update and one
+rollback. An operator may record a revision, or clear the pending mark, only
+with both of these:
+
+1. Independent evidence of the configuration that is actually in effect in the
+   running containers: command, environment, limits and image, for every
+   service.
+2. Evidence that UGOS has finished or dropped every call that was sent, and
+   that no delayed one can still run.
+
+**Without both, the update stays pending.** None of the following is enough:
+
+- image ids: two revisions may share them and differ in command, environment
+  or limits;
+- the recorded container ids still being there: a delayed update may still
+  replace them;
+- a project that has not changed for a while, its name, its labels, or the
+  Compose file UGOS stores for it.
+
+Change the record only while no request can reach the guard, and keep a copy
+of the state directory first.
 
 ## Isolation between workers
 
@@ -385,7 +415,29 @@ lifecycle, updates with every failure in the table above, both directions of cro
 above, quotas, gone and replaced projects, replay, crash recovery, ambiguous
 create recovery and ownership cleanup.
 
-These need a real NAS and are not yet verified:
+Before `compose.update` is used live, each of these gates must be met. The code
+and its offline tests cannot meet them:
+
+- **Running is not health.** The guard sees only that containers run. Something
+  else must show that the new revision works.
+- **A rollback does not undo changes to volume data.** The previous revision
+  gets the volumes as the failed one left them. Each revision change needs a
+  backup, or proof that the old revision can still use the data.
+- **The approved image id must match the pinned manifest.** For every entry of
+  `image_ids`, show that the id is the `config.digest` of the manifest the
+  digest names, for the NAS's platform.
+- **Total capacity.** Quotas are per owner. Show that the NAS can carry the sum
+  of all owners' quotas beside its other work.
+- **No other writers** in the managed namespace: no person, app or automation
+  changes the guard's projects, containers or images while it is in use.
+- **One call, one replacement.** Show that `UpdateProject` applies the content
+  it was sent whenever it replaces the containers, that it replaces them at
+  most once per call, and that a call which seems finished cannot act later,
+  also after an error, a lost connection or a Docker app restart.
+- **No pull.** Show that UGOS honours `pull_policy: never`.
+- **A tested recovery procedure** for a pending update.
+
+These also need a real NAS and are not yet verified:
 
 - that `CreateProject` with `runProject: false` creates without starting;
 - that UGOS accepts the JSON-form Compose file;
