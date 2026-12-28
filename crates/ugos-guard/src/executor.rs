@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::action::ActionClass;
-use crate::audit::{AuditLog, Entry, Phase};
+use crate::audit::{AuditLog, Entry, LogRead, Phase};
 use crate::backend::{Backend, Context, Done};
 use crate::grant::{GrantRecord, GrantUse};
 use crate::ownership::{Managed, Ownership, OwnershipFile};
@@ -183,6 +183,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             phase: Phase::Refused,
             ok: false,
             cleanup_volumes: Vec::new(),
+            log_read: None,
             refusal: None,
             grant: None,
         };
@@ -198,6 +199,9 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         base.request_id = request.request_id.to_string();
         base.action = request.op.name().to_owned();
         base.resource = request.resource.to_string();
+        if let crate::action::Action::ComposeLogs(p) = &request.op {
+            base.log_read = Some(LogRead::asked(&p.service));
+        }
 
         if self.audit.seen(request.request_id.as_str()) {
             let r = Refusal::new(RefusalCode::Replay, "the request id was already used");
@@ -269,7 +273,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
 
     /// Handle one request, given as JSON, from `identity`.
     pub async fn handle(&mut self, identity: &TransportIdentity, json: &str) -> Response {
-        let (principal, request, base) = match self.admit(identity, json).await {
+        let (principal, request, mut base) = match self.admit(identity, json).await {
             Ok(admitted) => admitted,
             Err(response) => return response,
         };
@@ -340,6 +344,10 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             )?;
             Ok(done.result)
         });
+
+        if let Ok(value) = &result {
+            base.log_read = base.log_read.map(|asked| asked.returned(value));
+        }
 
         let (outcome, ok, refusal) = match result {
             Ok(value) => (Outcome::Ok { result: value }, true, None),

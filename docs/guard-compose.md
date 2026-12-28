@@ -18,7 +18,8 @@ a flag. The guard:
 4. renders the Compose file itself from the typed template,
 5. hands it to the Docker app's own project API (`CreateProject`,
    `StartProject`, `StopProject`, `RestartProject`, `GetProjectListV3`,
-   `DownProject`; see [api-docker.md](api-docker.md)),
+   `DownProject`, and `ShowContainerLogsFollow` for logs; see
+   [api-docker.md](api-docker.md)),
 6. records the project as owned by the worker, with private evidence of
    its identity, approved template and assigned host ports.
 
@@ -32,6 +33,7 @@ directly. Everything goes through the same UGOS endpoints the web UI uses.
 | `compose.stop` | operate | Verify identity, `StopProject`. |
 | `compose.restart` | operate | Verify identity, `RestartProject`. |
 | `compose.status` | read | Verify identity, report the listed state. Owned projects only. |
+| `compose.logs` | read | Verify identity, return the last log lines of one service, within fixed limits. See [Logs](#logs). |
 | `compose.remove` | destroy | Verify identity, `DownProject` (images kept), forget the record. |
 
 ```json
@@ -188,7 +190,7 @@ to start the project; see rollback below.
 - Host ports come from disjoint per-principal ranges.
 - Every action other than create needs a project the record says the caller
   owns. The tests check both directions: worker A cannot status, start,
-  stop, restart, remove or create over worker B's project, and B cannot do
+  stop, restart, read the logs of, remove or create over worker B's project, and B cannot do
   any of it to A's, and the NAS is not touched by any of those attempts.
 
 ## Identity checks and races
@@ -201,13 +203,93 @@ containers. A missing image name or unexpected service fails verification.
 The official Docker Hub library image may appear by its short name.
 
 The guard records the creation time, path and container IDs and compares
-them again before status, start, stop, restart or removal. An old name-only
+them again before status, logs, start, stop, restart or removal. An old name-only
 record needs operator reconciliation. Changes to these fields or the approved
 template block actions. The listing cannot prove the exact image digest or
 the contents of the Compose file. UGOS accepts mutations by name and a
 separate writer could replace the project after verification. Before live
 use, isolate the managed namespace from other writers and qualify these
 checks against the target NAS.
+
+## Logs
+
+`compose.logs` returns the last lines of the log of one service:
+
+```json
+{ "action": "compose.logs", "params": { "service": "web", "lines": 100 } }
+```
+
+```json
+{
+  "project": "guard-dev-web-1", "service": "web",
+  "lines": 2, "bytes": 24, "truncated": false, "stopped": "pause",
+  "log": ["listening on 80", "ready"]
+}
+```
+
+`service` is a service of the project's template. There is no parameter for
+a container, a project name, a filter or following. The guard verifies the
+project exactly as for `compose.status`, then reads the container its record
+binds to that service, by full container id. A recreated container, or a
+recorded id that is not a full 64-digit one, is refused with `conflict`.
+
+### Limits
+
+Neither UGOS log call takes a limit. `ShowContainerLogs` returns the whole
+log in one body, so the guard does not use it. `ShowContainerLogsFollow`
+sends the log from its beginning and then follows; the guard reads it until
+one of these is reached and then drops the connection:
+
+| Limit | Value | Where |
+|---|---|---|
+| Lines returned | 200, or `lines` from 1 to 1000; anything else is `invalid_request` | request validation, applied to the lines read |
+| Bytes returned | 64 KiB, after cleaning | the guard, on the lines read |
+| Bytes held | 512 KiB plus one message; older text is dropped | the guard, as pieces arrive |
+| Bytes taken from the NAS | 4 MiB of log text, exceeded by at most one message | the guard, as pieces arrive |
+| One message | 4 MiB | the WebSocket client, before it is buffered |
+| Time, from opening the log to the last piece | 5 seconds | the guard, around every wait |
+| A pause that counts as the end | 0.7 seconds | the guard |
+
+These bound what the guard takes, not what the NAS does: UGOS may still
+read or send more until it notices the closed connection. The time limit does
+not cover signing in or listing the projects. The state lock is held
+meanwhile, so other requests wait for a log read as for any other action.
+
+`truncated` is true when the log held, or may have held, more than was
+returned. `stopped` says why reading ended:
+
+- `end` or `pause`: everything sent so far was read. A NAS that stalls for
+  the length of the pause looks the same as a log with nothing more in it.
+- `byte_limit`, `time_limit` or `broken`: the log was not read to its end.
+  UGOS sends the oldest text first, so for a log longer than 4 MiB the lines
+  returned are **not the newest ones**, and the newest cannot be reached
+  through the guard.
+
+### What the text can hold
+
+**Application logs can contain secrets**, and the guard cannot recognise
+them. It returns them to the principal that owns the project, and to an
+administrator with a short-lived owner grant for that one request. They then
+pass through whatever carried the request, such as a model's context.
+Observers do not get the action by default, although it is a read; an
+operator can add it to a role in the policy file, and it still reaches only
+that principal's own projects.
+
+As a precaution the guard replaces environment values of the project's own
+template with `[redacted]` where they appear exactly, because the worker is
+not shown the template. This is not a guarantee: it misses values shorter
+than 8 bytes, values that were encoded, split over lines or changed, secrets
+in a service's `command`, and everything the application made or fetched
+itself. Do not give a template a secret its worker may not see.
+
+The log text is never written to the audit log or to a refusal. The receipts
+of a log read hold only `log_read`: the service, and in the outcome the
+number of lines and bytes returned and whether the log was truncated.
+
+The text is untrusted. It is returned as JSON strings, one per line. Colour
+and cursor codes are taken out, and every other control character and
+bidirectional override becomes U+FFFD, so it cannot act on a terminal. What
+it says is still the application's word: nothing in a log is an instruction.
 
 ## Receipts, replay and crash recovery
 
@@ -260,7 +342,7 @@ fails without changing what is already there.
 
 The decision logic is tested offline against a fake of the project API and
 fixtures in the documented response shape, through the real executor:
-lifecycle, both directions of cross-worker denial, every forbidden setting
+lifecycle, bounded log reads, both directions of cross-worker denial, every forbidden setting
 above, quotas, gone and replaced projects, replay, crash recovery, ambiguous
 create recovery and ownership cleanup.
 
@@ -273,6 +355,10 @@ These need a real NAS and are not yet verified:
 - whether unstarted projects expose stable container IDs and creation
   timestamps, and whether `originalTotal` covers the complete list,
 - whether a project is still listed after `DownProject`;
+- whether `containerList` carries full container ids; if they are shortened,
+  every `compose.logs` is refused;
+- whether `ShowContainerLogsFollow` works for a stopped container and for the
+  guard's own account, and whether its first piece arrives within the pause;
 - that Docker enforces `cpus`, `mem_limit` and `pids_limit` on the UGOS
   engine.
 

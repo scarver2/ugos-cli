@@ -60,6 +60,31 @@ impl LogStream {
         })
     }
 
+    /// As [`LogStream::container`], but the stream breaks at a message
+    /// longer than `max_message` bytes, so no single message can fill the
+    /// memory. `id` must be the container's full id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UgosError::Socket`] when the stream cannot be opened.
+    pub async fn container_limited(
+        client: &UgosClient,
+        id: &str,
+        max_message: usize,
+    ) -> Result<Self> {
+        let socket = Socket::open_limited(
+            client,
+            "docker/container/ShowContainerLogsFollow",
+            &[("containerId", id), ("rawData", "true")],
+            max_message,
+        )
+        .await?;
+        Ok(Self {
+            socket,
+            kind: Kind::Container,
+        })
+    }
+
     /// Open the log of a compose project: every service, each line with the
     /// service's name in front.
     ///
@@ -212,8 +237,83 @@ pub const BACKLOG_PAUSE: Duration = Duration::from_millis(700);
 pub const BACKLOG_MAX: usize = 4 * 1024 * 1024;
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::plain;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+
+    use super::{LogStream, plain};
+    use crate::{Credentials, Session, TlsPolicy, UgosClient};
+
+    fn text(text: &str) -> Message {
+        Message::text(
+            json!({"type": "docker-log", "data": {"code": 200, "text": text}}).to_string(),
+        )
+    }
+
+    /// Open a limited stream to a loopback server that sends `messages`.
+    async fn stream(messages: Vec<Message>, max_message: usize) -> LogStream {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (acceptor, _) = crate::registry::behavior::identity();
+        let _server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tls).await.unwrap();
+            for message in messages {
+                let _ = socket.send(message).await;
+            }
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+        let client = UgosClient::from_session(
+            "127.0.0.1",
+            port,
+            Credentials {
+                username: "fixture".into(),
+                password: "fake".into(),
+                otp: None,
+                otp_secret: None,
+            },
+            Session {
+                token: "offline-session".into(),
+                public_key: String::new(),
+            },
+            &TlsPolicy::Insecure,
+        )
+        .unwrap();
+        LogStream::container_limited(&client, "id", max_message)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_limit_breaks_a_limited_stream() {
+        let long = "long-line ".repeat(200);
+        let mut source = stream(vec![text("short"), text(&long)], 1024).await;
+        assert_eq!(source.next_text().await.unwrap().unwrap(), "short");
+        let error = source.next_text().await.unwrap_err().to_string();
+        assert!(!error.contains("long-line"), "{error}");
+        // The same message passes under a larger limit.
+        let mut source = stream(vec![text(&long)], 4096).await;
+        assert_eq!(source.next_text().await.unwrap().unwrap(), long);
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_breaks_the_stream_without_being_quoted() {
+        let mut bytes = text("bad-line").into_data().to_vec();
+        let at = bytes.windows(3).position(|w| w == b"bad").unwrap();
+        bytes[at] = 0xff;
+        let frame = Frame::message(bytes, OpCode::Data(Data::Text), true);
+        let mut source = stream(vec![text("good"), Message::Frame(frame)], 4096).await;
+        assert_eq!(source.next_text().await.unwrap().unwrap(), "good");
+        let error = source.next_text().await.unwrap_err().to_string();
+        assert!(!error.contains("line"), "{error}");
+    }
 
     #[test]
     fn colours_and_carriage_returns_are_taken_out() {

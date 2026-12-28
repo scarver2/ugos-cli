@@ -38,6 +38,47 @@ pub enum Phase {
     Outcome,
 }
 
+/// What a receipt says about a log read: which service, and how much came
+/// back. It has no field for the text, which is never recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogRead {
+    /// The service asked for.
+    pub service: String,
+    /// Lines returned. Absent until something was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u64>,
+    /// Bytes returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Whether the log held more than was returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+}
+
+impl LogRead {
+    /// A read of `service` that has returned nothing yet.
+    #[must_use]
+    pub fn asked(service: &crate::id::CanonicalId) -> Self {
+        Self {
+            service: service.to_string(),
+            lines: None,
+            bytes: None,
+            truncated: None,
+        }
+    }
+
+    /// The same read with the counts of its `result`, and nothing else of it.
+    #[must_use]
+    pub fn returned(self, result: &serde_json::Value) -> Self {
+        Self {
+            lines: result["lines"].as_u64(),
+            bytes: result["bytes"].as_u64(),
+            truncated: result["truncated"].as_bool(),
+            ..self
+        }
+    }
+}
+
 /// What a receipt says, before it is chained.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -59,6 +100,9 @@ pub struct Entry {
     /// An intent alone never proves the project was removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cleanup_volumes: Vec<String>,
+    /// For `compose.logs`: the service and the counts, never the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_read: Option<LogRead>,
     /// The refusal, when there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,

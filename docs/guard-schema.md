@@ -81,6 +81,7 @@ requester's machine.
 | `compose.stop` | `compose_project` | none | operate |
 | `compose.restart` | `compose_project` | none | operate |
 | `compose.status` | `compose_project` | none | read |
+| `compose.logs` | `compose_project` | `{"service": <id>, "lines": <1 to 1000, default 200>}` | read |
 | `compose.remove` | `compose_project` | none | destroy |
 
 There is no passthrough action, no raw API path and no free-form flag list.
@@ -103,7 +104,7 @@ that implement them.
 | `vm.snapshot` | `ugos-cli guard vm snapshot <id>` | `ugos_guard_vm_snapshot` |
 | `vm.revert` | `ugos-cli guard vm revert <id> --snapshot <s>` | `ugos_guard_vm_revert` |
 | `vm.retire` | `ugos-cli guard vm retire <id>` | `ugos_guard_vm_retire` |
-| `compose.*` | `ugos-cli guard compose <verb> <id>` (`create` takes `--template`) | `ugos_guard_compose_<verb>` |
+| `compose.*` | `ugos-cli guard compose <verb> <id>` (`create` takes `--template`, `logs` takes `--service` and `--lines`) | `ugos_guard_compose_<verb>` |
 | any | `ugos-cli guard request --json <file\|->` | none |
 
 `--grant <token>` before the action, or `grant` in the tool arguments, adds a
@@ -187,6 +188,7 @@ directory:
 | `phase` | `refused` (one receipt, nothing attempted), `intent` (before the NAS is asked) or `outcome` (after). |
 | `ok` | Whether the step succeeded; always false for `refused`. |
 | `refusal` | The refusal, when there was one. |
+| `log_read` | For `compose.logs` only: `service`, and in the outcome of a read `lines`, `bytes` and `truncated`. Never the text. |
 | `prev` | The previous receipt's `hash`, or 64 zeros for the first. |
 | `hash` | SHA-256 over `seq`, the entry and `prev`. |
 

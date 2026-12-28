@@ -7,7 +7,8 @@
 //! the Compose file itself from the typed template ([`render`]) and hands it
 //! to UGOS's `CreateProject`. Start, stop, restart, status and remove go to
 //! the matching UGOS project calls. Nothing here talks to the Docker socket
-//! or the Docker engine directly.
+//! or the Docker engine directly. Logs are read by the container id in the
+//! ownership record, within fixed limits ([`logs`]).
 //!
 //! Before every call that changes or reads a project, the guard reads the
 //! project list again and checks that the project is still the one it made
@@ -16,6 +17,7 @@
 //! dispatches by name. The operator must exclude other writers throughout
 //! the operation because UGOS offers no conditional project mutation here.
 
+pub mod logs;
 pub mod render;
 pub mod spec;
 
@@ -30,9 +32,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ugos_client::UgosClient;
 use ugos_client::api::docker::DockerApi;
+use ugos_client::ops::dockerstream::LogStream;
 use ugos_client::types::docker::ComposeProject;
 
-use crate::action::{Action, ComposeCreate};
+use crate::action::{Action, ComposeCreate, ComposeLogs};
 use crate::backend::{Context, Done};
 use crate::id::{CanonicalId, ResourceKind};
 use crate::ownership::{Managed, Ownership};
@@ -490,6 +493,13 @@ pub trait ProjectApi {
     fn restart(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
     /// Take a project down, keeping its images (they may be shared).
     fn remove(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
+    /// An open container log.
+    type Log: logs::LogSource + Send;
+    /// Open the log of the container with this full id.
+    fn open_log(
+        &self,
+        container_id: &str,
+    ) -> impl Future<Output = Result<Self::Log, String>> + Send;
 }
 
 impl ProjectApi for UgosClient {
@@ -547,6 +557,14 @@ impl ProjectApi for UgosClient {
         self.clone()
             .without_reauthentication()
             .project_remove(name, false)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    type Log = LogStream;
+
+    async fn open_log(&self, container_id: &str) -> Result<LogStream, String> {
+        LogStream::container_limited(self, container_id, logs::MAX_MESSAGE_BYTES)
             .await
             .map_err(|e| e.to_string())
     }
@@ -845,6 +863,7 @@ async fn operate<A: ProjectApi + Sync>(
     let done = |what: &str| Done::result(json!({"project": name, "done": what}));
     match &ctx.request.op {
         Action::ComposeStatus => Ok(Done::result(status_of(&project))),
+        Action::ComposeLogs(params) => read_logs(api, &name, template, &binding, params).await,
         Action::ComposeStart => {
             api.start(&name)
                 .await
@@ -869,6 +888,51 @@ async fn operate<A: ProjectApi + Sync>(
             "not a compose action",
         )),
     }
+}
+
+/// The last log lines of one service, from the container the ownership record
+/// binds to it. Called only once [`operate`] has found that record and the
+/// NAS's listing to agree.
+async fn read_logs<A: ProjectApi + Sync>(
+    api: &A,
+    name: &str,
+    template: &ProjectTemplate,
+    binding: &Binding,
+    params: &ComposeLogs,
+) -> Result<Done, Refusal> {
+    let lines = params.line_limit()?;
+    let service = params.service.as_str();
+    if !template.services.contains_key(service) {
+        return Err(Refusal::new(
+            RefusalCode::InvalidRequest,
+            "the project's template has no such service",
+        ));
+    }
+    // Docker also resolves names and shortened ids; only a full id can mean
+    // no other container, now or after a replacement.
+    let container = binding
+        .containers
+        .get(&format!("{name}-{service}-1"))
+        .filter(|id| {
+            id.len() == 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or_else(|| conflict("the service has no container the guard can be certain of"))?;
+    let secrets = logs::secrets(template);
+    let log = logs::read(api.open_log(container), lines, &secrets, &logs::LIMITS)
+        .await
+        .map_err(|()| backend("read the service's log", ""))?;
+    Ok(Done::result(json!({
+        "project": name,
+        "service": service,
+        "lines": log.lines.len(),
+        "bytes": log.bytes,
+        "truncated": log.truncated,
+        "stopped": log.stopped,
+        "log": log.lines,
+    })))
 }
 
 async fn remove<A: ProjectApi + Sync>(

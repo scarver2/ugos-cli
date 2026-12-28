@@ -15,6 +15,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::client::UgosClient;
 use crate::crypto::urlencode_component;
@@ -46,6 +47,33 @@ impl Socket {
     /// Returns [`UgosError::Socket`] when the connection, the TLS handshake
     /// or the upgrade fails. The message names the step, never the address.
     pub async fn open(client: &UgosClient, path: &str, query: &[(&str, &str)]) -> Result<Self> {
+        Self::open_with(client, path, query, None).await
+    }
+
+    /// As [`Socket::open`], but a message longer than `max_message` bytes
+    /// breaks the connection instead of being buffered.
+    ///
+    /// # Errors
+    ///
+    /// As [`Socket::open`].
+    pub async fn open_limited(
+        client: &UgosClient,
+        path: &str,
+        query: &[(&str, &str)],
+        max_message: usize,
+    ) -> Result<Self> {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(max_message))
+            .max_frame_size(Some(max_message));
+        Self::open_with(client, path, query, Some(config)).await
+    }
+
+    async fn open_with(
+        client: &UgosClient,
+        path: &str,
+        query: &[(&str, &str)],
+        limits: Option<WebSocketConfig>,
+    ) -> Result<Self> {
         let (host, port, policy, token) = client.socket_target().await?;
         let mut pairs: Vec<String> = query
             .iter()
@@ -72,7 +100,7 @@ impl Socket {
                 .connect(name, tcp)
                 .await
                 .map_err(|_| fail("the TLS handshake failed (certificate not the pinned one?)"))?;
-            let (inner, _) = tokio_tungstenite::client_async(request, tls)
+            let (inner, _) = tokio_tungstenite::client_async_with_config(request, tls, limits)
                 .await
                 .map_err(|e| {
                     UgosError::Socket(format!("the NAS refused the upgrade: {}", short(&e)))

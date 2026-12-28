@@ -91,10 +91,15 @@ fn id(s: &str) -> CanonicalId {
     CanonicalId::parse(s).unwrap()
 }
 
+/// A full container id that differs per container name.
+fn container_id(name: &str) -> String {
+    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(name))
+}
+
 fn project(name: &str, path: &str, containers: &[(&str, &str)]) -> ComposeProject {
     let list: Vec<Value> = containers
         .iter()
-        .map(|(n, image)| json!({"containerName": n, "containerId":format!("id-{n}"), "imageName": image, "version": ""}))
+        .map(|(n, image)| json!({"containerName": n, "containerId":container_id(n), "imageName": image, "version": ""}))
         .collect();
     serde_json::from_value(json!({
         "name": name,
@@ -120,6 +125,16 @@ struct FakeNas {
     fail_create: bool,
     still_listed: bool,
     started_on_create: bool,
+    /// Log pieces by container id. A log that is not here cannot be read.
+    logs: Mutex<BTreeMap<String, Vec<String>>>,
+}
+
+struct FakeLog(std::vec::IntoIter<String>);
+
+impl super::logs::LogSource for FakeLog {
+    async fn next(&mut self) -> Result<Option<String>, String> {
+        Ok(self.0.next())
+    }
 }
 
 impl FakeNas {
@@ -221,6 +236,18 @@ impl ProjectApi for FakeNas {
         }
         Ok(())
     }
+
+    type Log = FakeLog;
+
+    async fn open_log(&self, container_id: &str) -> Result<FakeLog, String> {
+        self.call(format!("log {container_id}"));
+        self.logs
+            .lock()
+            .unwrap()
+            .get(container_id)
+            .map(|pieces| FakeLog(pieces.clone().into_iter()))
+            .ok_or_else(|| format!("{LOG_TEXT} is not readable"))
+    }
 }
 
 /// The guard's backend, wired to the fake NAS through the real compose
@@ -274,6 +301,7 @@ fn executor() -> Executor<Nas> {
 
 fn block<F: Future>(f: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .unwrap()
         .block_on(f)
@@ -909,6 +937,7 @@ fn crash_between_intent_and_outcome_is_unfinished_and_never_adopted() {
                 phase: Phase::Intent,
                 ok: true,
                 cleanup_volumes: Vec::new(),
+                log_read: None,
                 refusal: None,
                 grant: None,
             })
@@ -1186,4 +1215,247 @@ fn withdrawing_the_template_requires_operator_reconciliation() {
     assert_eq!(code(&out), Some(RefusalCode::Conflict));
     assert_eq!(ex.backend.api.mutations(), ["create guard-p1"]);
     assert_eq!(ex.ownership.managed.len(), 1);
+}
+
+// ── Logs ────────────────────────────────────────────────────────────
+
+/// Stands for anything an application may print.
+const LOG_TEXT: &str = "app-said-this";
+
+fn logs(service: &str) -> Value {
+    json!({"action": "compose.logs", "params": {"service": service}})
+}
+
+/// Projects `pa` of worker A and `pb` of worker B, each service with a log.
+fn executor_with_logs() -> Executor<Nas> {
+    let mut ex = executor();
+    let _ = result(create(&mut ex, "key-a", "a1", "pa", 20_001));
+    let _ = result(create(&mut ex, "key-b", "b1", "pb", 20_101));
+    for project in ["pa", "pb"] {
+        for service in ["web", "cache"] {
+            let _ = ex.backend.api.logs.lock().unwrap().insert(
+                container_id(&format!("guard-{project}-{service}-1")),
+                vec![format!("{LOG_TEXT} {project} "), format!("{service}\n")],
+            );
+        }
+    }
+    ex.backend.api.calls.lock().unwrap().clear();
+    ex
+}
+
+fn calls(ex: &Executor<Nas>) -> Vec<String> {
+    ex.backend.api.calls.lock().unwrap().clone()
+}
+
+/// Replace the listed containers of `guard-pa` as `change` says.
+fn relist(ex: &Executor<Nas>, change: impl Fn(&mut ComposeProject)) {
+    let mut listed = ex.backend.api.projects.lock().unwrap()["guard-pa"].clone();
+    change(&mut listed);
+    ex.backend.api.put(listed);
+}
+
+fn no_log_was_opened(ex: &Executor<Nas>) {
+    assert!(!calls(ex).iter().any(|c| c.starts_with("log ")));
+}
+
+#[test]
+fn logs_come_from_the_container_recorded_for_the_service() {
+    let mut ex = executor_with_logs();
+    let out = result(send(&mut ex, "key-a", "r1", "pa", logs("cache")));
+    assert_eq!(
+        out,
+        json!({
+            "project": "guard-pa",
+            "service": "cache",
+            "lines": 1,
+            "bytes": 23,
+            "truncated": false,
+            "stopped": "end",
+            "log": ["app-said-this pa cache"],
+        })
+    );
+    // The project is verified first, then exactly that container is read.
+    let read = format!("log {}", container_id("guard-pa-cache-1"));
+    assert_eq!(calls(&ex), ["root", "list", &read]);
+}
+
+#[test]
+fn workers_cannot_read_each_others_logs_in_either_direction() {
+    let mut ex = executor_with_logs();
+    for (n, (key, target)) in [("key-b", "pa"), ("key-a", "pb")].into_iter().enumerate() {
+        let out = send(&mut ex, key, &format!("x{n}"), target, logs("web"));
+        assert_eq!(code(&out), Some(RefusalCode::ForeignResource), "{key}");
+        // Naming the other worker's container or project as the service of an
+        // own project gets no further either.
+        let own = if key == "key-a" { "pa" } else { "pb" };
+        for (m, service) in [
+            format!("guard-{target}-web-1"),
+            container_id(&format!("guard-{target}-web-1")),
+        ]
+        .iter()
+        .enumerate()
+        {
+            ex.backend.api.calls.lock().unwrap().clear();
+            let out = send(&mut ex, key, &format!("y{n}{m}"), own, logs(service));
+            assert_eq!(code(&out), Some(RefusalCode::InvalidRequest));
+            no_log_was_opened(&ex);
+        }
+        ex.backend.api.calls.lock().unwrap().clear();
+    }
+    let out = send(&mut ex, "key-b", "z1", "pa", logs("web"));
+    assert_eq!(code(&out), Some(RefusalCode::ForeignResource));
+    assert_eq!(calls(&ex), [] as [&str; 0]);
+}
+
+#[test]
+fn logs_need_an_owned_unprotected_project_and_the_role() {
+    let mut ex = executor_with_logs();
+    let _ = ex.identities.principals.insert(
+        "key-obs".into(),
+        // The observer role is not enough even for the owner.
+        principal("worker-a", &[Role::Observer]),
+    );
+    let _ = ex.identities.principals.insert(
+        "key-admin".into(),
+        principal("boss", &[Role::Administrator]),
+    );
+    let _ = ex
+        .ownership
+        .protected
+        .insert(ResourceRef::new(ResourceKind::ComposeProject, id("pb")));
+    for (n, (key, target, want)) in [
+        ("key-obs", "pa", RefusalCode::RoleInsufficient),
+        ("key-admin", "pa", RefusalCode::GrantRequired),
+        ("key-b", "pb", RefusalCode::ProtectedResource),
+        ("key-a", "nothing", RefusalCode::Unmanaged),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = send(&mut ex, key, &format!("n{n}"), target, logs("web"));
+        assert_eq!(code(&out), Some(want), "{key} {target}");
+        assert!(matches!(out, Outcome::Refused { .. }));
+    }
+    assert_eq!(calls(&ex), [] as [&str; 0]);
+}
+
+#[test]
+fn log_requests_name_one_service_and_a_line_count_in_range() {
+    let mut ex = executor_with_logs();
+    for (n, params) in [
+        json!({}),
+        json!({"service": "web", "lines": 0}),
+        json!({"service": "web", "lines": 1001}),
+        json!({"service": "web", "lines": -1}),
+        json!({"service": "web", "follow": true}),
+        json!({"service": "web", "container": "x"}),
+        json!({"service": "web", "filter": "x"}),
+        json!({"service": ["web", "cache"]}),
+        json!({"service": "../web"}),
+        json!({"service": "*"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let op = json!({"action": "compose.logs", "params": params});
+        let out = send(&mut ex, "key-a", &format!("n{n}"), "pa", op);
+        assert_eq!(code(&out), Some(RefusalCode::InvalidRequest), "{params}");
+    }
+    assert_eq!(calls(&ex), [] as [&str; 0]);
+    let out = send(&mut ex, "key-a", "unknown", "pa", logs("db"));
+    assert_eq!(code(&out), Some(RefusalCode::InvalidRequest));
+    no_log_was_opened(&ex);
+}
+
+#[test]
+fn logs_of_a_replaced_or_uncertain_container_are_refused() {
+    let conflicts = |ex: &mut Executor<Nas>, what: &str| {
+        let out = send(ex, "key-a", "r1", "pa", logs("web"));
+        assert_eq!(code(&out), Some(RefusalCode::Conflict), "{what}");
+        no_log_was_opened(ex);
+    };
+    // Recreated: the same name, another container.
+    let mut ex = executor_with_logs();
+    relist(&ex, |p| {
+        for c in p.container_list.as_mut().unwrap() {
+            c.container_id = container_id("another");
+        }
+    });
+    conflicts(&mut ex, "duplicate id");
+    let mut ex = executor_with_logs();
+    relist(&ex, |p| {
+        p.container_list.as_mut().unwrap()[0].container_id = container_id("another");
+    });
+    conflicts(&mut ex, "recreated");
+    // The whole project recreated under the same name.
+    let mut ex = executor_with_logs();
+    relist(&ex, |p| p.create_time = "2026-02-02 00:00:00".into());
+    conflicts(&mut ex, "project recreated");
+    let mut ex = executor_with_logs();
+    let _ = ex.backend.api.projects.lock().unwrap().remove("guard-pa");
+    conflicts(&mut ex, "project gone");
+
+    // A record that agrees with the listing but holds a shortened id: Docker
+    // would resolve it, so the guard must not send it.
+    let mut ex = executor_with_logs();
+    let full = container_id("guard-pa-web-1");
+    let short = full[..12].to_owned();
+    relist(&ex, |p| {
+        for c in p.container_list.as_mut().unwrap() {
+            if c.container_id == full {
+                c.container_id = short.clone();
+            }
+        }
+    });
+    for m in ex.ownership.managed.values_mut() {
+        m.backend_id = m.backend_id.as_ref().map(|b| b.replace(&full, &short));
+    }
+    let _ = result(send(&mut ex, "key-a", "s1", "pa", simple("compose.status")));
+    conflicts(&mut ex, "short id");
+}
+
+#[test]
+fn log_text_reaches_the_owner_only_and_never_the_receipts() {
+    let mut ex = executor_with_logs();
+    let web = container_id("guard-pa-web-1");
+    let lines = (0..300).fold(String::new(), |all, n| all + LOG_TEXT + &format!(" {n}\n"));
+    let _ = ex.backend.api.logs.lock().unwrap().insert(
+        web.clone(),
+        // The template's own environment value is taken out of the text.
+        vec![lines, "\u{1b}[31mGREETING=costs $5\u{1b}[0m\u{7}\n".into()],
+    );
+    let out = result(send(&mut ex, "key-a", "r1", "pa", logs("web")));
+    assert_eq!(out["lines"], 200);
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["log"][0], format!("{LOG_TEXT} 101"));
+    assert_eq!(out["log"][199], "GREETING=[redacted]\u{fffd}");
+    let op = json!({"action": "compose.logs", "params": {"service": "web", "lines": 1}});
+    assert_eq!(result(send(&mut ex, "key-a", "r2", "pa", op))["lines"], 1);
+
+    // Now the read fails, with an error that quotes the log.
+    let _ = ex.backend.api.logs.lock().unwrap().remove(&web);
+    let failed = send(&mut ex, "key-a", "r3", "pa", logs("web"));
+    assert_eq!(code(&failed), Some(RefusalCode::BackendError));
+    assert!(!format!("{failed:?}").contains(LOG_TEXT));
+
+    let receipts = ex.audit.receipts();
+    let text = serde_json::to_string(receipts).unwrap();
+    for word in [LOG_TEXT, "GREETING", "costs", "redacted"] {
+        assert!(!text.contains(word), "{word} in the audit log");
+        assert!(!format!("{receipts:?}").contains(word));
+    }
+    let of = |rid: &str, phase: Phase| {
+        let r = receipts
+            .iter()
+            .find(|r| r.entry.request_id == rid && r.entry.phase == phase)
+            .unwrap();
+        serde_json::to_value(r.entry.log_read.as_ref().unwrap()).unwrap()
+    };
+    assert_eq!(of("r1", Phase::Intent), json!({"service": "web"}));
+    assert_eq!(
+        of("r1", Phase::Outcome),
+        json!({"service": "web", "lines": 200, "bytes": out["bytes"], "truncated": true})
+    );
+    assert_eq!(of("r3", Phase::Outcome), json!({"service": "web"}));
+    crate::audit::verify_chain(receipts).unwrap();
 }

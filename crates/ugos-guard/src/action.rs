@@ -67,6 +67,44 @@ pub struct ComposeCreate {
     pub ports: BTreeMap<CanonicalId, u16>,
 }
 
+/// Lines [`Action::ComposeLogs`] returns when the request names no number.
+pub const DEFAULT_LOG_LINES: u32 = 200;
+/// Most lines [`Action::ComposeLogs`] returns. A request for more is refused.
+pub const MAX_LOG_LINES: u32 = 1000;
+
+/// Parameters of [`Action::ComposeLogs`].
+///
+/// The request names a service of the project's template, never a container:
+/// the guard takes the container from its own ownership record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeLogs {
+    /// The service of the project's template to read.
+    pub service: CanonicalId,
+    /// How many of the last lines to return, 1 to [`MAX_LOG_LINES`]. Absent
+    /// means [`DEFAULT_LOG_LINES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u32>,
+}
+
+impl ComposeLogs {
+    /// The number of lines to return.
+    ///
+    /// # Errors
+    ///
+    /// Refuses with [`RefusalCode::InvalidRequest`] a number that is zero or
+    /// above [`MAX_LOG_LINES`].
+    pub fn line_limit(&self) -> Result<u32, Refusal> {
+        match self.lines.unwrap_or(DEFAULT_LOG_LINES) {
+            n @ 1..=MAX_LOG_LINES => Ok(n),
+            _ => Err(Refusal::new(
+                RefusalCode::InvalidRequest,
+                format!("lines must be 1 to {MAX_LOG_LINES}"),
+            )),
+        }
+    }
+}
+
 /// Parameters of [`Action::InventoryList`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +166,9 @@ pub enum Action {
     /// The project's state.
     #[serde(rename = "compose.status")]
     ComposeStatus,
+    /// The last log lines of one service.
+    #[serde(rename = "compose.logs")]
+    ComposeLogs(ComposeLogs),
     /// Stop and remove the project, its containers and its volumes.
     #[serde(rename = "compose.remove")]
     ComposeRemove,
@@ -152,6 +193,7 @@ impl Action {
             Self::ComposeStop => "compose.stop",
             Self::ComposeRestart => "compose.restart",
             Self::ComposeStatus => "compose.status",
+            Self::ComposeLogs(_) => "compose.logs",
             Self::ComposeRemove => "compose.remove",
         }
     }
@@ -163,7 +205,8 @@ impl Action {
             Self::InventoryList(_)
             | Self::DiagnosticsRun
             | Self::TelemetrySnapshot
-            | Self::ComposeStatus => ActionClass::Read,
+            | Self::ComposeStatus
+            | Self::ComposeLogs(_) => ActionClass::Read,
             Self::VmCreate(_) | Self::ComposeCreate(_) => ActionClass::Create,
             Self::VmStart
             | Self::VmStop(_)
@@ -193,6 +236,7 @@ impl Action {
             | Self::ComposeStop
             | Self::ComposeRestart
             | Self::ComposeStatus
+            | Self::ComposeLogs(_)
             | Self::ComposeRemove => ResourceKind::ComposeProject,
         }
     }
