@@ -63,6 +63,7 @@ const fn area(action: &Action) -> Area {
         | Action::ComposeStop
         | Action::ComposeRestart
         | Action::ComposeStatus
+        | Action::ComposeLogs(_)
         | Action::ComposeRemove => Area::Compose,
     }
 }

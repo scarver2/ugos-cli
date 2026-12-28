@@ -61,13 +61,17 @@ impl Request {
     /// # Errors
     ///
     /// Refuses with [`RefusalCode::InvalidRequest`] for a schema version other
-    /// than [`SCHEMA_VERSION`] or an action that does not fit the resource kind.
+    /// than [`SCHEMA_VERSION`], an action that does not fit the resource kind
+    /// or a number of log lines out of range.
     pub fn validate(&self) -> Result<(), Refusal> {
         if self.schema != SCHEMA_VERSION {
             return Err(Refusal::new(
                 RefusalCode::InvalidRequest,
                 format!("schema version {} is not supported", self.schema),
             ));
+        }
+        if let Action::ComposeLogs(p) = &self.op {
+            let _ = p.line_limit()?;
         }
         self.op.check_kind(self.resource.kind)
     }

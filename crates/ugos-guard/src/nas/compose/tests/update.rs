@@ -108,7 +108,7 @@ impl FakeNas {
             _ => 0,
         };
         for c in p.container_list.iter_mut().flatten().skip(skip) {
-            c.container_id = format!("{turn}-{}", c.container_name);
+            c.container_id = container_id(&format!("{turn}-{}", c.container_name));
         }
         p.status = 1;
         p.run_container_sum = p.container_sum;
@@ -130,7 +130,7 @@ impl FakeNas {
             Script::ExitThenAgain(look) => {
                 let mut again = p.clone();
                 for c in again.container_list.iter_mut().flatten() {
-                    c.container_id = format!("again-{}", c.container_id);
+                    c.container_id = container_id(&format!("again-{}", c.container_id));
                 }
                 again.run_container_sum = again.container_sum;
                 again.status = 1;
@@ -266,6 +266,8 @@ fn assert_pending(ex: &mut Executor<Nas>, rid: &str) {
     let calls = ex.backend.api.call_count();
     for op in [
         simple("compose.status"),
+        logs("web"),
+        logs("cache"),
         simple("compose.start"),
         simple("compose.stop"),
         simple("compose.restart"),
@@ -598,6 +600,42 @@ fn an_ambiguous_update_stays_pending_and_is_never_repeated_or_rolled_back() {
         // Another worker is not held up by it.
         let batch = json!({"action": "compose.create", "params": {"template": "batch"}});
         let _ = result(send(&mut ex, "key-b", "other", "pb", batch));
+    }
+}
+
+/// The id of the container `p1`'s `web` service has now.
+fn web_container(ex: &Executor<Nas>) -> String {
+    let projects = ex.backend.api.projects.lock().unwrap();
+    super::super::container_ids(&projects["guard-p1"])["guard-p1-web-1"].clone()
+}
+
+#[test]
+fn logs_follow_the_project_to_the_containers_an_update_leaves() {
+    // The new containers after an update, those of the rollback after one
+    // that failed, and never those from before.
+    for scripts in [vec![], vec![Script::Exit]] {
+        let mut ex = running();
+        let before = web_container(&ex);
+        let rolled_back = !scripts.is_empty();
+        ex.backend.api.script(scripts);
+        let out = update(&mut ex, "key-a", "u1", "p1");
+        assert_eq!(
+            matches!(out, Outcome::Failed { .. }),
+            rolled_back,
+            "{out:?}"
+        );
+        let now = web_container(&ex);
+        assert_ne!(now, before);
+        *ex.backend.api.logs.lock().unwrap() = [(before, "old\n"), (now.clone(), "now\n")]
+            .map(|(id, text)| (id, vec![text.to_owned()]))
+            .into();
+        let out = result(send(&mut ex, "key-a", "l1", "p1", logs("web")));
+        assert_eq!(out["log"], json!(["now"]));
+        let read: Vec<_> = calls(&ex)
+            .into_iter()
+            .filter(|c| c.starts_with("log "))
+            .collect();
+        assert_eq!(read, [format!("log {now}")]);
     }
 }
 

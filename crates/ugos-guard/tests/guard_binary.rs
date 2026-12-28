@@ -393,6 +393,7 @@ fn verify_audit_reports_unfinished_intents_and_broken_chains() {
             phase: Phase::Intent,
             ok: true,
             cleanup_volumes: Vec::new(),
+            log_read: None,
             refusal: None,
             grant: None,
         })

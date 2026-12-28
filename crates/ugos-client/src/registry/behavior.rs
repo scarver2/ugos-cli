@@ -9,7 +9,7 @@ use tokio_rustls::TlsAcceptor;
 
 // Registry URLs always use HTTPS. Generate an ephemeral Ed25519 identity in memory
 // and pin just this mock's certificate on its test client.
-fn identity() -> (TlsAcceptor, reqwest::Client) {
+pub fn identity() -> (TlsAcceptor, reqwest::Client) {
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
     let key = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();

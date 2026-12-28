@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::action::Action;
 use crate::refusal::Refusal;
 
 /// The hash a chain starts from.
@@ -36,6 +37,55 @@ pub enum Phase {
     Intent,
     /// The NAS answered, successfully or not.
     Outcome,
+}
+
+/// What a receipt says about a log read: which service, and how much came
+/// back. It has no field for the text, which is never recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogRead {
+    /// The service asked for.
+    pub service: String,
+    /// Lines returned. Absent until something was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u64>,
+    /// Bytes returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Whether text was dropped or left unread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    /// Whether the log ended and all of it was returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
+}
+
+impl LogRead {
+    /// The read `op` asks for, if it is one, with nothing returned yet.
+    #[must_use]
+    pub fn asked(op: &Action) -> Option<Self> {
+        let Action::ComposeLogs(params) = op else {
+            return None;
+        };
+        Some(Self {
+            service: params.service.to_string(),
+            lines: None,
+            bytes: None,
+            truncated: None,
+            complete: None,
+        })
+    }
+
+    /// The same read with the counts of its `result`, and nothing else of it.
+    #[must_use]
+    pub fn returned(self, result: &serde_json::Value) -> Self {
+        Self {
+            lines: result["lines"].as_u64(),
+            bytes: result["bytes"].as_u64(),
+            truncated: result["truncated"].as_bool(),
+            complete: result["complete"].as_bool(),
+            ..self
+        }
+    }
 }
 
 /// What a receipt says, before it is chained.
@@ -59,6 +109,9 @@ pub struct Entry {
     /// An intent alone never proves the project was removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cleanup_volumes: Vec<String>,
+    /// For `compose.logs`: the service and the counts, never the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_read: Option<LogRead>,
     /// The refusal, when there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,

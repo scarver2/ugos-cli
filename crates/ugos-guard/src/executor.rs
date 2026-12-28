@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::action::ActionClass;
-use crate::audit::{AuditLog, Entry, Phase};
+use crate::audit::{AuditLog, Entry, LogRead, Phase};
 use crate::backend::{Backend, Context, Done};
 use crate::grant::{GrantRecord, GrantUse};
 use crate::id::CanonicalId;
@@ -184,6 +184,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             phase: Phase::Refused,
             ok: false,
             cleanup_volumes: Vec::new(),
+            log_read: None,
             refusal: None,
             grant: None,
         };
@@ -199,6 +200,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         base.request_id = request.request_id.to_string();
         base.action = request.op.name().to_owned();
         base.resource = request.resource.to_string();
+        base.log_read = LogRead::asked(&request.op);
 
         if self.audit.seen(request.request_id.as_str()) {
             let r = Refusal::new(RefusalCode::Replay, "the request id was already used");
@@ -233,13 +235,11 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             }
         }
         if self.ownership.pending_update(&request.resource).is_some() {
-            return Err(self.refuse(
-                base,
-                Refusal::new(
-                    RefusalCode::Conflict,
-                    "a project update is unresolved; reconcile it before acting",
-                ),
-            ));
+            let r = Refusal::new(
+                RefusalCode::Conflict,
+                "a project update is unresolved; reconcile it before acting",
+            );
+            return Err(self.refuse(base, r));
         }
         if allowance == Allowance::NeedsGrant {
             // The receipt names the grant by its hash only; the token itself
@@ -279,7 +279,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
 
     /// Handle one request, given as JSON, from `identity`.
     pub async fn handle(&mut self, identity: &TransportIdentity, json: &str) -> Response {
-        let (principal, request, base) = match self.admit(identity, json).await {
+        let (principal, request, mut base) = match self.admit(identity, json).await {
             Ok(admitted) => admitted,
             Err(response) => return response,
         };
@@ -352,6 +352,10 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             )?;
             Ok(done.result)
         });
+
+        if let Ok(value) = &result {
+            base.log_read = base.log_read.map(|asked| asked.returned(value));
+        }
 
         let (outcome, ok, refusal) = match result {
             Ok(value) => (Outcome::Ok { result: value }, true, None),

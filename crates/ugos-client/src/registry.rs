@@ -831,4 +831,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod behavior;
+pub(crate) mod behavior;
