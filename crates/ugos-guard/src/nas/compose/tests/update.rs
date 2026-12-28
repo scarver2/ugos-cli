@@ -247,6 +247,12 @@ fn update(ex: &mut Executor<Nas>, key: &str, rid: &str, project: &str) -> Outcom
     send(ex, key, rid, project, to("web-cache-r2"))
 }
 
+/// How often the NAS was asked to update `p1`.
+fn updates_sent(ex: &Executor<Nas>) -> usize {
+    let calls = ex.backend.api.mutations();
+    calls.iter().filter(|c| *c == "update guard-p1").count()
+}
+
 const BEFORE: [&str; 2] = ["create guard-p1", "start guard-p1"];
 
 /// The update is pending: on record with both revisions, and nothing more
@@ -683,28 +689,32 @@ fn an_update_between_revisions_with_the_same_images_needs_new_containers() {
 }
 
 #[test]
-fn a_rollback_between_revisions_with_the_same_images_is_sent_but_never_proven() {
+fn no_rollback_is_sent_between_revisions_that_image_ids_cannot_tell_apart() {
     // One service that image ids cannot tell apart is enough.
     let mut mixed = revisions();
     mixed["templates"]["web-cache-r2"]["services"]["cache"]["memory_mib"] = json!(129);
     for config in [same_images(), mixed] {
-        // The rollback works, or is ignored while the update runs once more.
-        for scripts in [
-            [Script::Exit, Script::Run],
-            [Script::ExitThenAgain(6), Script::Ignore],
-        ] {
+        // The update stays failed, or UGOS acts on it once more later.
+        for script in [Script::Exit, Script::ExitThenAgain(6)] {
             let mut ex = running_with(config.clone());
-            ex.backend.api.script(scripts);
+            ex.backend.api.script([script]);
             let out = update(&mut ex, "key-a", "u1", "p1");
             let Outcome::Failed { refusal } = &out else {
                 panic!("expected failure, got {out:?}");
             };
-            assert!(refusal.message.contains("rollback"), "{refusal}");
-            assert_eq!(ex.backend.api.mutations().len(), 4);
-            for _ in 0..3 {
-                ex.backend.api.tick();
+            assert_eq!(refusal.code, RefusalCode::BackendError);
+            for part in [
+                "no rollback was sent",
+                "cannot tell the two revisions apart",
+            ] {
+                assert!(refusal.message.contains(part), "{refusal}");
             }
+            assert_eq!(updates_sent(&ex), 1);
             assert_pending(&mut ex, "u1");
+            ex.backend.api.tick();
+            assert!(ex.backend.api.later.lock().unwrap().is_none());
+            assert_pending(&mut ex, "u1");
+            assert_eq!(updates_sent(&ex), 1);
         }
     }
 }

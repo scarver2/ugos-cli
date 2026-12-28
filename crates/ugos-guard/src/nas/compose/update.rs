@@ -11,8 +11,8 @@
 //! - **not running**: the same proof, except that the containers do not run.
 //!   The update certainly happened and certainly failed, so the previous
 //!   revision is sent once, and must pass the same checks. It is not sent
-//!   when its images are gone, and not taken as proven when the image ids
-//!   could not tell it from the failed revision ([`told_apart`]).
+//!   when its images are gone, or when the image ids could not tell it from
+//!   the failed revision ([`told_apart`]); the update then stays pending.
 //! - **anything else** is ambiguous. Nothing more is sent, and the update
 //!   stays pending in the ownership record for an operator.
 
@@ -158,7 +158,8 @@ async fn require_local<A: ProjectApi + Sync>(
 /// every service that differs must differ in its image id too.
 ///
 /// Once a rollback is sent, two calls are out. If UGOS acted on the first one
-/// again, its new containers would look just like those of the rollback.
+/// again, its new containers would look just like those of the rollback, so
+/// no rollback is sent unless this holds.
 fn told_apart(project: &str, a: &Revision<'_>, b: &Revision<'_>) -> bool {
     a.template.services.iter().all(|(service, spec)| {
         let container = format!("{project}-{service}-1");
@@ -380,6 +381,12 @@ pub(super) async fn update<A: ProjectApi + Sync>(
         Settled::Unknown => return Err(uncertain("the update")),
     };
 
+    if !told_apart(name, &old, &new) {
+        return Err(Refusal::new(
+            RefusalCode::BackendError,
+            "the new revision did not stay running and no rollback was sent, because image ids cannot tell the two revisions apart; reconcile before acting on the project",
+        ));
+    }
     seen.extend(container_ids(&failed).into_values());
     require_local(api, &old).await.map_err(|_| {
         Refusal::new(
@@ -390,9 +397,6 @@ pub(super) async fn update<A: ProjectApi + Sync>(
     api.update(name, &old.content)
         .await
         .map_err(|_| uncertain("the rollback of a failed update"))?;
-    if !told_apart(name, &old, &new) {
-        return Err(uncertain("the rollback of a failed update"));
-    }
     let Settled::Running(project) = settle(api, &before, &old, &seen).await else {
         return Err(uncertain("the rollback of a failed update"));
     };
