@@ -126,6 +126,52 @@ echo 'int main(void) { return 0; }' | gcc -Wl,--no-as-needed -x c -o "$tree/ugos
 repack "$(copy library)" "which the NAS may not have" "a signed binary with an unexpected library"
 
 refused "a binary for a newer C library" "newer than 2.2" env GUARD_MAX_GLIBC=2.2 "$tool" check "$binary"
+refused "a raised C library limit" "only lower" env GUARD_MAX_GLIBC=2.99 "$tool" check "$binary"
+refused "a raised limit in verify" "only lower" env GUARD_MAX_GLIBC=2.99 \
+  "$tool" verify "$root/set" "$commit" "$root/right.pub" "$root/verified"
+refused "a limit that is no version" "only lower" env GUARD_MAX_GLIBC=any "$tool" check "$binary"
+
+# Nothing that has the output's name is replaced or followed: neither what was
+# there before, nor what turns up while the set is being verified.
+real_cosign=$(command -v cosign)
+mkdir "$root/bin" "$root/late"
+cat >"$root/bin/cosign" <<EOF
+#!/usr/bin/env bash
+"$real_cosign" "\$@" || exit 1
+eval "\$APPEARS"
+EOF
+chmod +x "$root/bin/cosign"
+out=$root/late/out
+target=$root/late/target
+for what in file link dangling folder; do
+  case $what in
+    file) make="echo mine >'$out'" ;;
+    link) make="echo mine >'$target'; ln -s '$target' '$out'" ;;
+    dangling) make="ln -s '$target' '$out'" ;;
+    folder) make="mkdir '$out'" ;;
+  esac
+  for when in before during; do
+    appears=:
+    if [[ $when == before ]]; then
+      eval "$make"
+      expected="exists already"
+    else
+      appears=$make
+      expected="something has that name"
+    fi
+    refused "an output that is there $when: $what" "$expected" \
+      env PATH="$root/bin:$PATH" APPEARS="$appears" \
+      "$tool" verify "$root/set" "$commit" "$root/right.pub" "$out"
+    case $what in
+      file) [[ ! -L "$out" && $(<"$out") == mine ]] ;;
+      link) [[ -L "$out" && $(<"$target") == mine ]] ;;
+      dangling) [[ -L "$out" && ! -e "$target" ]] ;;
+      folder) [[ -d "$out" && -z $(ls -A "$out") ]] ;;
+    esac || { echo "an output was changed: $what, $when" >&2; exit 1; }
+    rm -rf -- "${out:?}" "${target:?}"
+    [[ -z $(ls -A "$root/late") ]] || { echo "left files behind: $what, $when" >&2; exit 1; }
+  done
+done
 refused "a file that is no program" "is not an ELF file" "$tool" check Cargo.toml
 refused "an output that exists" "may exist already" "$tool" pack "$binary" "$root/set"
 refused "another build image" "pinned image" env GUARD_BUILD_IMAGE=rust:latest "$tool" pack "$binary" "$root/image"

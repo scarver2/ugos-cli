@@ -152,7 +152,8 @@ uploaded, published or installed.
 - **Verification.** `verify` copies the four plain files first and works on the
   copy. It checks the signature before it believes anything else, reads the one
   plain file out of the archive without unpacking it, checks that binary, and
-  writes it to a new file. That file is the one to use.
+  writes it to a new file, never over or through anything that has that name.
+  That file is the one to use. Give a directory that nobody else can write to.
 - **Provenance.** `verify` works out the whole of `provenance.json` again, from
   the commit it was told to expect and its own clone, and wants the same bytes.
 - **Tests.** `scripts/tests/guard_artifact.sh` signs with a key made for the run
@@ -163,9 +164,10 @@ What is not shown:
 - **That the build happened as stated.** Image and toolchain are checked
   against what this repository expects, but that they were used is the word of
   whoever signs. The CI test is not an independent attestation.
-- **Who may sign.** The test key stands for no one. A real release needs a
-  decision about the signing identity and the channel first, and its own mode
-  in `verify`.
+- **Who may sign.** Verifying against a key file is not a release trust policy:
+  it accepts whoever holds that key, and the test key stands for no one. A real
+  release needs a decision about the signing identity and the channel first, and
+  its own mode in `verify`.
 - That two builds give the same binary, or that the binary works on a NAS.
 
 ## Testing the packaging locally

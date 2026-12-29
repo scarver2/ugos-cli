@@ -16,7 +16,11 @@
 #   SHA256SUMS.sigstore.json     the signature over SHA256SUMS, made apart
 #
 # `verify` works on its own copy and writes the binary it verified to a new
-# file. Use that file, never the one in the archive.
+# file, never over an existing one. Use that file, not the one in the archive,
+# and give a directory that nobody else can write to.
+#
+# `verify` trusts whoever holds the key it is given. That is enough for a test
+# key; it does not decide who may sign a real release.
 #
 # Needs git, jq, cosign (verify) and GNU tar, coreutils and binutils.
 set -euo pipefail
@@ -28,10 +32,18 @@ members=("$archive" provenance.json SHA256SUMS SHA256SUMS.sigstore.json)
 # The only image the guard is built in, the same as in ci.yml.
 build_image=docker.io/library/rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
 # The oldest C library the guard must run on, and so the newest it may need.
-max_glibc=${GUARD_MAX_GLIBC:-2.36}
+# GUARD_MAX_GLIBC can lower this for a test, never raise it.
+max_glibc=2.36
 
 fail() { echo "guard-artifact: $*" >&2; exit 1; }
 digest() { sha256sum "$1" | cut -d' ' -f1; }
+
+if [[ -n "${GUARD_MAX_GLIBC-}" ]]; then
+  [[ "$GUARD_MAX_GLIBC" =~ ^[0-9]+(\.[0-9]+)+$ &&
+    $(printf '%s\n' "$GUARD_MAX_GLIBC" "$max_glibc" | sort -V | tail -1) == "$max_glibc" ]] ||
+    fail "GUARD_MAX_GLIBC can only lower the limit of $max_glibc"
+  max_glibc=$GUARD_MAX_GLIBC
+fi
 
 # Print the C library version a binary needs, or fail.
 check() {
@@ -131,12 +143,18 @@ verify() {
     >"$stage/expected.json" || fail "cannot work out the expected provenance"
   cmp -s "$stage/expected.json" "$dir/provenance.json" ||
     fail "the provenance does not describe this binary and commit"
-  install -m 0755 "$stage/ugos-guard" "$out"
+  # Written in full beside its place, then linked there. Linking fails if
+  # anything has that name by now, a dangling link included, and follows none.
+  staged=$(mktemp "$(dirname -- "$out")/.ugos-guard.XXXXXX") || fail "cannot write beside $out"
+  cat "$stage/ugos-guard" >"$staged"
+  chmod 0755 "$staged"
+  ln -T -- "$staged" "$out" || fail "$out was not written; something has that name"
   echo "verified: ugos-guard from $commit, written to $out"
 }
 
 stage=$(mktemp -d)
-trap 'rm -rf -- "$stage"' EXIT
+staged=''
+trap 'rm -rf -- "$stage"; [[ -z "$staged" ]] || rm -f -- "$staged"' EXIT
 case "${1-} $#" in
   "check 2") check "$2" ;;
   "pack 3") pack "$2" "$3" ;;
