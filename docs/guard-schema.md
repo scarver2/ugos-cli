@@ -77,17 +77,20 @@ requester's machine.
 | `vm.revert` | `vm` | `{"snapshot": <id>}` | destroy |
 | `vm.retire` | `vm` | none | destroy |
 | `compose.create` | `compose_project` | `{"template": <id>}` | create |
+| `compose.update` | `compose_project` | `{"template": <id>}` | operate |
 | `compose.start` | `compose_project` | none | operate |
 | `compose.stop` | `compose_project` | none | operate |
 | `compose.restart` | `compose_project` | none | operate |
 | `compose.status` | `compose_project` | none | read |
+| `compose.logs` | `compose_project` | `{"service": <id>, "lines": <1 to 1000, default 200>}` | read |
 | `compose.remove` | `compose_project` | none | destroy |
 
 There is no passthrough action, no raw API path and no free-form flag list.
 `inventory.list` is answered from the guard's ownership record alone: it lists
 the caller's own managed resources of that kind (`id`, `template`,
 `created_at`) and never consults the NAS, so an unmanaged resource cannot
-appear in it. Pending VM and Compose reservations are excluded. The results of the other actions are described with the areas
+appear in it. Pending VM and Compose reservations are excluded, and so are
+projects with an unsettled update. The results of the other actions are described with the areas
 that implement them.
 
 ### Front-end mapping
@@ -103,7 +106,7 @@ that implement them.
 | `vm.snapshot` | `ugos-cli guard vm snapshot <id>` | `ugos_guard_vm_snapshot` |
 | `vm.revert` | `ugos-cli guard vm revert <id> --snapshot <s>` | `ugos_guard_vm_revert` |
 | `vm.retire` | `ugos-cli guard vm retire <id>` | `ugos_guard_vm_retire` |
-| `compose.*` | `ugos-cli guard compose <verb> <id>` (`create` takes `--template`) | `ugos_guard_compose_<verb>` |
+| `compose.*` | `ugos-cli guard compose <verb> <id>` (`create` and `update` take `--template`, `logs` takes `--service` and `--lines`) | `ugos_guard_compose_<verb>` |
 | any | `ugos-cli guard request --json <file\|->` | none |
 
 `--grant <token>` before the action, or `grant` in the tool arguments, adds a
@@ -187,13 +190,15 @@ directory:
 | `phase` | `refused` (one receipt, nothing attempted), `intent` (before the NAS is asked) or `outcome` (after). |
 | `ok` | Whether the step succeeded; always false for `refused`. |
 | `refusal` | The refusal, when there was one. |
+| `log_read` | For `compose.logs` only: `service`, and in the outcome of a read `lines`, `bytes`, `truncated` and `complete`. Never the text. |
 | `prev` | The previous receipt's `hash`, or 64 zeros for the first. |
 | `hash` | SHA-256 over `seq`, the entry and `prev`. |
 
 `ugos-guard verify-audit --config <path>` checks the chain and lists intents
 without an outcome. It also lists unresolved reservations under
 `pending_vms` and `pending_projects`, including the request ID and whether the verified chain
-contains a matching intent. Exit 3 means a list needs attention.
+contains a matching intent. An unsettled Compose update is listed there too,
+with the revisions under `update`. Exit 3 means a list needs attention.
 Exit 0 means all lists are empty and the chain is sound. Exit 1 indicates
 a verification or output error. Follow [VM recovery](guard-vm.md) and
 never adopt or delete a VM by display name. A guard whose chain does not verify refuses every request rather than

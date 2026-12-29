@@ -6,8 +6,10 @@
 //! the host ports it wants; the guard checks the principal's quota, renders
 //! the Compose file itself from the typed template ([`render`]) and hands it
 //! to UGOS's `CreateProject`. Start, stop, restart, status and remove go to
-//! the matching UGOS project calls. Nothing here talks to the Docker socket
-//! or the Docker engine directly.
+//! the matching UGOS project calls. An update names another approved template
+//! revision and goes to `UpdateProject` (see `update`). Nothing here talks to
+//! the Docker socket or the Docker engine directly. Logs are read by the
+//! container id in the ownership record, within fixed limits ([`logs`]).
 //!
 //! Before every call that changes or reads a project, the guard reads the
 //! project list again and checks that the project is still the one it made
@@ -16,8 +18,10 @@
 //! dispatches by name. The operator must exclude other writers throughout
 //! the operation because UGOS offers no conditional project mutation here.
 
+pub mod logs;
 pub mod render;
 pub mod spec;
+mod update;
 
 #[cfg(test)]
 mod tests;
@@ -30,9 +34,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ugos_client::UgosClient;
 use ugos_client::api::docker::DockerApi;
+use ugos_client::ops::dockerstream::LogStream;
 use ugos_client::types::docker::ComposeProject;
 
-use crate::action::{Action, ComposeCreate};
+use crate::action::{Action, ComposeCreate, ComposeLogs};
 use crate::backend::{Context, Done};
 use crate::id::{CanonicalId, ResourceKind};
 use crate::ownership::{Managed, Ownership};
@@ -40,7 +45,9 @@ use crate::principal::PrincipalId;
 use crate::refusal::{Refusal, RefusalCode};
 
 use self::render::Names;
-use self::spec::{MIN_HOST_PORT, PrincipalQuota, ProjectTemplate, Usage};
+use self::spec::{
+    DEFAULT_MAX_SERVICES, MAX_SERVICES, MIN_HOST_PORT, PrincipalQuota, ProjectTemplate, Usage,
+};
 
 /// Longest Compose project name the guard makes.
 pub const MAX_PROJECT_NAME_LEN: usize = 63;
@@ -67,8 +74,16 @@ pub struct ComposeConfig {
     /// The NAS folder project folders are made under. Absent means the
     /// Docker app's own shared folder, as UGOS reports it.
     pub project_root: Option<String>,
+    /// Most services one template may hold, 1 to [`MAX_SERVICES`]. Quotas
+    /// still count every service's CPU, memory, volumes and ports.
+    pub max_services: usize,
     /// The images templates may use, each pinned by digest.
     pub images: BTreeSet<String>,
+    /// The image id UGOS must report for a container of an allowlisted
+    /// image, as `sha256:<64 hex>`. The pinned digest names a manifest while
+    /// UGOS reports an id, so the guard cannot derive one from the other.
+    /// An update needs an entry for every image of both revisions.
+    pub image_ids: BTreeMap<String, String>,
     /// The approved templates, by id.
     pub templates: BTreeMap<CanonicalId, ProjectTemplate>,
     /// What each principal may hold. A principal not named here may create
@@ -82,7 +97,9 @@ impl Default for ComposeConfig {
             enabled: false,
             project_prefix: DEFAULT_PREFIX.to_owned(),
             project_root: None,
+            max_services: DEFAULT_MAX_SERVICES,
             images: BTreeSet::new(),
+            image_ids: BTreeMap::new(),
             templates: BTreeMap::new(),
             quotas: BTreeMap::new(),
         }
@@ -91,6 +108,10 @@ impl Default for ComposeConfig {
 
 fn default_prefix() -> String {
     DEFAULT_PREFIX.to_owned()
+}
+
+const fn default_max_services() -> usize {
+    DEFAULT_MAX_SERVICES
 }
 
 /// [`ComposeConfig`] as written in the file, before it is checked.
@@ -103,8 +124,12 @@ struct RawComposeConfig {
     project_prefix: String,
     #[serde(default)]
     project_root: Option<String>,
+    #[serde(default = "default_max_services")]
+    max_services: usize,
     #[serde(default)]
     images: BTreeSet<String>,
+    #[serde(default)]
+    image_ids: BTreeMap<String, String>,
     #[serde(default)]
     templates: BTreeMap<CanonicalId, ProjectTemplate>,
     #[serde(default)]
@@ -119,7 +144,9 @@ impl TryFrom<RawComposeConfig> for ComposeConfig {
             enabled: raw.enabled,
             project_prefix: raw.project_prefix,
             project_root: raw.project_root,
+            max_services: raw.max_services,
             images: raw.images,
+            image_ids: raw.image_ids,
             templates: raw.templates,
             quotas: raw.quotas,
         };
@@ -176,8 +203,8 @@ impl ComposeConfig {
     /// # Errors
     ///
     /// Refuses with [`RefusalCode::ForbiddenParameter`] for the first rule
-    /// broken: a malformed prefix or project root, an image without a
-    /// digest, a template that breaks [`ProjectTemplate::validate`], a port
+    /// broken: a malformed prefix or project root, a service limit of zero or
+    /// above [`MAX_SERVICES`], an image without a digest, a template that breaks [`ProjectTemplate::validate`], a port
     /// range below [`MIN_HOST_PORT`] or backwards, or two principals whose
     /// port ranges overlap.
     pub fn validate(&self) -> Result<(), Refusal> {
@@ -188,12 +215,30 @@ impl ComposeConfig {
         if let Some(root) = &self.project_root {
             check_host_folder(root)?;
         }
+        if !(1..=MAX_SERVICES).contains(&self.max_services) {
+            return Err(forbid(format!("max_services must be 1 to {MAX_SERVICES}")));
+        }
         for image in &self.images {
             spec::check_image(image)?;
         }
+        for (image, id) in &self.image_ids {
+            if !self.images.contains(image) {
+                return Err(forbid(format!(
+                    "image id given for {image:?}, which is not on the allowlist"
+                )));
+            }
+            let hex = id.strip_prefix("sha256:").unwrap_or_default();
+            if hex.len() != 64
+                || !hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(forbid(format!("the image id of {image:?} is malformed")));
+            }
+        }
         for (id, template) in &self.templates {
             template
-                .validate(&self.images)
+                .validate(&self.images, self.max_services)
                 .map_err(|r| forbid(format!("template {id}: {}", r.message)))?;
         }
         let quotas: Vec<_> = self.quotas.iter().collect();
@@ -282,6 +327,7 @@ pub fn names(
         project: project.to_owned(),
         owner: owner.to_string(),
         template: template_id.to_string(),
+        origin: template_id.to_string(),
         network: network_name(project, owner),
         volumes: template
             .volumes
@@ -292,7 +338,8 @@ pub fn names(
 }
 
 /// Check that a create by `owner` from `template` stays within its quota,
-/// counting every compose project the record says it already owns.
+/// counting every compose project the record says it already owns, except
+/// the one an update is `replacing`.
 ///
 /// # Errors
 ///
@@ -305,6 +352,7 @@ pub fn check_quota(
     owner: &PrincipalId,
     template: &ProjectTemplate,
     ownership: &Ownership,
+    replacing: Option<&CanonicalId>,
 ) -> Result<(), Refusal> {
     let over = |why: String| Refusal::new(RefusalCode::QuotaExceeded, why);
     let Some(quota) = config.quotas.get(owner) else {
@@ -314,7 +362,13 @@ pub fn check_quota(
     for managed in ownership
         .owned_by(owner)
         .filter(|m| m.resource.kind == ResourceKind::ComposeProject)
+        .filter(|m| Some(&m.resource.id) != replacing)
     {
+        if ownership.pending_update(&managed.resource).is_some() {
+            return Err(over(
+                "a pending project needs operator reconciliation".into(),
+            ));
+        }
         let Some(tpl) = managed
             .template
             .as_ref()
@@ -355,6 +409,9 @@ struct Binding {
     containers: BTreeMap<String, String>,
     ports: BTreeMap<String, u16>,
     volumes: Vec<String>,
+    /// The template the project was created from, once an update left it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<CanonicalId>,
 }
 
 fn template_hash(template: &ProjectTemplate) -> Result<String, Refusal> {
@@ -486,10 +543,27 @@ pub trait ProjectApi {
     fn start(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
     /// Stop a project.
     fn stop(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
+    /// Recreate a running project from new rendered Compose content.
+    fn update(&self, name: &str, content: &str) -> impl Future<Output = Result<(), String>> + Send;
+    /// The image id of every container on the NAS, by container id.
+    fn container_images(
+        &self,
+    ) -> impl Future<Output = Result<BTreeMap<String, String>, String>> + Send;
+    /// The ids of the images already on the NAS.
+    fn local_images(&self) -> impl Future<Output = Result<BTreeSet<String>, String>> + Send;
+    /// Wait before looking at a changing project again.
+    fn pause(&self) -> impl Future<Output = ()> + Send;
     /// Restart a project.
     fn restart(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
     /// Take a project down, keeping its images (they may be shared).
     fn remove(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
+    /// An open container log.
+    type Log: logs::LogSource + Send;
+    /// Open the log of the container with this full id.
+    fn open_log(
+        &self,
+        container_id: &str,
+    ) -> impl Future<Output = Result<Self::Log, String>> + Send;
 }
 
 impl ProjectApi for UgosClient {
@@ -535,6 +609,43 @@ impl ProjectApi for UgosClient {
             .map_err(|e| e.to_string())
     }
 
+    async fn update(&self, name: &str, content: &str) -> Result<(), String> {
+        self.clone()
+            .without_reauthentication()
+            .project_update(name, content, false)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn container_images(&self) -> Result<BTreeMap<String, String>, String> {
+        let list = self
+            .complete_container_list()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(list
+            .into_iter()
+            .map(|c| (c.container_id, c.image_id))
+            .collect())
+    }
+
+    async fn local_images(&self) -> Result<BTreeSet<String>, String> {
+        // Only used to find an id, so a list cut short refuses, never allows.
+        let page = self
+            .docker_image_list(1, 1000)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(page
+            .result
+            .into_iter()
+            .flatten()
+            .map(|i| i.image_id)
+            .collect())
+    }
+
+    async fn pause(&self) {
+        tokio::time::sleep(update::SETTLE_INTERVAL).await;
+    }
+
     async fn restart(&self, name: &str) -> Result<(), String> {
         self.clone()
             .without_reauthentication()
@@ -547,6 +658,14 @@ impl ProjectApi for UgosClient {
         self.clone()
             .without_reauthentication()
             .project_remove(name, false)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    type Log = LogStream;
+
+    async fn open_log(&self, container_id: &str) -> Result<LogStream, String> {
+        LogStream::container_limited(self, container_id, logs::MAX_MESSAGE_BYTES)
             .await
             .map_err(|e| e.to_string())
     }
@@ -667,7 +786,7 @@ async fn prepare<'a, A: ProjectApi + Sync>(
         .map(|(k, v)| (k.to_string(), *v))
         .collect();
     let ports = spec::assign_ports(template, quota.ports, &requested)?;
-    check_quota(config, owner, template, ctx.ownership)?;
+    check_quota(config, owner, template, ctx.ownership, None)?;
     for existing in ctx
         .ownership
         .managed
@@ -724,7 +843,7 @@ async fn create<A: ProjectApi + Sync>(
         r.create_not_sent = true;
         r
     })?;
-    let content = render::render(template, &names, &ports);
+    let content = render::render(template, &names, &ports, false);
     let expected = Expected {
         name: &name,
         path: &path,
@@ -762,6 +881,7 @@ async fn create<A: ProjectApi + Sync>(
         containers: container_ids(&project),
         ports: ports.clone(),
         volumes: names.volumes.values().cloned().collect(),
+        origin: None,
     };
     Ok(Done {
         result: json!({
@@ -796,12 +916,21 @@ fn status_of(project: &ComposeProject) -> Value {
     })
 }
 
-async fn operate<A: ProjectApi + Sync>(
+/// An owned project, just checked against the record and the NAS.
+struct Current<'a> {
+    name: String,
+    path: String,
+    template: &'a ProjectTemplate,
+    binding: Binding,
+    project: ComposeProject,
+}
+
+async fn current<'a, A: ProjectApi + Sync>(
     api: &A,
-    config: &ComposeConfig,
+    config: &'a ComposeConfig,
     ctx: Context<'_>,
     managed: &Managed,
-) -> Result<Done, Refusal> {
+) -> Result<Current<'a>, Refusal> {
     let name = project_name(config, &ctx.request.resource.id)?;
     let binding = Binding::read(managed)?;
     if binding.name != name {
@@ -841,10 +970,33 @@ async fn operate<A: ProjectApi + Sync>(
     {
         return Err(conflict("the project or its containers were replaced"));
     }
+    Ok(Current {
+        name,
+        path,
+        template,
+        binding,
+        project,
+    })
+}
+
+async fn operate<A: ProjectApi + Sync>(
+    api: &A,
+    config: &ComposeConfig,
+    ctx: Context<'_>,
+    managed: &Managed,
+) -> Result<Done, Refusal> {
+    let Current {
+        name,
+        template,
+        binding,
+        project,
+        ..
+    } = current(api, config, ctx, managed).await?;
 
     let done = |what: &str| Done::result(json!({"project": name, "done": what}));
     match &ctx.request.op {
         Action::ComposeStatus => Ok(Done::result(status_of(&project))),
+        Action::ComposeLogs(params) => read_logs(api, &name, template, &binding, params).await,
         Action::ComposeStart => {
             api.start(&name)
                 .await
@@ -869,6 +1021,53 @@ async fn operate<A: ProjectApi + Sync>(
             "not a compose action",
         )),
     }
+}
+
+/// Lines from the end of the captured part of one service's log, from the
+/// container the ownership record binds to it. Called only once [`operate`]
+/// has found that record and the NAS's listing to agree.
+async fn read_logs<A: ProjectApi + Sync>(
+    api: &A,
+    name: &str,
+    template: &ProjectTemplate,
+    binding: &Binding,
+    params: &ComposeLogs,
+) -> Result<Done, Refusal> {
+    let lines = params.line_limit()?;
+    let service = params.service.as_str();
+    if !template.services.contains_key(service) {
+        return Err(Refusal::new(
+            RefusalCode::InvalidRequest,
+            "the project's template has no such service",
+        ));
+    }
+    // Docker also resolves names and shortened ids; only a full id can mean
+    // no other container, now or after a replacement.
+    let container = binding
+        .containers
+        .get(&format!("{name}-{service}-1"))
+        .filter(|id| {
+            id.len() == 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or_else(|| conflict("the service has no container the guard can be certain of"))?;
+    // Refuses before the log is opened.
+    let secrets = logs::secrets(template)?;
+    let log = logs::read(api.open_log(container), lines, &secrets, &logs::LIMITS)
+        .await
+        .map_err(|()| backend("read the service's log", ""))?;
+    Ok(Done::result(json!({
+        "project": name,
+        "service": service,
+        "lines": log.lines.len(),
+        "bytes": log.bytes,
+        "truncated": log.truncated,
+        "complete": log.complete,
+        "stopped": log.stopped,
+        "log": log.lines,
+    })))
 }
 
 async fn remove<A: ProjectApi + Sync>(
@@ -926,6 +1125,9 @@ pub async fn execute_with<A: ProjectApi + Sync>(
             "the project is not managed by this guard",
         ));
     };
+    if let Action::ComposeUpdate(params) = &ctx.request.op {
+        return update::update(api, config, ctx, managed, params).await;
+    }
     operate(api, config, ctx, managed).await
 }
 

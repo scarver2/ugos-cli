@@ -347,6 +347,36 @@ fn verify_audit_reports_pending_compose_without_unfinished_intent() {
 }
 
 #[test]
+fn an_unsettled_update_is_reported_to_the_operator_but_absent_from_inventory() {
+    let s = setup("pending-update");
+    let state = s.dir.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let project = json!({"kind":"compose_project","id":"web"});
+    let record = json!({"managed":{"compose_project:web":{
+        "resource":project, "owner":"watcher","created_at":1,"created_by_request":"made-1",
+        "template":"web-r1", "backend_id":"{}"
+    }},"protected":[],"updating_projects":{"web":{"request":"update-1","template":"web-r2"}}});
+    fs::write(state.join("ownership.json"), record.to_string()).unwrap();
+    let (code, report) = verify(&s);
+    assert_eq!(code, 3, "{report}");
+    assert_eq!(
+        report["pending_projects"],
+        json!([{"resource":project,"request_id":"update-1","has_intent":false,
+            "update":{"from":"web-r1","to":"web-r2"}}])
+    );
+    let r = ask(
+        &s,
+        "key-watcher",
+        &req(
+            "r1",
+            &host(),
+            &json!({"action":"inventory.list","params":{"kind":"compose_project"}}),
+        ),
+    );
+    assert_eq!(r["result"]["items"], json!([]), "{r}");
+}
+
+#[test]
 fn verify_audit_reports_unfinished_intents_and_broken_chains() {
     let s = setup("verify");
     let state = s.dir.join("state");
@@ -363,6 +393,7 @@ fn verify_audit_reports_unfinished_intents_and_broken_chains() {
             phase: Phase::Intent,
             ok: true,
             cleanup_volumes: Vec::new(),
+            log_read: None,
             refusal: None,
             grant: None,
         })

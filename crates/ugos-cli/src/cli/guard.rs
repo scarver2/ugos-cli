@@ -137,6 +137,15 @@ pub enum GuardComposeAction {
         #[arg(long = "publish", value_name = "NAME=PORT")]
         ports: Vec<String>,
     },
+    /// Move the running project to another approved template revision. Its
+    /// volumes and host ports stay.
+    Update {
+        /// The project's id.
+        id: String,
+        /// The approved template revision.
+        #[arg(long)]
+        template: String,
+    },
     /// Start the project.
     Start {
         /// The project's id.
@@ -156,6 +165,20 @@ pub enum GuardComposeAction {
     Status {
         /// The project's id.
         id: String,
+    },
+    /// The end of the captured part of one service's log. It can hold secrets.
+    ///
+    /// Newer lines may exist unless the answer says `complete: true`.
+    Logs {
+        /// The project's id.
+        id: String,
+        /// The service of the project's template.
+        #[arg(long)]
+        service: String,
+        /// How many lines from the end of what was captured, 1 to 1000
+        /// [default: 200].
+        #[arg(long)]
+        lines: Option<u32>,
     },
     /// Remove the project and its containers. Report volumes for operator cleanup.
     Remove {

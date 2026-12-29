@@ -54,6 +54,10 @@ pub struct Refusal {
     /// Local evidence from a read-only preflight. Never accept this from the wire.
     #[serde(skip)]
     pub(crate) create_not_sent: bool,
+    /// The verified identity of a project that a failed update rolled back
+    /// to its previous revision. Private to the guard, like the flag above.
+    #[serde(skip)]
+    pub(crate) rolled_back: Option<String>,
 }
 
 impl Refusal {
@@ -63,6 +67,7 @@ impl Refusal {
             code,
             message: message.into(),
             create_not_sent: false,
+            rolled_back: None,
         }
     }
 }

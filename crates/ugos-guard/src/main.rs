@@ -25,14 +25,16 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use serde_json::json;
-use ugos_guard::audit::{AuditLog, read_log, verify_chain};
+use serde_json::{Value, json};
+use ugos_guard::audit::{AuditLog, Receipt, read_log, verify_chain};
 use ugos_guard::backend::Backend;
 use ugos_guard::config::GRANT_NONCE_FILE;
 use ugos_guard::config::GuardConfig;
 use ugos_guard::executor::{Executor, GrantVerifier, NoGrants, Outcome, Response, system_now};
 use ugos_guard::grant::{Ed25519Grants, NonceStore, Revocations};
+use ugos_guard::id::{CanonicalId, ResourceRef};
 use ugos_guard::nas::backend::ConnectOnUse;
+use ugos_guard::ownership::Ownership;
 use ugos_guard::principal::TransportIdentity;
 use ugos_guard::state::{Loaded, StateDir, StateError, StateLock};
 use ugos_guard::{Refusal, RefusalCode, SCHEMA_VERSION};
@@ -418,7 +420,7 @@ fn spends_without_intent(
     Ok(NonceStore::new(file).unrecorded(log, false)?)
 }
 
-fn unfinished_intents(log: &AuditLog) -> Vec<serde_json::Value> {
+fn unfinished_intents(log: &AuditLog) -> Vec<Value> {
     log.unfinished()
         .into_iter()
         .map(|r| {
@@ -434,9 +436,46 @@ fn unfinished_intents(log: &AuditLog) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Reservations and updates without a settled result: VMs, then projects.
+fn pending_custody(ownership: &Ownership, receipts: &[Receipt]) -> (Vec<Value>, Vec<Value>) {
+    let has_intent = |request: &CanonicalId, resource: &ResourceRef| {
+        receipts.iter().any(|r| {
+            r.entry.phase == ugos_guard::audit::Phase::Intent
+                && r.entry.request_id == request.as_str()
+                && r.entry.resource == resource.to_string()
+        })
+    };
+    let pending = |kind| {
+        ownership
+            .managed
+            .values()
+            .filter(|m| m.resource.kind == kind && m.backend_id.is_none())
+            .map(|m| {
+                json!({
+                    "resource": m.resource,
+                    "request_id": m.created_by_request,
+                    "has_intent": has_intent(&m.created_by_request, &m.resource),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let pending_vms = pending(ugos_guard::ResourceKind::Vm);
+    let mut pending_projects = pending(ugos_guard::ResourceKind::ComposeProject);
+    pending_projects.extend(ownership.managed.values().filter_map(|m| {
+        let update = ownership.pending_update(&m.resource)?;
+        Some(json!({
+            "resource": m.resource,
+            "request_id": update.request,
+            "has_intent": has_intent(&update.request, &m.resource),
+            "update": {"from": m.template, "to": update.template},
+        }))
+    }));
+    (pending_vms, pending_projects)
+}
+
 /// Check the receipt chain and report unfinished intents, as JSON.
 fn verify_audit(config: Option<&Path>) -> ExitCode {
-    let report = |value: serde_json::Value, code: u8| {
+    let report = |value: Value, code: u8| {
         if write_json(&value) == ExitCode::SUCCESS {
             ExitCode::from(code)
         } else {
@@ -492,20 +531,7 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
             EXIT_BROKEN,
         );
     };
-    let pending = |kind| {
-        ownership.managed.values()
-        .filter(|m| m.resource.kind == kind && m.backend_id.is_none())
-        .map(|m| {
-            let has_intent = receipts.iter().any(|r| {
-                r.entry.phase == ugos_guard::audit::Phase::Intent
-                    && r.entry.request_id == m.created_by_request.as_str()
-                    && r.entry.resource == m.resource.to_string()
-            });
-            json!({"resource": m.resource, "request_id": m.created_by_request, "has_intent": has_intent})
-        }).collect::<Vec<_>>()
-    };
-    let pending_vms = pending(ugos_guard::ResourceKind::Vm);
-    let pending_projects = pending(ugos_guard::ResourceKind::ComposeProject);
+    let (pending_vms, pending_projects) = pending_custody(&ownership, &receipts);
     let code = if unrecorded.is_empty()
         && unfinished.is_empty()
         && pending_vms.is_empty()
@@ -542,9 +568,7 @@ mod tests {
     use std::future::Future;
     use std::sync::Mutex;
 
-    use serde_json::{Value, json};
     use ugos_guard::backend::{Context, Done};
-    use ugos_guard::id::ResourceRef;
 
     use super::*;
 

@@ -67,6 +67,56 @@ pub struct ComposeCreate {
     pub ports: BTreeMap<CanonicalId, u16>,
 }
 
+/// Lines [`Action::ComposeLogs`] returns when the request names no number.
+pub const DEFAULT_LOG_LINES: u32 = 200;
+/// Most lines [`Action::ComposeLogs`] returns. A request for more is refused.
+pub const MAX_LOG_LINES: u32 = 1000;
+
+/// Parameters of [`Action::ComposeLogs`].
+///
+/// The request names a service of the project's template, never a container:
+/// the guard takes the container from its own ownership record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeLogs {
+    /// The service of the project's template to read.
+    pub service: CanonicalId,
+    /// How many lines to return from the end of what the guard captured of the
+    /// log, 1 to [`MAX_LOG_LINES`]. Absent
+    /// means [`DEFAULT_LOG_LINES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u32>,
+}
+
+impl ComposeLogs {
+    /// The number of lines to return.
+    ///
+    /// # Errors
+    ///
+    /// Refuses with [`RefusalCode::InvalidRequest`] a number that is zero or
+    /// above [`MAX_LOG_LINES`].
+    pub fn line_limit(&self) -> Result<u32, Refusal> {
+        match self.lines.unwrap_or(DEFAULT_LOG_LINES) {
+            n @ 1..=MAX_LOG_LINES => Ok(n),
+            _ => Err(Refusal::new(
+                RefusalCode::InvalidRequest,
+                format!("lines must be 1 to {MAX_LOG_LINES}"),
+            )),
+        }
+    }
+}
+
+/// Parameters of [`Action::ComposeUpdate`].
+///
+/// The request names the approved revision to move to and nothing else. The
+/// project keeps the host ports and volumes it was created with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeUpdate {
+    /// The approved template revision to move the project to.
+    pub template: CanonicalId,
+}
+
 /// Parameters of [`Action::InventoryList`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -116,6 +166,9 @@ pub enum Action {
     /// Instantiate an approved Compose template.
     #[serde(rename = "compose.create")]
     ComposeCreate(ComposeCreate),
+    /// Move the project to another approved template revision.
+    #[serde(rename = "compose.update")]
+    ComposeUpdate(ComposeUpdate),
     /// Start the project.
     #[serde(rename = "compose.start")]
     ComposeStart,
@@ -128,6 +181,9 @@ pub enum Action {
     /// The project's state.
     #[serde(rename = "compose.status")]
     ComposeStatus,
+    /// Lines from the end of the captured part of one service's log.
+    #[serde(rename = "compose.logs")]
+    ComposeLogs(ComposeLogs),
     /// Stop and remove the project, its containers and its volumes.
     #[serde(rename = "compose.remove")]
     ComposeRemove,
@@ -148,10 +204,12 @@ impl Action {
             Self::VmRevert(_) => "vm.revert",
             Self::VmRetire => "vm.retire",
             Self::ComposeCreate(_) => "compose.create",
+            Self::ComposeUpdate(_) => "compose.update",
             Self::ComposeStart => "compose.start",
             Self::ComposeStop => "compose.stop",
             Self::ComposeRestart => "compose.restart",
             Self::ComposeStatus => "compose.status",
+            Self::ComposeLogs(_) => "compose.logs",
             Self::ComposeRemove => "compose.remove",
         }
     }
@@ -163,11 +221,13 @@ impl Action {
             Self::InventoryList(_)
             | Self::DiagnosticsRun
             | Self::TelemetrySnapshot
-            | Self::ComposeStatus => ActionClass::Read,
+            | Self::ComposeStatus
+            | Self::ComposeLogs(_) => ActionClass::Read,
             Self::VmCreate(_) | Self::ComposeCreate(_) => ActionClass::Create,
             Self::VmStart
             | Self::VmStop(_)
             | Self::VmSnapshot
+            | Self::ComposeUpdate(_)
             | Self::ComposeStart
             | Self::ComposeStop
             | Self::ComposeRestart => ActionClass::Operate,
@@ -189,10 +249,12 @@ impl Action {
             | Self::VmRevert(_)
             | Self::VmRetire => ResourceKind::Vm,
             Self::ComposeCreate(_)
+            | Self::ComposeUpdate(_)
             | Self::ComposeStart
             | Self::ComposeStop
             | Self::ComposeRestart
             | Self::ComposeStatus
+            | Self::ComposeLogs(_)
             | Self::ComposeRemove => ResourceKind::ComposeProject,
         }
     }
