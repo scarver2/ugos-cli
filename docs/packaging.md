@@ -144,19 +144,29 @@ uploaded, published or installed.
   than GLIBC 2.36, or a shared library other than the C library's own and
   `libgcc_s`.
 - **Set.** `pack` writes the archive, `provenance.json` (commit, tree,
-  `Cargo.lock` digest, build image, compiler, digests) and `SHA256SUMS` over
-  both. It refuses a source tree with uncommitted changes.
-- **Signature.** One cosign bundle over `SHA256SUMS`. `verify` wants exactly
-  those four files, checks the signature before it believes anything else, and
-  needs the full commit and the signer to expect from whoever runs it.
+  `Cargo.lock` digest, build image, toolchain, digests) and `SHA256SUMS` over
+  both. It refuses a source tree with uncommitted changes, another build image
+  and another toolchain.
+- **Signature.** One cosign bundle over `SHA256SUMS`. `verify` accepts exactly
+  one kind of signer, a public key file, and passes no other option on.
+- **Verification.** `verify` copies the four plain files first and works on the
+  copy. It checks the signature before it believes anything else, reads the one
+  plain file out of the archive without unpacking it, checks that binary, and
+  writes it to a new file. That file is the one to use.
+- **Provenance.** `verify` works out the whole of `provenance.json` again, from
+  the commit it was told to expect and its own clone, and wants the same bytes.
 - **Tests.** `scripts/tests/guard_artifact.sh` signs with a key made for the run
-  and shows that altered sets are refused.
+  and shows that altered and invalid sets are refused, also well-signed ones.
 
-What is not shown: that the signer of a real release is the right one, since the
-test key stands for no one; that two builds give the same binary; and that the
-binary works on a NAS. `provenance.json` is a statement by whoever signs it, not
-an independent attestation. A real release needs a decision about the signing
-identity and the channel first.
+What is not shown:
+
+- **That the build happened as stated.** Image and toolchain are checked
+  against what this repository expects, but that they were used is the word of
+  whoever signs. The CI test is not an independent attestation.
+- **Who may sign.** The test key stands for no one. A real release needs a
+  decision about the signing identity and the channel first, and its own mode
+  in `verify`.
+- That two builds give the same binary, or that the binary works on a NAS.
 
 ## Testing the packaging locally
 

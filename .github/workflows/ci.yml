@@ -213,6 +213,8 @@ jobs:
       - name: It starts on this C library
         run: target/x86_64-unknown-linux-gnu/release/ugos-guard --version
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
       - run: scripts/tests/guard_artifact.sh target/x86_64-unknown-linux-gnu/release/ugos-guard
 
   # The only required check in the ruleset. Matrix changes therefore do not

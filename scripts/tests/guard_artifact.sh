@@ -28,17 +28,20 @@ sign() {
 }
 resum() { (cd "$1" && sha256sum "$archive" provenance.json >SHA256SUMS); }
 verify() {
-  "$tool" verify "$1" "${2:-$commit}" --key "$root/right.pub" --insecure-ignore-tlog=true
+  rm -f -- "$root/verified"
+  "$tool" verify "$1" "${2:-$commit}" "${3:-$root/right.pub}" "$root/verified"
 }
 
 "$tool" pack "$binary" "$root/set"
 sign "$root/set" right
 verify "$root/set"
+cmp "$binary" "$root/verified"
 "$tool" pack "$binary" "$root/again"
 cmp "$root/set/SHA256SUMS" "$root/again/SHA256SUMS"
 echo "ok: packing twice gives the same files"
 
 passed=0
+rm -f -- "$root/verified"
 # refused <what> <expected message> <command...>
 refused() {
   local what=$1 expected=$2 output
@@ -51,6 +54,7 @@ refused() {
     printf 'refused for another reason: %s\n%s\n' "$what" "$output" >&2
     exit 1
   }
+  [[ ! -e "$root/verified" ]] || { echo "left a binary behind: $what" >&2; exit 1; }
   passed=$((passed + 1))
   echo "ok: refused: $what"
 }
@@ -70,23 +74,62 @@ bad=$(copy unsigned); rm "$bad/SHA256SUMS.sigstore.json"
 refused "no signature" "exactly the four files" verify "$bad"
 bad=$(copy extra); touch "$bad/install.sh"
 refused "an extra file" "exactly the four files" verify "$bad"
-refused "another commit" "does not describe" verify "$root/set" "$(printf '0%.0s' {1..40})"
+refused "a commit that is not here" "not in this repository" verify "$root/set" "$(printf '0%.0s' {1..40})"
+other=$(git commit-tree -m "another commit" "$commit^{tree}")
+refused "another commit" "does not describe" verify "$root/set" "$other"
 refused "a shortened commit" "the full commit" verify "$root/set" "${commit:0:12}"
-refused "no signer named" "which signer" "$tool" verify "$root/set" "$commit"
+refused "no signer named" "guard-artifact.sh verify" "$tool" verify "$root/set" "$commit"
+refused "an option in place of a key" "public key file" verify "$root/set" "$commit" --insecure-ignore-sct
+bad=$(copy linked); mv "$bad/$archive" "$root/elsewhere"; ln -s "$root/elsewhere" "$bad/$archive"
+refused "a linked file in the set" "not a plain file" verify "$bad"
 
 # Signed with the right key, but not telling the truth.
 bad=$(copy partly); (cd "$bad" && sha256sum "$archive" >SHA256SUMS); sign "$bad" right
 refused "a sum file that leaves out the provenance" "does not cover exactly" verify "$bad"
-bad=$(copy lying); edit "$bad" '.sha256.binary = "0"'; resum "$bad"; sign "$bad" right
+# seal <dir>: make sums and signature right for whatever is there now.
+seal() { resum "$1"; sign "$1" right; }
+bad=$(copy lying); edit "$bad" '.sha256.binary = "0"'; seal "$bad"
 refused "provenance of another binary" "does not describe" verify "$bad"
-bad=$(copy more); mkdir "$root/tree"; cp "$binary" "$root/tree/ugos-guard"; touch "$root/tree/more"
-tar -C "$root/tree" -czf "$bad/$archive" ugos-guard more; resum "$bad"; sign "$bad" right
-refused "an archive with a second file" "holds something else" verify "$bad"
+for field in .source.tree .source.cargo_lock_sha256 .builder.image .builder.rust .needs_glibc; do
+  bad=$(copy field); edit "$bad" "$field = \"other\""; seal "$bad"
+  refused "provenance with another $field" "does not describe" verify "$bad"
+done
+for text in '' 'not json' '[]' '{}'; do
+  bad=$(copy malformed); printf '%s' "$text" >"$bad/provenance.json"; seal "$bad"
+  refused "malformed provenance: '$text'" "does not describe" verify "$bad"
+done
+bad=$(copy twice); cat "$root/set/provenance.json" >>"$bad/provenance.json"; seal "$bad"
+refused "provenance given twice" "does not describe" verify "$bad"
+
+# repack <dir> <expected message> <what>: an archive of $root/tree.
+tree=$root/tree
+repack() {
+  (cd "$tree" && tar -czf "$1/$archive" -- *)
+  edit "$1" ".sha256.archive = \"$(sha256sum "$1/$archive" | cut -d' ' -f1)\""
+  seal "$1"
+  refused "$3" "$2" verify "$1"
+  rm -rf -- "${tree:?}"; mkdir "$tree"
+}
+mkdir "$tree"
+cp "$binary" "$tree/ugos-guard"; touch "$tree/zz-more"
+repack "$(copy more)" "exactly one plain file" "an archive with a second file"
+ln -s /bin/sh "$tree/ugos-guard"
+repack "$(copy symlink)" "exactly one plain file" "an archive with a link"
+mkdir "$tree/ugos-guard"
+repack "$(copy folder)" "exactly one plain file" "an archive with a folder"
+echo 'not a program' >"$tree/ugos-guard"
+repack "$(copy text)" "is not an ELF file" "a signed file that is no program"
+# Built without a C library, so there is no version to find.
+echo 'int nothing;' | gcc -shared -nostdlib -x c -o "$tree/ugos-guard" -
+repack "$(copy nolibc)" "cannot tell which C library" "a signed binary with no C library version"
+echo 'int main(void) { return 0; }' | gcc -Wl,--no-as-needed -x c -o "$tree/ugos-guard" - -lcrypt
+repack "$(copy library)" "which the NAS may not have" "a signed binary with an unexpected library"
 
 refused "a binary for a newer C library" "newer than 2.2" env GUARD_MAX_GLIBC=2.2 "$tool" check "$binary"
 refused "a file that is no program" "is not an ELF file" "$tool" check Cargo.toml
-refused "an output that exists" "exists already" "$tool" pack "$binary" "$root/set"
+refused "an output that exists" "may exist already" "$tool" pack "$binary" "$root/set"
+refused "another build image" "pinned image" env GUARD_BUILD_IMAGE=rust:latest "$tool" pack "$binary" "$root/image"
 touch untracked-by-guard-artifact-test
 trap 'rm -rf -- "$root" untracked-by-guard-artifact-test' EXIT
 refused "a changed source tree" "uncommitted changes" "$tool" pack "$binary" "$root/dirty"
-echo "$passed altered sets refused"
+echo "$passed altered or invalid cases refused"
