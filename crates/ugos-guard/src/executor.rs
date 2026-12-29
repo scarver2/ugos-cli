@@ -349,7 +349,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             result = Err(save_error);
         }
 
-        let result = self.settle_rollback(&request, result).and_then(|done| {
+        let result = result.and_then(|done| {
             self.apply_ownership(
                 &request,
                 class,
@@ -462,35 +462,18 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         Ok(None)
     }
 
-    /// A verified rollback settles an update although the request failed.
-    fn settle_rollback(
-        &mut self,
-        request: &Request,
-        mut result: Result<Done, Refusal>,
-    ) -> Result<Done, Refusal> {
-        if let Err(r) = &mut result
-            && let Some(binding) = r.rolled_back.take()
-        {
-            self.settle_update(request, None, Some(binding))?;
-        }
-        result
-    }
-
-    /// Record how an update ended: the project's new identity, and its new
-    /// revision unless it was rolled back.
+    /// Record a proven update: the project's new identity and revision.
     fn settle_update(
         &mut self,
         request: &Request,
-        template: Option<&CanonicalId>,
+        template: &CanonicalId,
         binding: Option<String>,
     ) -> Result<(), Refusal> {
         let mut next = self.ownership.clone();
         let _ = next.updating_projects.remove(&request.resource.id);
         if let Some(record) = next.managed.get_mut(&request.resource.to_string()) {
             record.backend_id = binding;
-            if let Some(template) = template {
-                record.template = Some(template.clone());
-            }
+            record.template = Some(template.clone());
         }
         self.replace_ownership(next).map(drop)
     }
@@ -533,7 +516,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             }
             let _ = self.replace_ownership(next)?;
         } else if let crate::action::Action::ComposeUpdate(p) = &request.op {
-            self.settle_update(request, Some(&p.template), done.backend_id.clone())?;
+            self.settle_update(request, &p.template, done.backend_id.clone())?;
         } else if matches!(
             request.op,
             crate::action::Action::ComposeStart | crate::action::Action::ComposeRestart

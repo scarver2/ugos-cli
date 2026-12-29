@@ -186,7 +186,7 @@ so one worker can never ask for a port of another. A template that publishes
 ports must set `internal_network: false`.
 
 If a host port is already taken by something else on the NAS, Docker refuses
-to start the project; see rollback below.
+to start the project.
 
 ## Images
 
@@ -282,9 +282,9 @@ containers of a dropped service or a changed volume or network.
    running; every running container reports the approved id of the *current*
    revision; and the images of *both* revisions are already on the NAS. The
    guard does not pull: a pull by `UpdateProject` could outlast the 30-second
-   request timeout, and without the old images there is no way back. Such a
-   refusal is reported as `failed`, like every refusal after the intent, but
-   nothing has changed.
+   request timeout, and without the old images an operator has no way back.
+   Such a refusal is reported as `failed`, like every refusal after the
+   intent, but nothing has changed.
 3. Send the new revision with `UpdateProject`, once, with
    `latestImages: false` and `pull_policy: never` for every service, so an
    image that is missing after all makes the update fail instead of being pulled.
@@ -293,16 +293,17 @@ containers of a dropped service or a changed volume or network.
 | What the guard sees | What it does |
 |---|---|
 | Right services, every container new, every image id approved, all running, twice in a row | Records the new revision and container ids. `ok`. |
-| The same, but not all running, five times in a row without change | Checks again that the previous revision's images are on the NAS, then sends that revision once and checks it the same way. If that is proven running, records it and answers `failed` with `backend_error`, saying the project is back on the previous revision. |
-| The same, but a previous image is missing or the images cannot be listed | Sends no rollback. The update stays pending. `failed` with `backend_error`. |
-| The same, but the revisions differ in a service whose image id is the same in both | Sends no rollback and says why. The update stays pending. `failed` with `backend_error`. |
-| Anything else: an error or no answer from UGOS, an old container still there, an image id that is missing or wrong, another creation time, a project that is gone or keeps changing, a rollback that is not proven | Sends nothing more. The update stays pending. `failed` with `backend_error`. |
+| The same, but not all running, five times in a row without change | Sends nothing more and says how many services run. The update stays pending. `failed` with `backend_error`. |
+| Anything else: an error or no answer from UGOS, an old container still there, an image id that is missing or wrong, another creation time, a project that is gone or keeps changing | Sends nothing more. The update stays pending. `failed` with `backend_error`. |
+
+**There is no automatic rollback.** Nothing UGOS reports shows that the first
+call can no longer act. With two calls out, the guard could not tell which one
+produced the containers it sees. Going back is an operator's decision, after
+[reconciling](#reconciling-a-pending-update) the failed update.
 
 `UpdateProject` always starts the project and `restart` is always `no`, so a
 template with a service that is meant to exit cannot be updated: step 2
 refuses it. A project with a crashed service must be started again first.
-An update that is rolled back can take over a minute; raise
-`UGOS_GUARD_TIMEOUT` in the client accordingly.
 
 ### What is proven about the running image
 
@@ -322,15 +323,8 @@ The image id does not show which revision runs when both use the same image.
 For an update, the guard then relies on new container ids: only one call
 was sent, so whatever replaced the containers is taken to be that call. This
 is an inference about UGOS, not proof of the command, environment or limits
-in effect, and is a live gate below. Once a rollback is sent, two calls are out
-and even that inference fails, because UGOS could act on the first one again.
-So the guard sends a rollback only if every service that differs between the
-revisions also differs in its image id. Otherwise the failed revision is left
-as it is and the update stays pending.
-
-That automatic rollback depends on the "one call, one replacement" gate too:
-the image ids show which revision was seen, not that the first call can no
-longer act. Containers that look settled do not show that a call has finished.
+in effect, and is a live gate below. Containers that look settled do not
+show that the call has finished.
 
 When the id is not reported at all, step 2 refuses and nothing changes.
 
@@ -351,15 +345,14 @@ changes anything, and sends nothing when that fails. This needs the complete
 original log: the hash chain does not show that the end was cut off or that an
 older copy was put back. If that is in doubt, treat the update as sent.
 
-**With an intent**, up to two calls may have been sent: the update and one
-rollback. An operator may record a revision, or clear the pending mark, only
-with both of these:
+**With an intent**, one call may have been sent. An operator may record a
+revision, or clear the pending mark, only with both of these:
 
 1. Independent evidence of the configuration that is actually in effect in the
    running containers: command, environment, limits and image, for every
    service.
-2. Evidence that UGOS has finished or dropped every call that was sent, and
-   that no delayed one can still run.
+2. Evidence that UGOS has finished or dropped the call, and that it cannot
+   still run late.
 
 **Without both, the update stays pending.** None of the following is enough:
 
@@ -563,7 +556,7 @@ of these gates must be met. The code and its offline tests cannot meet them:
 
 - **Running is not health.** The guard sees only that containers run. Something
   else must show that the new revision works.
-- **A rollback does not undo changes to volume data.** The previous revision
+- **Going back does not undo changes to volume data.** The previous revision
   gets the volumes as the failed one left them. Each revision change needs a
   backup, or proof that the old revision can still use the data.
 - **The approved image id must match the pinned manifest.** For every entry of
@@ -576,10 +569,8 @@ of these gates must be met. The code and its offline tests cannot meet them:
 - **One call, one replacement.** Show that `UpdateProject` applies the content
   it was sent whenever it replaces the containers, that it replaces them at
   most once per call, and that a call which seems finished cannot act later,
-  also after an error, a lost connection or a Docker app restart. If this
-  cannot be shown, automatic rollback must be disabled before live use. That
-  a call has finished must not be inferred from polling instead. There is no
-  setting for it: disabling it takes a code change.
+  also after an error, a lost connection or a Docker app restart. That a
+  call has finished must not be inferred from polling instead.
 - **No pull.** Show that UGOS honours `pull_policy: never`.
 - **A tested recovery procedure** for a pending update.
 
