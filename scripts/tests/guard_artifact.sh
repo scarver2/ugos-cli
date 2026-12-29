@@ -75,7 +75,7 @@ refused "no signature" "exactly the four files" verify "$bad"
 bad=$(copy extra); touch "$bad/install.sh"
 refused "an extra file" "exactly the four files" verify "$bad"
 refused "a commit that is not here" "not in this repository" verify "$root/set" "$(printf '0%.0s' {1..40})"
-other=$(git commit-tree -m "another commit" "$commit^{tree}")
+other=$(git -c user.name=test -c user.email=test@example.invalid commit-tree -m "another commit" "$commit^{tree}")
 refused "another commit" "does not describe" verify "$root/set" "$other"
 refused "a shortened commit" "the full commit" verify "$root/set" "${commit:0:12}"
 refused "no signer named" "guard-artifact.sh verify" "$tool" verify "$root/set" "$commit"
