@@ -84,6 +84,11 @@ pub struct Ownership {
     /// touch such a project until an operator has reconciled it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub updating_projects: BTreeMap<CanonicalId, PendingUpdate>,
+    /// Snapshots and reverts begun and not settled: the request, by canonical
+    /// VM id. One may still add a snapshot, so no action may touch such a VM
+    /// until an operator has reconciled it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unsettled_vms: BTreeMap<CanonicalId, CanonicalId>,
     /// What each managed resource was given, written before it was requested.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reservations: BTreeMap<String, Reservation>,
@@ -181,6 +186,7 @@ impl Ownership {
         }
         if resource.kind == crate::id::ResourceKind::Vm {
             let _ = self.vm_allocations.remove(&resource.id);
+            let _ = self.unsettled_vms.remove(&resource.id);
             if let Some(id) = &record.backend_id {
                 let _ = self.retiring_vms.remove(id);
             }

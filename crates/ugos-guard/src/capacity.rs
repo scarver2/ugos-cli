@@ -119,6 +119,8 @@ pub struct Reservation {
     /// The part of it that stays when the resource is removed: a project's
     /// named volumes, which the guard never deletes.
     pub volumes_mib: u64,
+    /// The part of the memory that is a VM's overhead and not its guest's.
+    pub overhead_mib: u64,
     /// Snapshots it has room for, for a VM.
     pub snapshots: u32,
     /// The volume that storage is on.
@@ -133,6 +135,7 @@ impl Reservation {
             memory_mib: 0,
             cpu_millis: 0,
             storage_mib: self.volumes_mib,
+            overhead_mib: 0,
             snapshots: 0,
             ..self
         })
@@ -204,6 +207,7 @@ fn wanted(
                 cpu_millis: u64::from(t.vcpus).saturating_mul(1000),
                 storage_mib: t.disk_gib.saturating_mul(1024).saturating_mul(disks),
                 volumes_mib: 0,
+                overhead_mib: config.vm_overhead_mib,
                 snapshots: vm.max_snapshots_per_vm,
                 volume: t.storage.clone(),
             }));
@@ -225,6 +229,7 @@ fn wanted(
             .storage_mib
             .saturating_add(config.service_storage_mib.saturating_mul(services)),
         volumes_mib: usage.storage_mib,
+        overhead_mib: 0,
         snapshots: 0,
         volume: config.compose_volume.clone(),
     }))
@@ -394,7 +399,7 @@ impl Plan<'_> {
     }
 
     /// Memory running managed VMs already hold, in bytes, and so not to be
-    /// expected again. Never more than each was given. It is read from the
+    /// expected again. Never more than each guest was given. It is read from the
     /// same answer as the host's own memory, so the two belong together.
     ///
     /// Containers get no such credit: their figure may include cache the NAS
@@ -422,7 +427,10 @@ impl Plan<'_> {
                 if found.next().is_some() {
                     return None;
                 }
-                let given = self.ownership.reservations.get(key)?.memory_mib;
+                // The overhead is an allowance nobody measured, so it stays
+                // expected in full.
+                let given = self.ownership.reservations.get(key)?;
+                let given = given.memory_mib.saturating_sub(given.overhead_mib);
                 Some(bytes(&vm.host_memory_used)?.min(given.saturating_mul(MIB)))
             })
             .fold(0, u64::saturating_add)

@@ -485,7 +485,7 @@ mod tests {
         full.insert(managed(ResourceKind::Vm, "a", "worker-1"))
             .unwrap();
         let size = json!({"memory_mib": 2, "cpu_millis": 1, "storage_mib": 1,
-            "volumes_mib": 0, "snapshots": 0, "volume": "volume1"});
+            "volumes_mib": 0, "overhead_mib": 0, "snapshots": 0, "volume": "volume1"});
         let size: Reservation = serde_json::from_value(size).unwrap();
         let _ = full.reservations.insert("vm:a".into(), size);
         let request = |op| Request {

@@ -420,6 +420,10 @@ struct Binding {
     /// every service. False for a project from before the guard did that.
     #[serde(default)]
     never_pulls: bool,
+    /// Whether that file also caps every service's log. A project is never
+    /// taken to be capped on any other evidence.
+    #[serde(default)]
+    logs_capped: bool,
 }
 
 fn template_hash(template: &ProjectTemplate) -> Result<String, Refusal> {
@@ -897,6 +901,7 @@ async fn create<A: ProjectApi + Sync>(
         volumes: names.volumes.values().cloned().collect(),
         origin: None,
         never_pulls: true,
+        logs_capped: true,
     };
     Ok(Done {
         result: json!({

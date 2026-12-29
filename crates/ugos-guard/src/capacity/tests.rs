@@ -526,11 +526,13 @@ fn a_running_vm_is_not_expected_to_take_its_memory_twice() {
     let mut credit = limits();
     credit["credit_running_vms"] = json!(true);
     // The VM was given 2 GiB and `web` needs 1, beside the 8 that must stay.
+    // The 64 MiB of overhead earn no credit.
+    let edge = 9 * GIB + 64 * MIB;
     for (free, vms, fits) in [
-        (9 * GIB, json!([entry("running", 2 * GIB)]), true),
-        (9 * GIB - 1, json!([entry("running", 2 * GIB)]), false),
+        (edge, json!([entry("running", 2 * GIB)]), true),
+        (edge - 1, json!([entry("running", 2 * GIB)]), false),
         // Holding more than it was given frees nothing for others.
-        (9 * GIB - 1, json!([entry("running", 6 * GIB)]), false),
+        (edge - 1, json!([entry("running", 6 * GIB)]), false),
         // Half taken: the other half is still expected.
         (10 * GIB, json!([entry("running", GIB)]), true),
         (10 * GIB - 1, json!([entry("running", GIB)]), false),
@@ -584,6 +586,49 @@ fn something_managed_without_a_reservation_stops_all_growth() {
         &Value::Null,
     ));
     done(&create(&mut ex, "key-b", "two", "web"));
+}
+
+#[test]
+fn an_intent_that_cannot_be_written_sends_nothing_and_loses_no_room() {
+    let dir = std::env::temp_dir().join(format!("guard-intent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let none = Value::Null;
+    let revert = json!({"snapshot": "nas-guest_1"});
+    let big = json!({"template": "big"});
+    for (n, (action, name, params)) in [
+        ("compose.create", "new", &big),
+        ("compose.update", "one", &big),
+        ("compose.start", "one", &none),
+        ("vm.snapshot", "guest", &none),
+        ("vm.revert", "guest", &revert),
+        ("vm.create", "new", &json!({"template": "lab"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut ex = guard(&limits(), 31 * GIB);
+        done(&create(&mut ex, "key-a", "one", "web"));
+        done(&create(&mut ex, "key-a", "guest", "lab"));
+        let before = ex.ownership.clone();
+        let sent = ex.backend.sent.lock().unwrap().len();
+        // An audit log that opens, and then cannot be written.
+        let log = dir.join(format!("{n}")).join("audit.jsonl");
+        ex.audit = AuditLog::open(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        let out = ask(&mut ex, "key-a", action, name, params);
+        refused(&out, RefusalCode::BackendError, "audit log");
+        assert_eq!(ex.backend.sent.lock().unwrap().len(), sent, "{action}");
+        if action == "vm.create" {
+            // This one stays on record, with its room, until reconciled.
+            assert!(ex.ownership.managed.contains_key("vm:new"));
+            let size = &ex.ownership.reservations["vm:new"];
+            assert_eq!(size, &before.reservations["vm:guest"]);
+        } else {
+            assert_eq!(ex.ownership, before, "{action}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

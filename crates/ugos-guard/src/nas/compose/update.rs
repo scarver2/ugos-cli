@@ -332,6 +332,7 @@ fn evidence(
         volumes: before.binding.volumes.clone(),
         origin: Some(origin.clone()),
         never_pulls: true,
+        logs_capped: true,
     })
     .map_err(|_| conflict("cannot record project identity"))
 }

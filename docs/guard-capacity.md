@@ -5,6 +5,9 @@ run the NAS short. So before the guard creates, starts, updates, snapshots or
 reverts anything, it also checks the total. It does this under the same lock as
 the action itself, so two requests can never both take the last room.
 
+**Not for routine live use yet.** Docker does not enforce some of the sizes set
+aside here. See [what it does not cover](#what-it-does-not-cover).
+
 **No limits configured means no growth.** Stopping, reading and removing need
 neither limits nor readings.
 
@@ -50,7 +53,7 @@ grows to all it was given:
 - **Memory:** the lower of what the KVM app and the task manager report as
   available. Memory that running VMs and containers already hold is expected a
   second time, which errs towards refusing. `credit_running_vms` changes that
-  for VMs, up to what each was given.
+  for VMs, up to what each guest was given. The overhead earns no credit.
 - **Storage:** checked on every volume that anything is on, not only the one the
   request is for. The guard does not know how much is already written, so it
   expects all of it. This also errs towards refusing.
@@ -72,6 +75,13 @@ The ownership record keeps what each resource was given, under `reservations`.
 It is written before the NAS is asked for anything.
 
 - **Unresolved requests keep their room** until an operator reconciles them.
+- **A snapshot or revert whose end is not certain closes its VM** until an
+  operator reconciles it, under `unsettled_vms`. It may still add a snapshot, so
+  counting the snapshots there are now would prove nothing. A revert that was to
+  take a snapshot first is certain only once exactly that one is listed.
+- **A VM create whose intent could not be written** was never sent, but it stays
+  on record with its room until it is reconciled. Everything else that fails
+  there is taken back.
 - **An update needs room for both revisions** until the new one is proven. After
   that only the new one counts.
 - **A VM is given its disk once for itself and once for every snapshot it may
@@ -93,7 +103,11 @@ It is written before the NAS is asked for anything.
 - **Sizes that Docker does not enforce.** That is a named volume's size, and what
   a container writes outside its volumes. `service_storage_mib` sets room aside
   but does not stop a container from writing more. Only logs are capped, at
-  three files of 10 MB for each container.
+  three files of 10 MB for each container. A project whose Compose file is not
+  known to have that cap is not started.
+
+**No routine growth on a live NAS until these sizes are enforced** and it was
+verified where volumes, container files and logs really are.
 
 ## Before live use
 
@@ -103,8 +117,11 @@ The offline tests use made-up readings. These need a real NAS:
   two memory sources agree;
 - the memory UGOS reports a VM to hold on the host is really taken from what it
   reports as available. Until then `credit_running_vms` stays off;
-- `vm_overhead_mib` and `service_storage_mib` cover what is really used, and
-  something acceptable limits what a container writes outside its volumes;
+- something enforces the size of named volumes and of what a container writes
+  outside them, and the log cap works;
+- volumes, container files and logs are all on `compose_volume`;
+- `vm_overhead_mib` and `service_storage_mib` cover what is really used;
+- a snapshot or revert has really ended when UGOS answers;
 - `compose_volume` is where named volumes really are;
 - all readings arrive within the guard's time limits;
 - the limits come from a measured baseline.

@@ -219,29 +219,34 @@ fn a_start_needs_a_stopped_project_and_a_restart_is_always_refused() {
 }
 
 #[test]
-fn a_project_whose_compose_file_may_pull_is_never_started() {
-    let mut ex = stopped();
-    let key = reference("p1").to_string();
-    let record = ex.ownership.managed.get_mut(&key).unwrap();
-    let mut binding: Value = serde_json::from_str(record.backend_id.as_ref().unwrap()).unwrap();
-    // As written by a guard from before it turned pulling off.
-    assert_eq!(
-        binding.as_object_mut().unwrap().remove("never_pulls"),
-        Some(json!(true))
-    );
-    record.backend_id = Some(binding.to_string());
-    let (before, calls) = (ex.ownership.clone(), sent(&ex));
-    let out = start(&mut ex, "r");
-    let Outcome::Failed { refusal } = &out else {
-        panic!("expected failure, got {out:?}");
-    };
-    assert_eq!(refusal.code, RefusalCode::Conflict);
-    assert!(refusal.message.contains("allow pulling"), "{refusal}");
-    assert_eq!((ex.ownership.clone(), sent(&ex)), (before, calls));
-    // It can still be removed and made again.
-    let _ = result(send(&mut ex, "key-a", "rm", "p1", simple("compose.remove")));
-    let _ = result(create(&mut ex, "key-a", "new", "p1", 20_001));
-    let _ = result(start(&mut ex, "s"));
+fn a_project_whose_compose_file_may_pull_or_log_without_end_is_never_started() {
+    for (marker, says) in [
+        ("never_pulls", "allow pulling"),
+        ("logs_capped", "not cap its logs"),
+    ] {
+        let mut ex = stopped();
+        let key = reference("p1").to_string();
+        let record = ex.ownership.managed.get_mut(&key).unwrap();
+        let mut binding: Value = serde_json::from_str(record.backend_id.as_ref().unwrap()).unwrap();
+        // As written by a guard from before it did that.
+        assert_eq!(
+            binding.as_object_mut().unwrap().remove(marker),
+            Some(json!(true))
+        );
+        record.backend_id = Some(binding.to_string());
+        let (before, calls) = (ex.ownership.clone(), sent(&ex));
+        let out = start(&mut ex, "r");
+        let Outcome::Failed { refusal } = &out else {
+            panic!("expected failure, got {out:?}");
+        };
+        assert_eq!(refusal.code, RefusalCode::Conflict);
+        assert!(refusal.message.contains(says), "{refusal}");
+        assert_eq!((ex.ownership.clone(), sent(&ex)), (before, calls));
+        // It can still be removed and made again.
+        let _ = result(send(&mut ex, "key-a", "rm", "p1", simple("compose.remove")));
+        let _ = result(create(&mut ex, "key-a", "new", "p1", 20_001));
+        let _ = result(start(&mut ex, "s"));
+    }
 }
 
 #[test]

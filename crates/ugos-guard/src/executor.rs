@@ -140,10 +140,21 @@ pub fn system_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Whether `op` marks a project in the ownership record before it is sent.
-const fn marks_project(op: &crate::action::Action) -> bool {
-    use crate::action::Action::{ComposeCreate, ComposeStart, ComposeUpdate};
-    matches!(op, ComposeCreate(_) | ComposeUpdate(_) | ComposeStart)
+/// Whether the mark `op` leaves in the ownership record is taken back when its
+/// intent cannot be written. A VM create and a retirement keep theirs, for
+/// [`Ownership::pending_vm_creates`] and a repeated retirement to resolve.
+const fn restores_mark(op: &crate::action::Action) -> bool {
+    use crate::action::Action::{ComposeCreate, ComposeStart, ComposeUpdate, VmRevert, VmSnapshot};
+    matches!(
+        op,
+        ComposeCreate(_) | ComposeUpdate(_) | ComposeStart | VmSnapshot | VmRevert(_)
+    )
+}
+
+/// Whether `op` can leave a snapshot behind that nobody was told about.
+const fn marks_vm(op: &crate::action::Action) -> bool {
+    use crate::action::Action::{VmRevert, VmSnapshot};
+    matches!(op, VmSnapshot | VmRevert(_))
 }
 
 impl<B: Backend, G: GrantVerifier> Executor<B, G> {
@@ -173,6 +184,35 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             outcome: Outcome::Refused { refusal },
             receipt,
         }
+    }
+
+    /// Refuse to act on anything an earlier request left unresolved.
+    fn settled(&self, request: &Request) -> Result<(), Refusal> {
+        let conflict = |why: &str| Err(Refusal::new(RefusalCode::Conflict, why));
+        let resource = &request.resource;
+        if resource.kind == crate::id::ResourceKind::Vm
+            && let Some(record) = self.ownership.get(resource)
+        {
+            let Some(id) = &record.backend_id else {
+                return conflict("VM creation is unresolved; reconcile ownership before acting");
+            };
+            if self.ownership.retiring_vms.contains(id)
+                && !matches!(request.op, crate::action::Action::VmRetire)
+            {
+                return conflict(
+                    "VM retirement is unresolved; only retirement reconciliation is permitted",
+                );
+            }
+            if self.ownership.unsettled_vms.contains_key(&resource.id) {
+                return conflict(
+                    "a snapshot or revert of the VM is unresolved; reconcile it before acting",
+                );
+            }
+        }
+        if self.ownership.pending_update(resource).is_some() {
+            return conflict("a project update or start is unresolved; reconcile it before acting");
+        }
+        Ok(())
     }
 
     /// Resolve, parse and authorize, or say why not.
@@ -216,35 +256,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             Ok(a) => a,
             Err(r) => return Err(self.refuse(base, r)),
         };
-        if request.resource.kind == crate::id::ResourceKind::Vm
-            && let Some(record) = self.ownership.get(&request.resource)
-        {
-            let Some(id) = &record.backend_id else {
-                return Err(self.refuse(
-                    base,
-                    Refusal::new(
-                        RefusalCode::Conflict,
-                        "VM creation is unresolved; reconcile ownership before acting",
-                    ),
-                ));
-            };
-            if self.ownership.retiring_vms.contains(id)
-                && !matches!(request.op, crate::action::Action::VmRetire)
-            {
-                return Err(self.refuse(
-                    base,
-                    Refusal::new(
-                        RefusalCode::Conflict,
-                        "VM retirement is unresolved; only retirement reconciliation is permitted",
-                    ),
-                ));
-            }
-        }
-        if self.ownership.pending_update(&request.resource).is_some() {
-            let r = Refusal::new(
-                RefusalCode::Conflict,
-                "a project update or start is unresolved; reconcile it before acting",
-            );
+        if let Err(r) = self.settled(&request) {
             return Err(self.refuse(base, r));
         }
         if allowance == Allowance::NeedsGrant {
@@ -312,9 +324,9 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             ..base.clone()
         };
         if let Err(r) = self.record(intent) {
-            // No project mutation reached the NAS. A failed restoration
+            // Nothing reached the NAS. A failed restoration
             // leaves the pending record in place for operator review.
-            if marks_project(&request.op)
+            if restores_mark(&request.op)
                 && let Some(snapshot) = previous
             {
                 let _ = self.replace_ownership(snapshot);
@@ -443,6 +455,13 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             let _ = next.retiring_vms.insert(id);
             return self.replace_ownership(next).map(Some);
         }
+        if marks_vm(&request.op) {
+            let mut next = self.ownership.clone();
+            let _ = next
+                .unsettled_vms
+                .insert(request.resource.id.clone(), request.request_id.clone());
+            return self.replace_ownership(next).map(Some);
+        }
         // A start keeps the revision, so it is on record as an
         // update to the one the project already has.
         let target = match &request.op {
@@ -538,6 +557,10 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         } else if matches!(request.op, crate::action::Action::ComposeStart) {
             let mut next = self.ownership.clone();
             let _ = next.updating_projects.remove(&request.resource.id);
+            let _ = self.replace_ownership(next)?;
+        } else if marks_vm(&request.op) {
+            let mut next = self.ownership.clone();
+            let _ = next.unsettled_vms.remove(&request.resource.id);
             let _ = self.replace_ownership(next)?;
         } else if removes && managed.is_some() {
             let mut next = self.ownership.clone();

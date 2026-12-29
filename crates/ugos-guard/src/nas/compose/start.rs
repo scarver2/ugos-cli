@@ -49,6 +49,11 @@ async fn prepare<A: ProjectApi + Sync>(
             "the project's Compose file may still allow pulling an image; remove the project and create it again",
         ));
     }
+    if !before.binding.logs_capped {
+        return Err(conflict(
+            "the project's Compose file may not cap its logs; update the project, or remove it and create it again",
+        ));
+    }
     if before.project.status == 1 || before.project.run_container_sum != 0 {
         return Err(conflict(
             "every service of the project must be stopped before a start",

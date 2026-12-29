@@ -38,6 +38,17 @@ enum CreateCase {
     Unreadable,
 }
 
+/// How a `snapshot` or `revert` ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum End {
+    #[default]
+    Known,
+    /// It acts, but the answer is lost.
+    Lost,
+    /// A revert answers before the snapshot it takes first is there.
+    Late,
+}
+
 #[derive(Default)]
 struct State {
     vms: Vec<VmSummary>,
@@ -53,6 +64,7 @@ struct State {
     stop_ignored: bool,
     delete_fails: bool,
     fail_after_delete: bool,
+    snapshots_end: End,
 }
 
 #[derive(Default)]
@@ -211,7 +223,28 @@ impl Hypervisor for FakeNas {
     async fn snapshot(&self, target: &VmSummary) -> Result<String, Refusal> {
         let vm = target.vir_name.as_str();
         self.call(format!("snapshot {vm}"));
-        Ok(self.with(|s| {
+        let display = self.add_snapshot(vm);
+        self.answer(display)
+    }
+    async fn revert(&self, vm: &str, snapshot: &str, first: bool) -> Result<(), Refusal> {
+        self.call(format!("revert {vm} {snapshot} first={first}"));
+        if first && !self.with(|s| s.snapshots_end == End::Late) {
+            let _ = self.add_snapshot(vm);
+        }
+        self.answer(())
+    }
+}
+
+impl FakeNas {
+    fn answer<T>(&self, value: T) -> Result<T, Refusal> {
+        if self.with(|s| s.snapshots_end == End::Lost) {
+            return Err(Refusal::new(RefusalCode::BackendError, "no answer"));
+        }
+        Ok(value)
+    }
+
+    fn add_snapshot(&self, vm: &str) -> String {
+        self.with(|s| {
             s.next += 1;
             let name = format!("{vm}_{}", 1_700_000_000 + s.next);
             let display = format!("2026-08-18 08:40:{:02}", s.next);
@@ -220,11 +253,7 @@ impl Hypervisor for FakeNas {
                     .unwrap();
             s.snapshots.entry(vm.to_owned()).or_default().push(snap);
             display
-        }))
-    }
-    async fn revert(&self, vm: &str, snapshot: &str, first: bool) -> Result<(), Refusal> {
-        self.call(format!("revert {vm} {snapshot} first={first}"));
-        Ok(())
+        })
     }
 }
 
@@ -727,6 +756,78 @@ fn snapshots_are_limited_per_vm() {
         json!({"action": "vm.revert", "params": {"snapshot": snap}}),
     );
     assert_eq!(code(&r), Some(RefusalCode::QuotaExceeded));
+}
+
+#[test]
+fn an_unsettled_snapshot_or_revert_closes_the_vm() {
+    let snapshot = || json!({"action": "vm.snapshot"});
+    for (what, end) in [
+        ("vm.snapshot", End::Lost),
+        ("vm.revert", End::Lost),
+        ("vm.revert", End::Late),
+    ] {
+        let mut ex = executor(FakeNas::standard(), config());
+        let _ = ok(&create(&mut ex, "key-a", "lab-1"));
+        let _ = ok(&create(&mut ex, "key-a", "lab-2"));
+        let snap = ok(&send(&mut ex, "key-a", "lab-1", snapshot()))["snapshot"].clone();
+        let revert = json!({"action": "vm.revert", "params": {"snapshot": snap}});
+        assert!(ex.ownership.unsettled_vms.is_empty());
+        ex.backend.nas.with(|s| s.snapshots_end = end);
+        let op = if what == "vm.revert" {
+            revert.clone()
+        } else {
+            snapshot()
+        };
+        let out = send(&mut ex, "key-a", "lab-1", op);
+        assert!(matches!(out, Outcome::Failed { .. }), "{what}: {out:?}");
+        assert!(ex.ownership.unsettled_vms.contains_key(&id("lab-1")));
+
+        // Nothing more reaches this VM, even once the NAS answers again and
+        // after the record was read back.
+        ex.backend.nas.with(|s| s.snapshots_end = End::Known);
+        let saved = serde_json::to_string(&ex.ownership).unwrap();
+        ex.ownership = serde_json::from_str(&saved).unwrap();
+        let sent = ex.backend.nas.mutations();
+        for op in [
+            snapshot(),
+            revert,
+            json!({"action": "vm.start"}),
+            json!({"action": "vm.stop", "params": {"force": true}}),
+            json!({"action": "vm.retire"}),
+        ] {
+            let out = send(&mut ex, "key-a", "lab-1", op.clone());
+            assert_eq!(code(&out), Some(RefusalCode::Conflict), "{what} {op}");
+        }
+        assert_eq!(ex.backend.nas.mutations(), sent, "{what}");
+        // Another VM is not affected.
+        let _ = ok(&send(&mut ex, "key-a", "lab-2", snapshot()));
+        assert_eq!(ex.ownership.unsettled_vms.len(), 1);
+    }
+}
+
+#[test]
+fn a_snapshot_refused_before_it_is_sent_leaves_no_mark() {
+    let mut cfg = config();
+    cfg.max_snapshots_per_vm = 1;
+    let mut ex = executor(FakeNas::standard(), cfg);
+    let _ = ok(&create(&mut ex, "key-a", "lab-1"));
+    let snap = send(&mut ex, "key-a", "lab-1", json!({"action": "vm.snapshot"}));
+    let snap = ok(&snap)["snapshot"].clone();
+    let before = ex.ownership.clone();
+    for op in [
+        json!({"action": "vm.snapshot"}),
+        json!({"action": "vm.revert", "params": {"snapshot": snap}}),
+    ] {
+        let out = send(&mut ex, "key-a", "lab-1", op);
+        assert_eq!(code(&out), Some(RefusalCode::QuotaExceeded));
+        assert_eq!(ex.ownership, before);
+    }
+    let _ = ok(&send(
+        &mut ex,
+        "key-a",
+        "lab-1",
+        json!({"action": "vm.retire"}),
+    ));
 }
 
 #[test]
