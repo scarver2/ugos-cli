@@ -314,6 +314,14 @@ struct Nas {
 }
 
 impl Backend for Nas {
+    async fn reserve(
+        &self,
+        _: &crate::request::Request,
+        _: &Ownership,
+    ) -> Result<Option<crate::capacity::Reservation>, Refusal> {
+        Ok(None)
+    }
+
     async fn exists(&self, resource: &ResourceRef) -> Result<bool, Refusal> {
         exists_with(&self.api, &self.config, &resource.id).await
     }

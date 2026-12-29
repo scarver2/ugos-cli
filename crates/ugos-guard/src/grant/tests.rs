@@ -596,6 +596,14 @@ struct Fake {
 }
 
 impl Backend for Fake {
+    async fn reserve(
+        &self,
+        _: &Request,
+        _: &Ownership,
+    ) -> Result<Option<crate::capacity::Reservation>, Refusal> {
+        Ok(None)
+    }
+
     async fn exists(&self, _: &ResourceRef) -> Result<bool, Refusal> {
         Ok(false)
     }

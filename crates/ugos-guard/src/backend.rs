@@ -9,6 +9,7 @@ use std::future::Future;
 
 use serde_json::Value;
 
+use crate::capacity::Reservation;
 use crate::id::ResourceRef;
 use crate::ownership::{Managed, Ownership};
 use crate::principal::Principal;
@@ -57,6 +58,17 @@ pub trait Backend {
     /// A create is refused when this is true, so an unmanaged resource with
     /// the wanted id can never be adopted by creating over it.
     fn exists(&self, resource: &ResourceRef) -> impl Future<Output = Result<bool, Refusal>> + Send;
+
+    /// Whether the NAS can carry `request` beside everything in `ownership`,
+    /// and what to record for it before it is sent.
+    ///
+    /// Asked under the same lock as the action itself. A refusal means nothing
+    /// is sent. Returns `None` when the request is given nothing new.
+    fn reserve(
+        &self,
+        request: &Request,
+        ownership: &Ownership,
+    ) -> impl Future<Output = Result<Option<Reservation>, Refusal>> + Send;
 
     /// Perform the action and return its result as JSON.
     fn execute(&self, ctx: Context<'_>) -> impl Future<Output = Result<Done, Refusal>> + Send;

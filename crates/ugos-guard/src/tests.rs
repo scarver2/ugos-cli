@@ -29,6 +29,14 @@ struct Fake {
 }
 
 impl Backend for Fake {
+    async fn reserve(
+        &self,
+        _: &crate::request::Request,
+        _: &Ownership,
+    ) -> Result<Option<crate::capacity::Reservation>, crate::Refusal> {
+        Ok(None)
+    }
+
     async fn exists(&self, resource: &ResourceRef) -> Result<bool, crate::Refusal> {
         Ok(self
             .existing
@@ -475,6 +483,14 @@ fn create_is_on_record_before_the_nas_is_asked() {
         seen: Mutex<Option<bool>>,
     }
     impl Backend for Peek {
+        async fn reserve(
+            &self,
+            _: &crate::request::Request,
+            _: &Ownership,
+        ) -> Result<Option<crate::capacity::Reservation>, crate::Refusal> {
+            Ok(None)
+        }
+
         async fn exists(&self, _: &ResourceRef) -> Result<bool, crate::Refusal> {
             Ok(false)
         }

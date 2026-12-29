@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use ugos_client::{CertFingerprint, Credentials, TlsPolicy};
 
+use crate::capacity::CapacityConfig;
 use crate::id::ResourceRef;
 use crate::nas::compose::ComposeConfig;
 use crate::nas::vm::VmConfig;
@@ -170,6 +171,10 @@ pub struct GuardConfig {
     /// The Compose area.
     #[serde(default)]
     pub compose: ComposeConfig,
+    /// Limits for everything the guard manages together. Left out, nothing can
+    /// be created, started or made larger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<CapacityConfig>,
     /// Owner grants. Left out, every grant is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grants: Option<crate::grant::GrantConfig>,
@@ -217,6 +222,11 @@ impl GuardConfig {
             // or limit fails at load and not at the first grant.
             let _ = crate::grant::Ed25519Grants::new(grants, self.state_dir.join(GRANT_NONCE_FILE))
                 .map_err(|e| ConfigError::Invalid(format!("grants: {}", e.0)))?;
+        }
+        if let Some(capacity) = &self.capacity {
+            capacity
+                .validate()
+                .map_err(|e| ConfigError::Invalid(format!("capacity: {e}")))?;
         }
         if self.nas.host.trim().is_empty() {
             return Err(ConfigError::Invalid("nas.host is empty".into()));

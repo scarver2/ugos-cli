@@ -38,6 +38,7 @@
 pub mod action;
 pub mod audit;
 pub mod backend;
+pub mod capacity;
 pub mod client;
 pub mod config;
 pub mod executor;

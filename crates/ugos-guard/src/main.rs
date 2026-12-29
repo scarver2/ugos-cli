@@ -194,6 +194,7 @@ fn serve_stdio(config: Option<&Path>, identity: Option<&str>) -> ExitCode {
         config.nas.clone(),
         config.vm.clone(),
         config.compose.clone(),
+        config.capacity.clone(),
     );
     let response = runtime.block_on(serve(&config, identity, &input, backend));
     write_json(&response)
@@ -579,6 +580,14 @@ mod tests {
     }
 
     impl Backend for &Fake {
+        async fn reserve(
+            &self,
+            _: &ugos_guard::request::Request,
+            _: &Ownership,
+        ) -> Result<Option<ugos_guard::capacity::Reservation>, Refusal> {
+            Ok(None)
+        }
+
         async fn exists(&self, _: &ResourceRef) -> Result<bool, Refusal> {
             Ok(false)
         }

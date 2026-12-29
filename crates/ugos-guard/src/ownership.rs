@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::capacity::Reservation;
 use crate::id::{CanonicalId, ResourceRef};
 use crate::principal::PrincipalId;
 use crate::refusal::{Refusal, RefusalCode};
@@ -56,6 +57,9 @@ pub struct PendingUpdate {
     /// The revision it moves to. The managed record keeps the one before; a
     /// start names that same one.
     pub template: CanonicalId,
+    /// What the new revision is given, beside what the old one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved: Option<Reservation>,
 }
 
 /// Managed and protected resources.
@@ -77,6 +81,9 @@ pub struct Ownership {
     /// touch such a project until an operator has reconciled it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub updating_projects: BTreeMap<CanonicalId, PendingUpdate>,
+    /// What each managed resource was given, written before it was requested.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reservations: BTreeMap<String, Reservation>,
 }
 
 fn key(resource: &ResourceRef) -> String {
@@ -156,6 +163,7 @@ impl Ownership {
     /// Forget a managed resource after it was removed.
     pub fn remove(&mut self, resource: &ResourceRef) -> Option<Managed> {
         let record = self.managed.remove(&key(resource))?;
+        let _ = self.reservations.remove(&key(resource));
         if resource.kind == crate::id::ResourceKind::Vm {
             let _ = self.vm_allocations.remove(&resource.id);
             if let Some(id) = &record.backend_id {

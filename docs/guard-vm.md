@@ -143,6 +143,9 @@ by creating over it.
   managed guest whose template has since been removed from the
   configuration blocks further creates for its owner until it is retired,
   even when its original allocation is known.
+- **Everyone together:** the total of all owners, and what the NAS has left, are
+  checked before every create, start, snapshot and revert. See
+  [guard-capacity.md](guard-capacity.md).
 - **Host memory:** before creating, UGOS's `CheckResource` is asked whether
   the host can back the guest's memory. Anything but "fits" refuses with
   `quota_exceeded`; UGOS itself would create the guest and only fail to start

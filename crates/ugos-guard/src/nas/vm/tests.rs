@@ -281,6 +281,14 @@ struct Guard {
 }
 
 impl Backend for Guard {
+    async fn reserve(
+        &self,
+        _: &crate::request::Request,
+        _: &Ownership,
+    ) -> Result<Option<crate::capacity::Reservation>, Refusal> {
+        Ok(None)
+    }
+
     async fn exists(&self, resource: &ResourceRef) -> Result<bool, Refusal> {
         super::ops::exists(&self.nas, &self.config, &resource.id).await
     }

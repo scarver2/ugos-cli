@@ -579,8 +579,9 @@ of these gates must be met. The code and its offline tests cannot meet them:
 - **The approved image id must match the pinned manifest.** For every entry of
   `image_ids`, show that the id is the `config.digest` of the manifest the
   digest names, for the NAS's platform.
-- **Total capacity.** Quotas are per owner. Show that the NAS can carry the sum
-  of all owners' quotas beside its other work.
+- **Total capacity.** Quotas are per owner. The guard adds up all owners and
+  reads the NAS before anything grows; see [guard-capacity.md](guard-capacity.md)
+  for how, and for what must be shown live.
 - **No other writers** in the managed namespace: no person, app or automation
   changes the guard's projects, containers or images while it is in use.
 - **One call, one replacement.** Show that `UpdateProject` applies the content

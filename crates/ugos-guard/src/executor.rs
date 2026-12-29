@@ -293,7 +293,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
 
         // Reserve before dispatch. Only the backend's quota calculation
         // sees the previous snapshot, so cancellation cannot lose custody.
-        let previous = match self.prepare_ownership(&request, &principal.id) {
+        let previous = match self.prepare_ownership(&request, &principal.id).await {
             Ok(view) => view,
             Err(r) => return self.refuse(base, r),
         };
@@ -415,15 +415,22 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         }
     }
 
-    fn prepare_ownership(
+    /// Check that the NAS can carry the request and write down what it is
+    /// about to change. Before the intent, so a refusal here leaves nothing to
+    /// reconcile. Returns the record as it was, if it changed.
+    async fn prepare_ownership(
         &mut self,
         request: &Request,
         owner: &crate::principal::PrincipalId,
     ) -> Result<Option<Ownership>, Refusal> {
+        let reserved = self.backend.reserve(request, &self.ownership).await?;
         if request.op.class() == ActionClass::Create {
-            let mut reserved = self.ownership.clone();
-            reserved.insert(self.new_record(request, owner.clone(), None))?;
-            return self.replace_ownership(reserved).map(Some);
+            let mut next = self.ownership.clone();
+            next.insert(self.new_record(request, owner.clone(), None))?;
+            if let Some(size) = reserved {
+                let _ = next.reservations.insert(request.resource.to_string(), size);
+            }
+            return self.replace_ownership(next).map(Some);
         }
         if matches!(request.op, crate::action::Action::VmRetire)
             && let Some(id) = self
@@ -452,6 +459,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
                 PendingUpdate {
                     request: request.request_id.clone(),
                     template,
+                    reserved,
                 },
             );
             return self.replace_ownership(next).map(Some);
@@ -467,7 +475,13 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         binding: Option<String>,
     ) -> Result<(), Refusal> {
         let mut next = self.ownership.clone();
-        let _ = next.updating_projects.remove(&request.resource.id);
+        if let Some(size) = next
+            .updating_projects
+            .remove(&request.resource.id)
+            .and_then(|pending| pending.reserved)
+        {
+            let _ = next.reservations.insert(request.resource.to_string(), size);
+        }
         if let Some(record) = next.managed.get_mut(&request.resource.to_string()) {
             record.backend_id = binding;
             record.template = Some(template.clone());
@@ -501,8 +515,13 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         );
         if class == ActionClass::Create {
             let mut next = self.ownership.clone();
+            let key = request.resource.to_string();
+            let reserved = next.reservations.remove(&key);
             let _ = next.remove(&request.resource);
             next.insert(self.new_record(request, owner, done.backend_id.clone()))?;
+            if let Some(size) = reserved {
+                let _ = next.reservations.insert(key, size);
+            }
             if matches!(request.op, crate::action::Action::VmCreate(_))
                 && let Ok(size) =
                     serde_json::from_value::<crate::ownership::VmAllocation>(done.result.clone())

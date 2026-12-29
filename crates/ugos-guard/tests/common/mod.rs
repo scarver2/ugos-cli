@@ -44,6 +44,14 @@ impl Fake {
 }
 
 impl Backend for Fake {
+    async fn reserve(
+        &self,
+        _: &Request,
+        _: &Ownership,
+    ) -> Result<Option<ugos_guard::capacity::Reservation>, Refusal> {
+        Ok(None)
+    }
+
     async fn exists(&self, resource: &ResourceRef) -> Result<bool, Refusal> {
         if self.fail_exists {
             return Err(Refusal::new(RefusalCode::BackendError, "nas unreachable"));

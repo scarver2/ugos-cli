@@ -8,6 +8,7 @@ boundaries and the threats it answers. The rest lives on its own pages:
 | [guard-schema.md](guard-schema.md) | The versioned request, response and refusal schema; the guard binary; the CLI and MCP front ends |
 | [guard-vm.md](guard-vm.md) | Disposable VMs from approved templates |
 | [guard-compose.md](guard-compose.md) | Disposable Compose projects from approved templates |
+| [guard-capacity.md](guard-capacity.md) | What everyone together may use, and what must stay free |
 | [guard-grants.md](guard-grants.md) | Short-lived owner grants and the owner's mint tool |
 | [guard-ui.md](guard-ui.md) | An optional future dashboard, which is never a boundary |
 | [diagnostics.md](diagnostics.md) | The read-only `doctor` report behind `diagnostics.run` |
