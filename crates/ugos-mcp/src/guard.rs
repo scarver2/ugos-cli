@@ -456,7 +456,7 @@ impl UgosGuardMcp {
     }
 
     #[tool(
-        description = "Move a running guard-managed Compose project you own to another approved template revision. Its containers are replaced; its volumes and host ports stay. A revision that does not stay running is rolled back only if that can be verified; otherwise the update stays pending for an operator."
+        description = "Move a running guard-managed Compose project you own to another approved template revision. Its containers are replaced; its volumes and host ports stay. If the new revision is not proven to be running, nothing more is sent and the update stays pending for an operator; the guard never rolls back by itself."
     )]
     async fn ugos_guard_compose_update(
         &self,

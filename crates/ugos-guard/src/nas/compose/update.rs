@@ -9,12 +9,14 @@
 //! - **running**: every container is new, reports the approved image id and
 //!   keeps running. The new identity goes on record.
 //! - **not running**: the same proof, except that the containers do not run.
-//!   The update certainly happened and certainly failed, so the previous
-//!   revision is sent once, and must pass the same checks. It is not sent
-//!   when its images are gone, or when the image ids could not tell it from
-//!   the failed revision ([`told_apart`]); the update then stays pending.
-//! - **anything else** is ambiguous. Nothing more is sent, and the update
-//!   stays pending in the ownership record for an operator.
+//!   The new revision failed.
+//! - **anything else** is ambiguous.
+//!
+//! Unless the project runs, nothing more is sent and the update stays pending
+//! in the ownership record for an operator. In particular the guard never
+//! sends the previous revision by itself: nothing UGOS reports shows that the
+//! first call can no longer act, and with two calls out the guard could not
+//! tell which one it is looking at.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -54,7 +56,6 @@ struct Plan<'a> {
     current: Current<'a>,
     from: &'a CanonicalId,
     origin: CanonicalId,
-    old: Revision<'a>,
     new: Revision<'a>,
 }
 
@@ -136,36 +137,22 @@ async fn verify_images<A: ProjectApi + Sync>(
     Ok(())
 }
 
-/// Check that every image of `revision` is on the NAS already. A pull would
+/// Check that every one of these approved images is on the NAS already. A pull would
 /// outlast the client's request timeout and leave the update uncertain.
 async fn require_local<A: ProjectApi + Sync>(
     api: &A,
-    revision: &Revision<'_>,
+    approved: &BTreeMap<String, String>,
 ) -> Result<(), Refusal> {
     let local = api
         .local_images()
         .await
         .map_err(|e| super::backend("list images", &e))?;
-    match revision.images.iter().find(|(_, id)| !local.contains(*id)) {
+    match approved.iter().find(|(_, id)| !local.contains(*id)) {
         None => Ok(()),
         Some((name, _)) => Err(conflict(format!(
             "the approved image for container {name:?} is not on the NAS; an operator must load it first"
         ))),
     }
-}
-
-/// Whether the image ids alone show which of two revisions of `project` runs:
-/// every service that differs must differ in its image id too.
-///
-/// Once a rollback is sent, two calls are out. If UGOS acted on the first one
-/// again, its new containers would look just like those of the rollback, so
-/// no rollback is sent unless this holds.
-fn told_apart(project: &str, a: &Revision<'_>, b: &Revision<'_>) -> bool {
-    a.template.services.iter().all(|(service, spec)| {
-        let container = format!("{project}-{service}-1");
-        b.template.services.get(service) == Some(spec)
-            || a.images.get(&container) != b.images.get(&container)
-    })
 }
 
 const fn is_running(project: &ComposeProject) -> bool {
@@ -222,41 +209,36 @@ async fn prepare<'a, A: ProjectApi + Sync>(
         .origin
         .clone()
         .unwrap_or_else(|| from.clone());
-    let revision = |id: &CanonicalId, template: &'a ProjectTemplate| {
-        let mut names = names(
-            &current.name,
-            owner,
-            id,
-            template,
-            &managed.created_by_request,
-        );
-        names.origin = origin.to_string();
-        Ok::<_, Refusal>(Revision {
-            template,
-            content: render::render(template, &names, &ports, true),
-            images: approved_images(config, &current.name, template)?,
-        })
+    let old = approved_images(config, &current.name, current.template)?;
+    let mut names = names(
+        &current.name,
+        owner,
+        &params.template,
+        target,
+        &managed.created_by_request,
+    );
+    names.origin = origin.to_string();
+    let new = Revision {
+        template: target,
+        content: render::render(target, &names, &ports, true),
+        images: approved_images(config, &current.name, target)?,
     };
-    let old = revision(from, current.template)?;
-    let new = revision(&params.template, target)?;
 
-    // `UpdateProject` always starts the project, and only a revision that is
-    // seen running and verified now is a state worth rolling back to. This
+    // `UpdateProject` always starts the project, so it must be running. This
     // also shows, before anything changes, that UGOS reports image ids.
     if !is_running(&current.project) {
         return Err(conflict(
             "every service of the project must be running before an update",
         ));
     }
-    verify_images(api, &current.project, &old.images).await?;
-    // The old images too: without them there is no way back.
-    require_local(api, &new).await?;
+    verify_images(api, &current.project, &old).await?;
+    // The old images too: without them an operator has no way back.
+    require_local(api, &new.images).await?;
     require_local(api, &old).await?;
     Ok(Plan {
         current,
         from,
         origin,
-        old,
         new,
     })
 }
@@ -347,7 +329,6 @@ pub(super) async fn update<A: ProjectApi + Sync>(
         current: before,
         from,
         origin,
-        old,
         new,
     } = prepare(api, config, ctx, managed, params)
         .await
@@ -356,54 +337,32 @@ pub(super) async fn update<A: ProjectApi + Sync>(
             r
         })?;
     let name = &before.name;
-    let mut seen: BTreeSet<String> = before.binding.containers.values().cloned().collect();
+    let seen: BTreeSet<String> = before.binding.containers.values().cloned().collect();
 
     api.update(name, &new.content)
         .await
         .map_err(|_| uncertain("the update"))?;
-    let failed = match settle(api, &before, &new, &seen).await {
-        Settled::Running(project) => {
-            return Ok(Done {
-                result: json!({
-                    "project": name,
-                    "done": "updated",
-                    "template": params.template,
-                    "previous_template": from,
-                    "ports": before.binding.ports,
-                    "volumes": before.binding.volumes,
-                    "running": project.run_container_sum,
-                    "image_ids": new.images,
-                }),
-                backend_id: Some(evidence(&before, &origin, new.template, &project)?),
-            });
-        }
-        Settled::Stopped(project) => project,
-        Settled::Unknown => return Err(uncertain("the update")),
-    };
-
-    if !told_apart(name, &old, &new) {
-        return Err(Refusal::new(
+    match settle(api, &before, &new, &seen).await {
+        Settled::Running(project) => Ok(Done {
+            result: json!({
+                "project": name,
+                "done": "updated",
+                "template": params.template,
+                "previous_template": from,
+                "ports": before.binding.ports,
+                "volumes": before.binding.volumes,
+                "running": project.run_container_sum,
+                "image_ids": new.images,
+            }),
+            backend_id: Some(evidence(&before, &origin, new.template, &project)?),
+        }),
+        Settled::Stopped(project) => Err(Refusal::new(
             RefusalCode::BackendError,
-            "the new revision did not stay running and no rollback was sent, because image ids cannot tell the two revisions apart; reconcile before acting on the project",
-        ));
+            format!(
+                "only {} of {} services of the new revision stayed running; nothing more was sent, reconcile before acting on the project",
+                project.run_container_sum, project.container_sum
+            ),
+        )),
+        Settled::Unknown => Err(uncertain("the update")),
     }
-    seen.extend(container_ids(&failed).into_values());
-    require_local(api, &old).await.map_err(|_| {
-        Refusal::new(
-            RefusalCode::BackendError,
-            "the new revision did not stay running and no rollback was sent, because the previous images are not confirmed on the NAS; reconcile before acting on the project",
-        )
-    })?;
-    api.update(name, &old.content)
-        .await
-        .map_err(|_| uncertain("the rollback of a failed update"))?;
-    let Settled::Running(project) = settle(api, &before, &old, &seen).await else {
-        return Err(uncertain("the rollback of a failed update"));
-    };
-    let mut refusal = Refusal::new(
-        RefusalCode::BackendError,
-        format!("the new revision did not stay running; the project is back on {from}"),
-    );
-    refusal.rolled_back = Some(evidence(&before, &origin, old.template, &project)?);
-    Err(refusal)
 }
