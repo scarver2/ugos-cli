@@ -181,7 +181,8 @@ async fn default_and_blank_servers_do_not_even_fetch_the_list() {
 }
 
 #[tokio::test]
-async fn server_mutations_check_membership_and_return_the_fresh_list() {
+async fn server_mutations_check_membership_and_request_readback() {
+    // The static route returns the same body on each GET. The trace checks that each mutation requests readback.
     let (server, c) = fixture(vec![ok(SERVERS, json!({"result":["old.test"]}))]).await;
     refused(clock::add_server(&c, "old.test").await, "already");
     refused(clock::remove_server(&c, "new.test").await, "not in");
