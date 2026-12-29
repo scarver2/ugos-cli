@@ -80,7 +80,7 @@ requester's machine.
 | `compose.update` | `compose_project` | `{"template": <id>}` | operate |
 | `compose.start` | `compose_project` | none | operate |
 | `compose.stop` | `compose_project` | none | operate |
-| `compose.restart` | `compose_project` | none | operate |
+| `compose.restart` | `compose_project` | none | operate; always refused, see [guard-compose.md](guard-compose.md#images) |
 | `compose.status` | `compose_project` | none | read |
 | `compose.logs` | `compose_project` | `{"service": <id>, "lines": <1 to 1000, default 200>}` | read |
 | `compose.remove` | `compose_project` | none | destroy |

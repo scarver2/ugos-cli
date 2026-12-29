@@ -1,67 +1,110 @@
-//! `compose.start` and `compose.restart`: run the approved images or nothing.
+//! `compose.start`: run the approved images, provably, or nothing.
 //!
-//! Before the call, every container of the project must report the image id
-//! the operator approved, and those images must be on the NAS, so that there
-//! is nothing to pull. After it, the guard looks until it has seen the very
-//! same containers with the very same images settle. Whether they then run is
-//! part of the answer, not of the proof: a job may finish and exit.
+//! Before the call, every container of the project must be stopped and report
+//! the image id the operator approved, and those images must be on the NAS.
+//! The guard must also have written the project's Compose file itself with
+//! pulling turned off. After the call, the guard must see all of the very same
+//! containers, with the very same images, running at once.
 //!
-//! Anything else is ambiguous: an error or no answer, a replaced container, a
-//! missing or wrong image id. The project then stays pending in the ownership
-//! record, like after an ambiguous update.
+//! That change from stopped to running is the evidence that UGOS acted. A look
+//! that finds the project as it was before the call shows nothing, so it never
+//! counts. Without the change, or after an error or no answer, the project
+//! stays pending in the ownership record, like after an ambiguous update.
+//!
+//! A restart has no such evidence: the project runs before and after, and UGOS
+//! reports no start times. `compose.restart` is therefore refused; a stop and
+//! a start do the same and can be proven.
 
 use serde_json::json;
+use ugos_client::types::docker::ComposeProject;
 
-use super::update::{Settled, approved_images, require_local, settle_when, uncertain};
-use super::{ComposeConfig, Current, ProjectApi, conflict, update};
+use super::update::{
+    SETTLE_READS, approved_images, is_running, look, require_local, uncertain, verify_images,
+};
+use super::{ComposeConfig, Current, ProjectApi, conflict, container_ids, forbid};
 use crate::backend::Done;
 use crate::refusal::Refusal;
 
-/// Which of the two calls to make.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Run {
-    Start,
-    Restart,
+/// Looks in a row at all containers running that prove a start.
+const RUNNING_READS: u32 = 2;
+/// Looks in a row, once all containers ran, that prove some finished.
+const FINISHED_READS: u32 = 5;
+
+/// The refusal of every restart. Nothing is sent.
+pub(super) fn no_restart() -> Refusal {
+    forbid(
+        "a restart cannot be told apart from a project that just kept running; stop the project, then start it",
+    )
 }
 
-/// Start or restart the project `before` describes.
-pub(super) async fn run<A: ProjectApi + Sync>(
+/// Everything that can refuse the start before UGOS is asked for it. Returns
+/// the image id each container must report, by container name.
+async fn prepare<A: ProjectApi + Sync>(
     api: &A,
     config: &ComposeConfig,
     before: &Current<'_>,
-    how: Run,
+) -> Result<std::collections::BTreeMap<String, String>, Refusal> {
+    if !before.binding.never_pulls {
+        return Err(conflict(
+            "the project's Compose file may still allow pulling an image; remove the project and create it again",
+        ));
+    }
+    if before.project.status == 1 || before.project.run_container_sum != 0 {
+        return Err(conflict(
+            "every service of the project must be stopped before a start",
+        ));
+    }
+    let images = approved_images(config, &before.name, before.template)?;
+    verify_images(api, &before.project, &images).await?;
+    require_local(api, &images).await?;
+    Ok(images)
+}
+
+/// Start the project `before` describes.
+pub(super) async fn start<A: ProjectApi + Sync>(
+    api: &A,
+    config: &ComposeConfig,
+    before: &Current<'_>,
 ) -> Result<Done, Refusal> {
-    let not_sent = |mut r: Refusal| {
+    let images = prepare(api, config, before).await.map_err(|mut r| {
         r.create_not_sent = true;
         r
-    };
+    })?;
     let name = &before.name;
-    let images = approved_images(config, name, before.template).map_err(not_sent)?;
-    update::verify_images(api, &before.project, &images)
-        .await
-        .map_err(not_sent)?;
-    require_local(api, &images).await.map_err(not_sent)?;
-
-    let (sent, what, done) = match how {
-        Run::Start => (api.start(name).await, "the start", "started"),
-        Run::Restart => (api.restart(name).await, "the restart", "restarted"),
+    let done = |project: &ComposeProject| {
+        Done::result(json!({
+            "project": name,
+            "done": "started",
+            "running": project.run_container_sum,
+            "containers": project.container_sum,
+            "image_ids": images,
+        }))
     };
-    sent.map_err(|_| uncertain(what))?;
-    let same = |project: &_| {
-        if super::container_ids(project) == before.binding.containers {
+    let same = |project: &ComposeProject| {
+        if container_ids(project) == before.binding.containers {
             Ok(())
         } else {
             Err(conflict("the containers were replaced"))
         }
     };
-    match settle_when(api, before, before.template, &images, same).await {
-        Settled::Running(project) | Settled::Stopped(project) => Ok(Done::result(json!({
-            "project": name,
-            "done": done,
-            "running": project.run_container_sum,
-            "containers": project.container_sum,
-            "image_ids": images,
-        }))),
-        Settled::Unknown => Err(uncertain(what)),
+
+    api.start(name).await.map_err(|_| uncertain("the start"))?;
+    let (mut running, mut finished, mut ran) = (0, 0, false);
+    for _ in 0..SETTLE_READS {
+        api.pause().await;
+        let Ok(project) = look(api, before, before.template, &images, same).await else {
+            (running, finished, ran) = (0, 0, false);
+            continue;
+        };
+        if is_running(&project) {
+            (running, finished, ran) = (running + 1, 0, true);
+        } else {
+            running = 0;
+            finished += u32::from(ran);
+        }
+        if running >= RUNNING_READS || finished >= FINISHED_READS {
+            return Ok(done(&project));
+        }
     }
+    Err(uncertain("the start"))
 }

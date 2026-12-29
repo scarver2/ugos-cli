@@ -59,7 +59,7 @@ struct Plan<'a> {
     new: Revision<'a>,
 }
 
-pub(super) enum Settled {
+enum Settled {
     Running(ComposeProject),
     Stopped(ComposeProject),
     Unknown,
@@ -155,7 +155,7 @@ pub(super) async fn require_local<A: ProjectApi + Sync>(
     }
 }
 
-const fn is_running(project: &ComposeProject) -> bool {
+pub(super) const fn is_running(project: &ComposeProject) -> bool {
     project.status == 1 && project.run_container_sum == project.container_sum
 }
 
@@ -243,6 +243,34 @@ async fn prepare<'a, A: ProjectApi + Sync>(
     })
 }
 
+/// One look at the project from `before`. Only a project running nothing but
+/// the images in `approved`, whose containers pass `check`, is returned.
+pub(super) async fn look<A: ProjectApi + Sync>(
+    api: &A,
+    before: &Current<'_>,
+    template: &ProjectTemplate,
+    approved: &BTreeMap<String, String>,
+    check: impl Fn(&ComposeProject) -> Result<(), Refusal> + Send,
+) -> Result<ComposeProject, Refusal> {
+    let project = find(api, &before.name)
+        .await?
+        .ok_or_else(|| conflict("the project is not listed"))?;
+    verify_identity(
+        &project,
+        &Expected {
+            name: &before.name,
+            path: &before.path,
+            template: Some(template),
+        },
+    )?;
+    if project.create_time != before.binding.created {
+        return Err(conflict("the project was replaced"));
+    }
+    check(&project)?;
+    verify_images(api, &project, approved).await?;
+    Ok(project)
+}
+
 /// Look at the project until its state is proven or the looks run out.
 ///
 /// `seen` holds the ids of containers from before the dispatch. One that is
@@ -260,41 +288,12 @@ async fn settle<A: ProjectApi + Sync>(
             Ok(())
         }
     };
-    settle_when(api, before, revision.template, &revision.images, replaced).await
-}
-
-/// Look at the project until its state is proven or the looks run out. Only a
-/// look at the project from `before`, running nothing but the images in
-/// `approved`, whose containers pass `check`, counts.
-pub(super) async fn settle_when<A: ProjectApi + Sync>(
-    api: &A,
-    before: &Current<'_>,
-    template: &ProjectTemplate,
-    approved: &BTreeMap<String, String>,
-    check: impl Fn(&ComposeProject) -> Result<(), Refusal> + Sync,
-) -> Settled {
-    let expected = Expected {
-        name: &before.name,
-        path: &before.path,
-        template: Some(template),
-    };
-    let look = async || -> Result<ComposeProject, Refusal> {
-        let project = find(api, &before.name)
-            .await?
-            .ok_or_else(|| conflict("the project is not listed"))?;
-        verify_identity(&project, &expected)?;
-        if project.create_time != before.binding.created {
-            return Err(conflict("the project was replaced"));
-        }
-        check(&project)?;
-        verify_images(api, &project, approved).await?;
-        Ok(project)
-    };
     let mut last = None;
     let mut steady = 0;
     for _ in 0..SETTLE_READS {
         api.pause().await;
-        let Ok(project) = look().await else {
+        let Ok(project) = look(api, before, revision.template, &revision.images, replaced).await
+        else {
             last = None;
             continue;
         };
@@ -332,6 +331,7 @@ fn evidence(
         ports: before.binding.ports.clone(),
         volumes: before.binding.volumes.clone(),
         origin: Some(origin.clone()),
+        never_pulls: true,
     })
     .map_err(|_| conflict("cannot record project identity"))
 }

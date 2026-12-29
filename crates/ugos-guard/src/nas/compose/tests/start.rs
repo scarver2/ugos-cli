@@ -1,4 +1,4 @@
-//! Create, start and restart run the approved images or leave a pending mark.
+//! Create and start run the approved images or leave a pending mark.
 
 use super::update::{image_id, persist, reference, revisions, running_with};
 use super::*;
@@ -26,15 +26,42 @@ impl FakeNas {
     }
 }
 
-const RUNS: [&str; 2] = ["compose.start", "compose.restart"];
-
-fn made(ex: &Executor<Nas>) -> usize {
+fn sent(ex: &Executor<Nas>) -> usize {
     ex.backend.api.mutations().len()
 }
 
-/// Every action on `p1` is refused without asking the NAS.
-fn assert_blocked(ex: &mut Executor<Nas>) {
-    let calls = ex.backend.api.calls.lock().unwrap().len();
+fn start(ex: &mut Executor<Nas>, rid: &str) -> Outcome {
+    send(ex, "key-a", rid, "p1", simple("compose.start"))
+}
+
+/// Worker A's `p1`, created and never started.
+fn stopped() -> Executor<Nas> {
+    let mut ex = running_with(revisions());
+    let _ = result(send(&mut ex, "key-a", "down", "p1", simple("compose.stop")));
+    ex
+}
+
+fn set(nas: &FakeNas, name: &str, status: i64, running: i64) {
+    nas.change(name, |p| {
+        p.status = status;
+        p.run_container_sum = running;
+    });
+}
+
+/// Put `p1` as it is after the start back to stopped, to run again at `look`.
+fn lands_at(nas: &FakeNas, name: &str, look: u32) {
+    let started = nas.projects.lock().unwrap()[name].clone();
+    set(nas, name, 0, 0);
+    *nas.later.lock().unwrap() = Some((look, started));
+}
+
+/// The start `r` was sent once, is on record, and blocks everything else.
+fn assert_pending(ex: &mut Executor<Nas>, calls: usize, what: &str) {
+    assert_eq!(sent(ex), calls + 1, "{what}");
+    let pending = ex.ownership.pending_update(&reference("p1")).unwrap();
+    assert_eq!(pending.request, id("r"), "{what}");
+    assert_eq!(pending.template, id("web-cache"), "{what}");
+    let asked = ex.backend.api.calls.lock().unwrap().len();
     for action in [
         "compose.status",
         "compose.start",
@@ -42,21 +69,30 @@ fn assert_blocked(ex: &mut Executor<Nas>) {
         "compose.restart",
         "compose.remove",
     ] {
-        let out = send(ex, "key-a", &format!("b-{action}"), "p1", simple(action));
-        assert_eq!(code(&out), Some(RefusalCode::Conflict), "{action}");
+        let rid = format!("b-{}", ex.audit.receipts().len());
+        let out = send(ex, "key-a", &rid, "p1", simple(action));
+        assert_eq!(code(&out), Some(RefusalCode::Conflict), "{what}: {action}");
     }
-    assert_eq!(ex.backend.api.calls.lock().unwrap().len(), calls);
+    assert_eq!(ex.backend.api.calls.lock().unwrap().len(), asked);
     let batch = json!({"action": "compose.create", "params": {"template": "batch"}});
-    let out = send(ex, "key-a", "b-more", "p9", batch);
-    assert_eq!(code(&out), Some(RefusalCode::QuotaExceeded));
+    let rid = format!("b-{}", ex.audit.receipts().len());
+    let out = send(ex, "key-a", &rid, "p9", batch);
+    assert_eq!(code(&out), Some(RefusalCode::QuotaExceeded), "{what}");
 }
 
 #[test]
-fn a_proven_start_and_restart_report_the_image_ids_and_leave_nothing_pending() {
-    for action in RUNS {
-        let mut ex = running_with(revisions());
+fn a_start_seen_going_from_stopped_to_running_is_proven() {
+    // At once, or as late as leaves two looks at it.
+    for late in [None, Some(3), Some(9)] {
+        let mut ex = stopped();
         let before = ex.ownership.clone();
-        let out = result(send(&mut ex, "key-a", "r", "p1", simple(action)));
+        if let Some(look) = late {
+            *ex.backend.api.after.lock().unwrap() = Some(Box::new(move |nas, name| {
+                lands_at(nas, name, look);
+                Ok(())
+            }));
+        }
+        let out = result(start(&mut ex, "r"));
         assert_eq!(out["running"], 2);
         assert_eq!(out["image_ids"]["guard-p1-web-1"], image_id(NGINX));
         assert_eq!(out["image_ids"]["guard-p1-cache-1"], image_id(REDIS));
@@ -65,21 +101,115 @@ fn a_proven_start_and_restart_report_the_image_ids_and_leave_nothing_pending() {
 }
 
 #[test]
-fn a_job_that_finishes_is_a_proven_start() {
-    let mut ex = running_with(revisions());
+fn a_job_seen_running_and_then_finished_is_proven_and_one_never_seen_is_not() {
+    let mut ex = stopped();
     *ex.backend.api.after.lock().unwrap() = Some(Box::new(|nas, name| {
-        nas.change(name, |p| {
-            p.status = 2;
-            p.run_container_sum = 1;
-        });
+        let mut finished = nas.projects.lock().unwrap()[name].clone();
+        (finished.status, finished.run_container_sum) = (2, 1);
+        *nas.later.lock().unwrap() = Some((2, finished));
         Ok(())
     }));
-    let out = result(send(&mut ex, "key-a", "r", "p1", simple("compose.start")));
+    let out = result(start(&mut ex, "r"));
     assert_eq!(
         (&out["running"], &out["containers"]),
         (&json!(1), &json!(2))
     );
     assert!(ex.ownership.updating_projects.is_empty());
+
+    // Only one of the two was ever seen running.
+    let mut ex = stopped();
+    let calls = sent(&ex);
+    *ex.backend.api.after.lock().unwrap() = Some(Box::new(|nas, name| {
+        set(nas, name, 2, 1);
+        Ok(())
+    }));
+    let out = start(&mut ex, "r");
+    assert_eq!(code(&out), Some(RefusalCode::BackendError));
+    assert_pending(&mut ex, calls, "half started");
+}
+
+#[test]
+fn a_start_that_changes_nothing_or_lands_too_late_stays_pending() {
+    // UGOS accepts the call and does nothing, or acts after the last look
+    // that could prove it.
+    for late in [None, Some(10), Some(11)] {
+        let mut ex = stopped();
+        let calls = sent(&ex);
+        *ex.backend.api.after.lock().unwrap() = Some(Box::new(move |nas, name| {
+            match late {
+                Some(look) => lands_at(nas, name, look),
+                None => set(nas, name, 0, 0),
+            }
+            Ok(())
+        }));
+        let out = start(&mut ex, "r");
+        assert_eq!(code(&out), Some(RefusalCode::BackendError), "{late:?}");
+        assert_pending(&mut ex, calls, &format!("{late:?}"));
+        ex.backend.api.tick();
+        assert!(ex.backend.api.later.lock().unwrap().is_none());
+        assert_pending(&mut ex, calls, &format!("{late:?}, landed"));
+    }
+}
+
+#[test]
+fn a_start_needs_a_stopped_project_and_a_restart_is_always_refused() {
+    for running in [2, 1] {
+        let mut ex = running_with(revisions());
+        set(
+            &ex.backend.api,
+            "guard-p1",
+            2 - i64::from(running == 2),
+            running,
+        );
+        let (before, calls) = (ex.ownership.clone(), sent(&ex));
+        let out = start(&mut ex, "r");
+        assert_eq!(code(&out), Some(RefusalCode::Conflict));
+        let out = send(&mut ex, "key-a", "again", "p1", simple("compose.restart"));
+        let Outcome::Failed { refusal } = &out else {
+            panic!("expected failure, got {out:?}");
+        };
+        assert_eq!(refusal.code, RefusalCode::ForbiddenParameter);
+        assert!(refusal.message.contains("stop the project"), "{refusal}");
+        assert_eq!((ex.ownership.clone(), sent(&ex)), (before, calls));
+        // The way the message names works.
+        let _ = result(send(&mut ex, "key-a", "x", "p1", simple("compose.stop")));
+        let _ = result(start(&mut ex, "y"));
+    }
+}
+
+#[test]
+fn a_project_whose_compose_file_may_pull_is_never_started() {
+    let mut ex = stopped();
+    let key = reference("p1").to_string();
+    let record = ex.ownership.managed.get_mut(&key).unwrap();
+    let mut binding: Value = serde_json::from_str(record.backend_id.as_ref().unwrap()).unwrap();
+    // As written by a guard from before it turned pulling off.
+    assert_eq!(
+        binding.as_object_mut().unwrap().remove("never_pulls"),
+        Some(json!(true))
+    );
+    record.backend_id = Some(binding.to_string());
+    let (before, calls) = (ex.ownership.clone(), sent(&ex));
+    let out = start(&mut ex, "r");
+    let Outcome::Failed { refusal } = &out else {
+        panic!("expected failure, got {out:?}");
+    };
+    assert_eq!(refusal.code, RefusalCode::Conflict);
+    assert!(refusal.message.contains("allow pulling"), "{refusal}");
+    assert_eq!((ex.ownership.clone(), sent(&ex)), (before, calls));
+    // It can still be removed and made again.
+    let _ = result(send(&mut ex, "key-a", "rm", "p1", simple("compose.remove")));
+    let _ = result(create(&mut ex, "key-a", "new", "p1", 20_001));
+    let _ = result(start(&mut ex, "s"));
+}
+
+#[test]
+fn an_updated_project_can_be_started_again() {
+    let mut ex = running_with(revisions());
+    let to = json!({"action": "compose.update", "params": {"template": "web-cache-r2"}});
+    let _ = result(send(&mut ex, "key-a", "u", "p1", to));
+    let _ = result(send(&mut ex, "key-a", "x", "p1", simple("compose.stop")));
+    let _ = result(start(&mut ex, "s"));
 }
 
 #[test]
@@ -115,23 +245,21 @@ fn an_image_that_is_not_proven_first_is_never_started() {
             *ex.backend.api.local_fails_after.lock().unwrap() = Some(0);
         }),
     ];
-    for action in RUNS {
-        for (what, expected, edit) in &cases {
-            let mut ex = running_with(revisions());
-            let (before, calls) = (ex.ownership.clone(), made(&ex));
-            edit(&mut ex);
-            let out = send(&mut ex, "key-a", "r", "p1", simple(action));
-            assert_eq!(code(&out), Some(*expected), "{action}: {what}");
-            assert_eq!(made(&ex), calls, "{action}: {what}");
-            // Nothing was sent, so nothing is pending and it can be stopped.
-            assert_eq!(ex.ownership, before, "{action}: {what}");
-            let _ = result(send(&mut ex, "key-a", "x", "p1", simple("compose.stop")));
-        }
+    for (what, expected, edit) in cases {
+        let mut ex = stopped();
+        let (before, calls) = (ex.ownership.clone(), sent(&ex));
+        edit(&mut ex);
+        let out = start(&mut ex, "r");
+        assert_eq!(code(&out), Some(expected), "{what}");
+        assert_eq!(sent(&ex), calls, "{what}");
+        // Nothing was sent, so nothing is pending and it can be removed.
+        assert_eq!(ex.ownership, before, "{what}");
+        let _ = result(send(&mut ex, "key-a", "x", "p1", simple("compose.remove")));
     }
 }
 
 #[test]
-fn an_ambiguous_start_or_restart_stays_pending_and_is_never_repeated() {
+fn an_ambiguous_start_stays_pending_and_is_never_repeated() {
     type Case = fn(&FakeNas, &str) -> Result<(), String>;
     let cases: [(&str, Case); 6] = [
         ("error", |_, _| Err("secret detail".into())),
@@ -163,57 +291,49 @@ fn an_ambiguous_start_or_restart_stays_pending_and_is_never_repeated() {
             Ok(())
         }),
     ];
-    for action in RUNS {
-        for (what, case) in cases {
-            let mut ex = running_with(revisions());
-            let calls = made(&ex);
-            *ex.backend.api.after.lock().unwrap() = Some(Box::new(case));
-            let out = send(&mut ex, "key-a", "r", "p1", simple(action));
-            let Outcome::Failed { refusal } = &out else {
-                panic!("{action}, {what}: expected failure, got {out:?}");
-            };
-            assert_eq!(refusal.code, RefusalCode::BackendError, "{what}");
-            assert!(refusal.message.contains("uncertain"), "{refusal}");
-            assert!(!refusal.message.contains("secret"));
-            assert_eq!(made(&ex), calls + 1, "{action}: {what}");
-            let pending = ex.ownership.pending_update(&reference("p1")).unwrap();
-            assert_eq!(pending.request, id("r"));
-            assert_eq!(pending.template, id("web-cache"));
-            assert_blocked(&mut ex);
-        }
+    for (what, case) in cases {
+        let mut ex = stopped();
+        let calls = sent(&ex);
+        *ex.backend.api.after.lock().unwrap() = Some(Box::new(case));
+        let out = start(&mut ex, "r");
+        let Outcome::Failed { refusal } = &out else {
+            panic!("{what}: expected failure, got {out:?}");
+        };
+        assert_eq!(refusal.code, RefusalCode::BackendError, "{what}");
+        assert!(refusal.message.contains("uncertain"), "{refusal}");
+        assert!(!refusal.message.contains("secret"));
+        assert_pending(&mut ex, calls, what);
     }
 }
 
 #[test]
 fn the_pending_mark_is_on_disk_before_the_call_and_gone_after_proof() {
-    for (i, action) in RUNS.into_iter().enumerate() {
-        let mut ex = running_with(revisions());
-        let dir = persist(&mut ex, &format!("run-{i}"));
-        let file = dir.join("ledger.json");
-        let seen = file.clone();
-        *ex.backend.api.after.lock().unwrap() = Some(Box::new(move |_, _| {
-            let ledger = crate::ownership::OwnershipFile::new(seen).load().unwrap();
-            assert_eq!(
-                ledger.updating_projects[&id("p1")].template,
-                id("web-cache")
-            );
-            Ok(())
-        }));
-        let _ = result(send(&mut ex, "key-a", "r", "p1", simple(action)));
-        assert!(ex.backend.api.after.lock().unwrap().is_none());
-        let ledger = crate::ownership::OwnershipFile::new(file).load().unwrap();
-        assert!(ledger.updating_projects.is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
+    let mut ex = stopped();
+    let dir = persist(&mut ex, "run");
+    let file = dir.join("ledger.json");
+    let seen = file.clone();
+    *ex.backend.api.after.lock().unwrap() = Some(Box::new(move |_, _| {
+        let ledger = crate::ownership::OwnershipFile::new(seen).load().unwrap();
+        assert_eq!(
+            ledger.updating_projects[&id("p1")].template,
+            id("web-cache")
+        );
+        Ok(())
+    }));
+    let _ = result(start(&mut ex, "r"));
+    assert!(ex.backend.api.after.lock().unwrap().is_none());
+    let ledger = crate::ownership::OwnershipFile::new(file).load().unwrap();
+    assert!(ledger.updating_projects.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
 
-        // An intent that cannot be written sends nothing and marks nothing.
-        let dir = persist(&mut ex, &format!("run-intent-{i}"));
-        let (before, calls) = (ex.ownership.clone(), made(&ex));
-        std::fs::create_dir(dir.join("audit.jsonl")).unwrap();
-        let out = send(&mut ex, "key-a", "r2", "p1", simple(action));
-        assert!(matches!(out, Outcome::Refused { .. }), "{out:?}");
-        assert_eq!((ex.ownership.clone(), made(&ex)), (before, calls));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
+    // An intent that cannot be written sends nothing and marks nothing.
+    let dir = persist(&mut ex, "run-intent");
+    let (before, calls) = (ex.ownership.clone(), sent(&ex));
+    std::fs::create_dir(dir.join("audit.jsonl")).unwrap();
+    let out = start(&mut ex, "r2");
+    assert!(matches!(out, Outcome::Refused { .. }), "{out:?}");
+    assert_eq!((ex.ownership.clone(), sent(&ex)), (before, calls));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -241,7 +361,7 @@ fn a_create_needs_approved_local_images_and_never_pulls() {
         edit(&mut ex);
         let out = create(&mut ex, "key-a", "c", "p1", 20_001);
         assert_eq!(code(&out), Some(expected), "{what}");
-        assert_eq!(made(&ex), 0, "{what}");
+        assert_eq!(sent(&ex), 0, "{what}");
         assert!(ex.ownership.managed.is_empty(), "{what}");
     }
     let mut ex = executor();

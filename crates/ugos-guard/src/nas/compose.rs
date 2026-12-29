@@ -14,7 +14,7 @@
 //! Before every call that changes or reads a project, the guard reads the
 //! project list again and checks that the project is still the one it made
 //! (same name, same folder, only the template's services and images). A
-//! create, start, restart or update also needs every image to be on the NAS
+//! create, start or update also needs every image to be on the NAS
 //! and to report the id the operator approved; nothing is ever pulled. A
 //! mismatch at verification time produces [`RefusalCode::Conflict`]. UGOS
 //! dispatches by name. The operator must exclude other writers throughout
@@ -85,7 +85,7 @@ pub struct ComposeConfig {
     /// The image id UGOS must report for a container of an allowlisted
     /// image, as `sha256:<64 hex>`. The pinned digest names a manifest while
     /// UGOS reports an id, so the guard cannot derive one from the other.
-    /// Create, start and restart need an entry for every image of the template,
+    /// Create and start need an entry for every image of the template,
     /// an update for every image of both revisions.
     pub image_ids: BTreeMap<String, String>,
     /// The approved templates, by id.
@@ -416,6 +416,10 @@ struct Binding {
     /// The template the project was created from, once an update left it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<CanonicalId>,
+    /// Whether the guard's last Compose file for it turned pulling off for
+    /// every service. False for a project from before the guard did that.
+    #[serde(default)]
+    never_pulls: bool,
 }
 
 fn template_hash(template: &ProjectTemplate) -> Result<String, Refusal> {
@@ -557,8 +561,6 @@ pub trait ProjectApi {
     fn local_images(&self) -> impl Future<Output = Result<BTreeSet<String>, String>> + Send;
     /// Wait before looking at a changing project again.
     fn pause(&self) -> impl Future<Output = ()> + Send;
-    /// Restart a project.
-    fn restart(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
     /// Take a project down, keeping its images (they may be shared).
     fn remove(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
     /// An open container log.
@@ -648,14 +650,6 @@ impl ProjectApi for UgosClient {
 
     async fn pause(&self) {
         tokio::time::sleep(update::SETTLE_INTERVAL).await;
-    }
-
-    async fn restart(&self, name: &str) -> Result<(), String> {
-        self.clone()
-            .without_reauthentication()
-            .project_restart(name)
-            .await
-            .map_err(|e| e.to_string())
     }
 
     async fn remove(&self, name: &str) -> Result<(), String> {
@@ -901,6 +895,7 @@ async fn create<A: ProjectApi + Sync>(
         ports: ports.clone(),
         volumes: names.volumes.values().cloned().collect(),
         origin: None,
+        never_pulls: true,
     };
     Ok(Done {
         result: json!({
@@ -1009,10 +1004,11 @@ async fn operate<A: ProjectApi + Sync>(
         r.create_not_sent = true;
         r
     })?;
-    match &ctx.request.op {
-        Action::ComposeStart => return start::run(api, config, &now, start::Run::Start).await,
-        Action::ComposeRestart => return start::run(api, config, &now, start::Run::Restart).await,
-        _ => {}
+    if matches!(ctx.request.op, Action::ComposeStart) {
+        return start::start(api, config, &now).await;
+    }
+    if matches!(ctx.request.op, Action::ComposeRestart) {
+        return Err(start::no_restart());
     }
     let Current {
         name,

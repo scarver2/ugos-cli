@@ -141,7 +141,7 @@ struct FakeNas {
     local_fails_after: Mutex<Option<usize>>,
     /// A project state that lands after so many pauses.
     later: Mutex<Option<(u32, ComposeProject)>>,
-    /// What the next create, start or restart does once it did its work.
+    /// What the next create or start does once it did its work.
     after: Mutex<Option<start::After>>,
 }
 
@@ -274,12 +274,11 @@ impl ProjectApi for FakeNas {
 
     async fn stop(&self, name: &str) -> Result<(), String> {
         self.call(format!("stop {name}"));
+        if let Some(p) = self.projects.lock().unwrap().get_mut(name) {
+            p.status = 0;
+            p.run_container_sum = 0;
+        }
         Ok(())
-    }
-
-    async fn restart(&self, name: &str) -> Result<(), String> {
-        self.call(format!("restart {name}"));
-        self.then(name)
     }
 
     async fn remove(&self, name: &str) -> Result<(), String> {
@@ -757,7 +756,7 @@ fn owned_project_lifecycle() {
     for (rid, action) in [
         ("r3", "compose.start"),
         ("r4", "compose.stop"),
-        ("r5", "compose.restart"),
+        ("r5", "compose.start"),
     ] {
         let _ = result(send(&mut ex, "key-a", rid, "p1", simple(action)));
     }
@@ -774,7 +773,7 @@ fn owned_project_lifecycle() {
             "create guard-p1",
             "start guard-p1",
             "stop guard-p1",
-            "restart guard-p1",
+            "start guard-p1",
             "remove guard-p1"
         ]
     );
@@ -961,7 +960,7 @@ fn a_33_service_project_runs_its_lifecycle_within_quota() {
         serde_json::from_str(contents.values().next().unwrap()).unwrap()
     };
     assert_eq!(written["services"].as_object().unwrap().len(), 33);
-    for (i, action) in ["start", "status", "restart", "stop"].iter().enumerate() {
+    for (i, action) in ["start", "status", "stop", "start"].iter().enumerate() {
         let op = simple(&format!("compose.{action}"));
         let _ = result(send(&mut ex, "key-a", &format!("op{i}"), "p1", op));
     }

@@ -17,7 +17,7 @@ a flag. The guard:
    already holds,
 4. renders the Compose file itself from the typed template,
 5. hands it to the Docker app's own project API (`CreateProject`,
-   `StartProject`, `StopProject`, `RestartProject`, `UpdateProject`,
+   `StartProject`, `StopProject`, `UpdateProject`,
    `GetProjectListV3`, `DownProject`, and `ShowContainerLogsFollow` for logs;
    see [api-docker.md](api-docker.md)),
 6. records the project as owned by the worker, with private evidence of
@@ -32,7 +32,7 @@ directly. Everything goes through the same UGOS endpoints the web UI uses.
 | `compose.update` | operate | Verify identity, move the running project to another approved revision with `UpdateProject`, verify again. See [Updates](#updates). |
 | `compose.start` | operate | Verify identity and images, `StartProject`, verify again. See [Images](#images). |
 | `compose.stop` | operate | Verify identity, `StopProject`. |
-| `compose.restart` | operate | The same with `RestartProject`. |
+| `compose.restart` | operate | Always refused. Stop the project, then start it. See [Images](#images). |
 | `compose.status` | read | Verify identity, report the listed state. Owned projects only. |
 | `compose.logs` | read | Verify identity, return the end of the captured part of one service's log, within fixed limits. See [Logs](#logs). |
 | `compose.remove` | destroy | Verify identity, `DownProject` (images kept), forget the record. |
@@ -112,7 +112,7 @@ gets new, empty volumes and never mounts what an earlier project left.
 ```
 
 `image_ids`, beside `images`, gives the approved image id of each image. A
-project cannot be created, started, restarted or updated without one for every
+project cannot be created, started or updated without one for every
 image it uses. See [Images](#images).
 
 `enabled` is off unless set; while it is off every compose action is
@@ -211,25 +211,40 @@ and removed.
 | Action | Before the call | After it |
 |---|---|---|
 | `compose.create` | An id is approved for every image, and each of those images is on the NAS. | Every new container, not started yet, reports its approved id. |
-| `compose.start`, `compose.restart` | The same, and every container reports its approved id. | The very same containers, still reporting those ids, seen twice in a row all running or five times in a row without change. |
+| `compose.start` | The same; every container is stopped and reports its approved id; and the guard wrote the project's Compose file with pulling turned off. | The very same containers, still reporting those ids, all running at once. |
 | `compose.update` | See [Updates](#updates). | See there. |
 
 If a check before the call fails, nothing is sent and nothing stays pending.
 The request is reported as `failed`.
 
-A start or restart is marked as pending in the ownership record before it is
-sent, and the mark is removed only by the proof after it. An error or no answer
-from UGOS, a replaced container, or an image id that is missing or wrong leaves
-the mark: no action on the project is accepted until an operator has
-[reconciled](#reconciling-a-pending-update) it. This includes an ordinary
-failure such as a host port already in use, because an error does not show that
-UGOS has stopped acting on the call. A create that is not proven stays
-unresolved in the same way.
+A start is marked as pending in the ownership record before it is sent, and
+only proof removes the mark:
 
-A successful start says how many containers run and does not require all of
-them to: a job may finish and exit. It does not show that UGOS acted on a
-`restart` of a project that was already running. A start or restart can take 20
-seconds longer than the call itself.
+- **What counts:** the guard saw every container stopped before the call, and
+  sees all of them running after it, twice in a row. For a job, once is enough
+  if it then stays finished for five looks. The answer says how many run.
+- **What does not:** a look that finds the project as it was before the call. A
+  job that is over before the guard's first look, two seconds after the call,
+  is therefore never proven.
+- **What else leaves the mark:** an error or no answer from UGOS, a replaced
+  container, or an image id that is missing or wrong. This includes an ordinary
+  failure such as a host port already in use, because an error does not show
+  that UGOS has stopped acting on the call.
+
+No action on a pending project is accepted until an operator has
+[reconciled](#reconciling-a-pending-update) it. A create that is not proven
+stays unresolved in the same way. A start can take 20 seconds longer than the
+call itself.
+
+**A restart is always refused,** and nothing is sent. The project runs before
+and after it, and UGOS reports no start times, so nothing would show that it
+happened. A stop and then a start do the same and can be proven.
+
+**Projects from before the guard turned pulling off** cannot be started. Their
+stored Compose file may still allow a pull, and the guard cannot read it. The
+ownership record says which file each project has. Remove such a project and
+create it again; a new project gets new, empty volumes. One that is running can
+instead be updated to another revision, which replaces the file.
 
 ## Updates
 
@@ -303,7 +318,7 @@ produced the containers it sees. Going back is an operator's decision, after
 
 `UpdateProject` always starts the project and `restart` is always `no`, so a
 template with a service that is meant to exit cannot be updated: step 2
-refuses it. A project with a crashed service must be started again first.
+refuses it. A project with a crashed service must be stopped and started first.
 
 ### What is proven about the running image
 
@@ -314,8 +329,7 @@ approved image for exactly the recorded containers. It does not show more:
 - it rests on UGOS's report; the guard has no second source;
 - it does not check that the approved id belongs to the pinned digest. A wrong
   pair is caught only when no such image, or another one, turns up;
-- it is checked by `compose.create`, `compose.start`, `compose.restart` and
-  `compose.update`. The other actions compare container ids and image names;
+- it is checked by `compose.create`, `compose.start` and `compose.update`. The other actions compare container ids and image names;
 - "running" is UGOS's container count. The documented API exposes no health
   check result, so a service that runs but does not work counts as running.
 
@@ -333,8 +347,8 @@ When the id is not reported at all, step 2 refuses and nothing changes.
 Until it is reconciled, a pending update refuses every action on the project,
 `compose.status` included, with `conflict`, hides it from the inventory and
 stops new allocations by its owner. `ugos-guard verify-audit` lists it
-under `pending_projects` with `update.from` and `update.to`. A pending start or
-restart is listed there too, with the same template in both. The guard has no
+under `pending_projects` with `update.from` and `update.to`. A pending start is
+listed there too, with the same template in both. The guard has no
 command that settles it, and this page gives no recovery procedure. One must be
 written and tested before live use.
 
@@ -551,7 +565,7 @@ lifecycle, updates with every failure in the table above, bounded log reads, bot
 above, quotas, gone and replaced projects, replay, crash recovery, ambiguous
 create recovery and ownership cleanup.
 
-Before `compose.update`, `compose.start` or `compose.restart` is used live, each
+Before `compose.create`, `compose.start` or `compose.update` is used live, each
 of these gates must be met. The code and its offline tests cannot meet them:
 
 - **Running is not health.** The guard sees only that containers run. Something
@@ -571,7 +585,11 @@ of these gates must be met. The code and its offline tests cannot meet them:
   most once per call, and that a call which seems finished cannot act later,
   also after an error, a lost connection or a Docker app restart. That a
   call has finished must not be inferred from polling instead.
-- **No pull.** Show that UGOS honours `pull_policy: never`.
+- **One start.** Show that `StartProject` acts at most once per call, and that
+  a call which seems finished cannot act later, also after an error, a lost
+  connection or a Docker app restart.
+- **No pull.** Show that UGOS honours `pull_policy: never` in `CreateProject`,
+  `StartProject` and `UpdateProject`.
 - **A tested recovery procedure** for a pending update.
 
 These also need a real NAS and are not yet verified:
@@ -579,8 +597,10 @@ These also need a real NAS and are not yet verified:
 - that `CreateProject` with `runProject: false` creates without starting;
 - that `ContainerListV2` lists containers that were never started, with their
   `imageId`. If not, every create stays unresolved;
-- that `StartProject` and `RestartProject` keep the containers. If they replace
-  them, every start ends pending;
+- that `StartProject` keeps the containers. If it replaces them, every start
+  ends pending;
+- that `StopProject` leaves every container listed, not running, with a project
+  `status` other than 1. If not, no project can be started again;
 - that UGOS accepts the JSON-form Compose file;
 - how `GetProjectListV3` spells digest-pinned images in `imageName`, which
   the identity check compares;

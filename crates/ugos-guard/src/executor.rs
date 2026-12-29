@@ -142,11 +142,8 @@ pub fn system_now() -> u64 {
 
 /// Whether `op` marks a project in the ownership record before it is sent.
 const fn marks_project(op: &crate::action::Action) -> bool {
-    use crate::action::Action::{ComposeCreate, ComposeRestart, ComposeStart, ComposeUpdate};
-    matches!(
-        op,
-        ComposeCreate(_) | ComposeUpdate(_) | ComposeStart | ComposeRestart
-    )
+    use crate::action::Action::{ComposeCreate, ComposeStart, ComposeUpdate};
+    matches!(op, ComposeCreate(_) | ComposeUpdate(_) | ComposeStart)
 }
 
 impl<B: Backend, G: GrantVerifier> Executor<B, G> {
@@ -246,7 +243,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         if self.ownership.pending_update(&request.resource).is_some() {
             let r = Refusal::new(
                 RefusalCode::Conflict,
-                "a project update, start or restart is unresolved; reconcile it before acting",
+                "a project update or start is unresolved; reconcile it before acting",
             );
             return Err(self.refuse(base, r));
         }
@@ -438,11 +435,11 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             let _ = next.retiring_vms.insert(id);
             return self.replace_ownership(next).map(Some);
         }
-        // A start or restart keeps the revision, so it is on record as an
+        // A start keeps the revision, so it is on record as an
         // update to the one the project already has.
         let target = match &request.op {
             crate::action::Action::ComposeUpdate(p) => Some(p.template.clone()),
-            crate::action::Action::ComposeStart | crate::action::Action::ComposeRestart => self
+            crate::action::Action::ComposeStart => self
                 .ownership
                 .get(&request.resource)
                 .and_then(|m| m.template.clone()),
@@ -517,10 +514,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             let _ = self.replace_ownership(next)?;
         } else if let crate::action::Action::ComposeUpdate(p) = &request.op {
             self.settle_update(request, &p.template, done.backend_id.clone())?;
-        } else if matches!(
-            request.op,
-            crate::action::Action::ComposeStart | crate::action::Action::ComposeRestart
-        ) {
+        } else if matches!(request.op, crate::action::Action::ComposeStart) {
             let mut next = self.ownership.clone();
             let _ = next.updating_projects.remove(&request.resource.id);
             let _ = self.replace_ownership(next)?;
