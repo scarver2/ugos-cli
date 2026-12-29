@@ -58,13 +58,13 @@ struct Plan<'a> {
     new: Revision<'a>,
 }
 
-enum Settled {
+pub(super) enum Settled {
     Running(ComposeProject),
     Stopped(ComposeProject),
     Unknown,
 }
 
-fn uncertain(what: &str) -> Refusal {
+pub(super) fn uncertain(what: &str) -> Refusal {
     Refusal::new(
         RefusalCode::BackendError,
         format!("{what} is uncertain; reconcile before acting on the project"),
@@ -97,7 +97,7 @@ fn check_revision(from: &ProjectTemplate, to: &ProjectTemplate) -> Result<(), Re
 
 /// The approved image id per container name, or a refusal when the operator
 /// gave none, since the running image could then not be verified.
-fn approved_images(
+pub(super) fn approved_images(
     config: &ComposeConfig,
     project: &str,
     template: &ProjectTemplate,
@@ -117,7 +117,7 @@ fn approved_images(
 }
 
 /// Check that every container of `project` reports its approved image id.
-async fn verify_images<A: ProjectApi + Sync>(
+pub(super) async fn verify_images<A: ProjectApi + Sync>(
     api: &A,
     project: &ComposeProject,
     approved: &BTreeMap<String, String>,
@@ -136,17 +136,17 @@ async fn verify_images<A: ProjectApi + Sync>(
     Ok(())
 }
 
-/// Check that every image of `revision` is on the NAS already. A pull would
-/// outlast the client's request timeout and leave the update uncertain.
-async fn require_local<A: ProjectApi + Sync>(
+/// Check that every one of these approved images is on the NAS already. A pull
+/// would outlast the client's request timeout and leave the call uncertain.
+pub(super) async fn require_local<A: ProjectApi + Sync>(
     api: &A,
-    revision: &Revision<'_>,
+    approved: &BTreeMap<String, String>,
 ) -> Result<(), Refusal> {
     let local = api
         .local_images()
         .await
         .map_err(|e| super::backend("list images", &e))?;
-    match revision.images.iter().find(|(_, id)| !local.contains(*id)) {
+    match approved.iter().find(|(_, id)| !local.contains(*id)) {
         None => Ok(()),
         Some((name, _)) => Err(conflict(format!(
             "the approved image for container {name:?} is not on the NAS; an operator must load it first"
@@ -233,7 +233,7 @@ async fn prepare<'a, A: ProjectApi + Sync>(
         names.origin = origin.to_string();
         Ok::<_, Refusal>(Revision {
             template,
-            content: render::render(template, &names, &ports, true),
+            content: render::render(template, &names, &ports),
             images: approved_images(config, &current.name, template)?,
         })
     };
@@ -250,8 +250,8 @@ async fn prepare<'a, A: ProjectApi + Sync>(
     }
     verify_images(api, &current.project, &old.images).await?;
     // The old images too: without them there is no way back.
-    require_local(api, &new).await?;
-    require_local(api, &old).await?;
+    require_local(api, &new.images).await?;
+    require_local(api, &old.images).await?;
     Ok(Plan {
         current,
         from,
@@ -271,22 +271,41 @@ async fn settle<A: ProjectApi + Sync>(
     revision: &Revision<'_>,
     seen: &BTreeSet<String>,
 ) -> Settled {
+    let replaced = |project: &ComposeProject| {
+        if container_ids(project).values().any(|id| seen.contains(id)) {
+            Err(conflict("the project is not yet updated"))
+        } else {
+            Ok(())
+        }
+    };
+    settle_when(api, before, revision.template, &revision.images, replaced).await
+}
+
+/// Look at the project until its state is proven or the looks run out. Only a
+/// look at the project from `before`, running nothing but the images in
+/// `approved`, whose containers pass `check`, counts.
+pub(super) async fn settle_when<A: ProjectApi + Sync>(
+    api: &A,
+    before: &Current<'_>,
+    template: &ProjectTemplate,
+    approved: &BTreeMap<String, String>,
+    check: impl Fn(&ComposeProject) -> Result<(), Refusal> + Sync,
+) -> Settled {
     let expected = Expected {
         name: &before.name,
         path: &before.path,
-        template: Some(revision.template),
+        template: Some(template),
     };
     let look = async || -> Result<ComposeProject, Refusal> {
         let project = find(api, &before.name)
             .await?
             .ok_or_else(|| conflict("the project is not listed"))?;
         verify_identity(&project, &expected)?;
-        if project.create_time != before.binding.created
-            || container_ids(&project).values().any(|id| seen.contains(id))
-        {
-            return Err(conflict("the project was replaced or not yet updated"));
+        if project.create_time != before.binding.created {
+            return Err(conflict("the project was replaced"));
         }
-        verify_images(api, &project, &revision.images).await?;
+        check(&project)?;
+        verify_images(api, &project, approved).await?;
         Ok(project)
     };
     let mut last = None;
@@ -388,7 +407,7 @@ pub(super) async fn update<A: ProjectApi + Sync>(
         ));
     }
     seen.extend(container_ids(&failed).into_values());
-    require_local(api, &old).await.map_err(|_| {
+    require_local(api, &old.images).await.map_err(|_| {
         Refusal::new(
             RefusalCode::BackendError,
             "the new revision did not stay running and no rollback was sent, because the previous images are not confirmed on the NAS; reconcile before acting on the project",

@@ -84,21 +84,14 @@ fn labels(names: &Names, template: &str) -> Value {
 ///
 /// `template` must have passed [`ProjectTemplate::validate`], and `ports`
 /// must come from [`super::spec::assign_ports`]: this function trusts both.
-/// With `local_only`, Compose is told to fail rather than pull an image.
+/// Compose is always told to fail rather than pull an image.
 #[must_use]
-pub fn render(
-    template: &ProjectTemplate,
-    names: &Names,
-    ports: &BTreeMap<String, u16>,
-    local_only: bool,
-) -> String {
+pub fn render(template: &ProjectTemplate, names: &Names, ports: &BTreeMap<String, u16>) -> String {
     let mut services = Map::new();
     for (name, spec) in &template.services {
         let mut svc = Map::new();
         let _ = svc.insert("image".into(), json!(spec.image));
-        if local_only {
-            let _ = svc.insert("pull_policy".into(), json!("never"));
-        }
+        let _ = svc.insert("pull_policy".into(), json!("never"));
         if !spec.command.is_empty() {
             let args: Vec<String> = spec.command.iter().map(|a| escape(a)).collect();
             let _ = svc.insert("command".into(), json!(args));

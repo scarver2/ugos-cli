@@ -6,6 +6,7 @@
     clippy::needless_pass_by_value
 )]
 
+mod start;
 mod update;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -38,6 +39,7 @@ fn config_json() -> Value {
     json!({
         "enabled": true,
         "images": [NGINX, REDIS],
+        "image_ids": {NGINX: update::image_id(NGINX), REDIS: update::image_id(REDIS)},
         "templates": {
             "web-cache": {
                 "description": "a web server and a cache",
@@ -139,6 +141,8 @@ struct FakeNas {
     local_fails_after: Mutex<Option<usize>>,
     /// A project state that lands after so many pauses.
     later: Mutex<Option<(u32, ComposeProject)>>,
+    /// What the next create, start or restart does once it did its work.
+    after: Mutex<Option<start::After>>,
 }
 
 struct FakeLog(std::vec::IntoIter<String>);
@@ -227,7 +231,7 @@ impl ProjectApi for FakeNas {
         if self.fail_create {
             return Err("compose up failed".into());
         }
-        Ok(())
+        self.then(name)
     }
 
     async fn start(&self, name: &str) -> Result<(), String> {
@@ -236,7 +240,7 @@ impl ProjectApi for FakeNas {
             p.status = 1;
             p.run_container_sum = p.container_sum;
         }
-        Ok(())
+        self.then(name)
     }
 
     async fn update(&self, name: &str, content: &str) -> Result<(), String> {
@@ -275,7 +279,7 @@ impl ProjectApi for FakeNas {
 
     async fn restart(&self, name: &str) -> Result<(), String> {
         self.call(format!("restart {name}"));
-        Ok(())
+        self.then(name)
     }
 
     async fn remove(&self, name: &str) -> Result<(), String> {
@@ -325,7 +329,11 @@ fn principal(name: &str, roles: &[Role]) -> Principal {
     }
 }
 
+/// The NAS holds every approved image unless the test already loaded some.
 fn executor_with(api: FakeNas, config: ComposeConfig, audit: AuditLog) -> Executor<Nas> {
+    if api.local.lock().unwrap().is_empty() {
+        *api.local.lock().unwrap() = config.image_ids.values().cloned().collect();
+    }
     let mut identities = IdentityMap::default();
     for (key, p) in [
         ("key-a", principal("worker-a", &[Role::DevOperator])),
@@ -411,7 +419,7 @@ fn fixture_config_loads_and_renders_only_guard_keys() {
         &id("r1"),
     );
     let ports = BTreeMap::from([("http".to_owned(), 20_001)]);
-    let text = render(template, &names, &ports, false);
+    let text = render(template, &names, &ports);
     let doc: Value = serde_json::from_str(&text).unwrap();
 
     assert_eq!(doc["name"], "guard-p1");

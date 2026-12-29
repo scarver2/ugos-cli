@@ -14,6 +14,8 @@
 //! Before every call that changes or reads a project, the guard reads the
 //! project list again and checks that the project is still the one it made
 //! (same name, same folder, only the template's services and images). A
+//! create, start, restart or update also needs every image to be on the NAS
+//! and to report the id the operator approved; nothing is ever pulled. A
 //! mismatch at verification time produces [`RefusalCode::Conflict`]. UGOS
 //! dispatches by name. The operator must exclude other writers throughout
 //! the operation because UGOS offers no conditional project mutation here.
@@ -21,6 +23,7 @@
 pub mod logs;
 pub mod render;
 pub mod spec;
+mod start;
 mod update;
 
 #[cfg(test)]
@@ -82,7 +85,8 @@ pub struct ComposeConfig {
     /// The image id UGOS must report for a container of an allowlisted
     /// image, as `sha256:<64 hex>`. The pinned digest names a manifest while
     /// UGOS reports an id, so the guard cannot derive one from the other.
-    /// An update needs an entry for every image of both revisions.
+    /// Create, start and restart need an entry for every image of the template,
+    /// an update for every image of both revisions.
     pub image_ids: BTreeMap<String, String>,
     /// The approved templates, by id.
     pub templates: BTreeMap<CanonicalId, ProjectTemplate>,
@@ -759,6 +763,8 @@ struct Plan<'a> {
     path: String,
     names: Names,
     ports: BTreeMap<String, u16>,
+    /// The image id each container must report, by container name.
+    images: BTreeMap<String, String>,
 }
 
 async fn prepare<'a, A: ProjectApi + Sync>(
@@ -809,6 +815,8 @@ async fn prepare<'a, A: ProjectApi + Sync>(
     if find(api, &name).await?.is_some() {
         return Err(conflict("a project with that name appeared on the NAS"));
     }
+    let images = update::approved_images(config, &name, template)?;
+    update::require_local(api, &images).await?;
     let root = project_root(api, config).await?;
     let path = format!("{root}/{name}");
     let names = names(
@@ -824,6 +832,7 @@ async fn prepare<'a, A: ProjectApi + Sync>(
         path,
         names,
         ports,
+        images,
     })
 }
 
@@ -839,11 +848,12 @@ async fn create<A: ProjectApi + Sync>(
         path,
         names,
         ports,
+        images,
     } = prepare(api, config, ctx, params).await.map_err(|mut r| {
         r.create_not_sent = true;
         r
     })?;
-    let content = render::render(template, &names, &ports, false);
+    let content = render::render(template, &names, &ports);
     let expected = Expected {
         name: &name,
         path: &path,
@@ -873,6 +883,15 @@ async fn create<A: ProjectApi + Sync>(
             "the project may already be running; operator reconciliation required",
         ));
     }
+    // Nothing runs yet, so a wrong image is caught before it ever does.
+    update::verify_images(api, &project, &images)
+        .await
+        .map_err(|r| {
+            conflict(format!(
+                "the new project's images are not proven ({}); an operator must check it",
+                r.message
+            ))
+        })?;
     let evidence = Binding {
         name: name.clone(),
         path: path.clone(),
@@ -891,6 +910,7 @@ async fn create<A: ProjectApi + Sync>(
             "network": names.network,
             "volumes": names.volumes.values().collect::<Vec<_>>(),
             "ports": ports,
+            "image_ids": images,
             "started": false,
         }),
         backend_id: Some(
@@ -985,35 +1005,32 @@ async fn operate<A: ProjectApi + Sync>(
     ctx: Context<'_>,
     managed: &Managed,
 ) -> Result<Done, Refusal> {
+    let now = current(api, config, ctx, managed).await.map_err(|mut r| {
+        r.create_not_sent = true;
+        r
+    })?;
+    match &ctx.request.op {
+        Action::ComposeStart => return start::run(api, config, &now, start::Run::Start).await,
+        Action::ComposeRestart => return start::run(api, config, &now, start::Run::Restart).await,
+        _ => {}
+    }
     let Current {
         name,
         template,
         binding,
         project,
         ..
-    } = current(api, config, ctx, managed).await?;
+    } = now;
 
     let done = |what: &str| Done::result(json!({"project": name, "done": what}));
     match &ctx.request.op {
         Action::ComposeStatus => Ok(Done::result(status_of(&project))),
         Action::ComposeLogs(params) => read_logs(api, &name, template, &binding, params).await,
-        Action::ComposeStart => {
-            api.start(&name)
-                .await
-                .map_err(|e| backend("start the project", &e))?;
-            Ok(done("started"))
-        }
         Action::ComposeStop => {
             api.stop(&name)
                 .await
                 .map_err(|e| backend("stop the project", &e))?;
             Ok(done("stopped"))
-        }
-        Action::ComposeRestart => {
-            api.restart(&name)
-                .await
-                .map_err(|e| backend("restart the project", &e))?;
-            Ok(done("restarted"))
         }
         Action::ComposeRemove => remove(api, &name, template, managed).await,
         _ => Err(Refusal::new(

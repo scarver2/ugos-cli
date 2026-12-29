@@ -46,13 +46,15 @@ pub struct VmAllocation {
     pub disk_gib: u64,
 }
 
-/// A Compose update that may have reached UGOS and has not been settled.
+/// A Compose update, start or restart that may have reached UGOS and has not
+/// been settled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingUpdate {
     /// The request that began it.
     pub request: CanonicalId,
-    /// The revision it moves to. The managed record keeps the one before.
+    /// The revision it moves to. The managed record keeps the one before; a
+    /// start or restart names that same one.
     pub template: CanonicalId,
 }
 
@@ -71,7 +73,7 @@ pub struct Ownership {
     /// Internal IDs for which an authorized retirement has begun.
     #[serde(default)]
     pub retiring_vms: BTreeSet<String>,
-    /// Updates begun and not settled, by canonical project id. No action may
+    /// Updates, starts and restarts begun and not settled, by canonical project id. No action may
     /// touch such a project until an operator has reconciled it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub updating_projects: BTreeMap<CanonicalId, PendingUpdate>,
@@ -108,7 +110,7 @@ impl Ownership {
         self.managed.get(&key(resource))
     }
 
-    /// The unsettled update of `resource`, if it is a project with one.
+    /// The unsettled update, start or restart of `resource`, if it is a project with one.
     #[must_use]
     pub fn pending_update(&self, resource: &ResourceRef) -> Option<&PendingUpdate> {
         (resource.kind == crate::id::ResourceKind::ComposeProject)

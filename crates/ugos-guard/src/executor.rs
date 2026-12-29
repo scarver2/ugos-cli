@@ -140,6 +140,15 @@ pub fn system_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Whether `op` marks a project in the ownership record before it is sent.
+const fn marks_project(op: &crate::action::Action) -> bool {
+    use crate::action::Action::{ComposeCreate, ComposeRestart, ComposeStart, ComposeUpdate};
+    matches!(
+        op,
+        ComposeCreate(_) | ComposeUpdate(_) | ComposeStart | ComposeRestart
+    )
+}
+
 impl<B: Backend, G: GrantVerifier> Executor<B, G> {
     fn record(&mut self, mut entry: Entry) -> Result<String, Refusal> {
         entry.at = (self.now)();
@@ -237,7 +246,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         if self.ownership.pending_update(&request.resource).is_some() {
             let r = Refusal::new(
                 RefusalCode::Conflict,
-                "a project update is unresolved; reconcile it before acting",
+                "a project update, start or restart is unresolved; reconcile it before acting",
             );
             return Err(self.refuse(base, r));
         }
@@ -308,10 +317,8 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
         if let Err(r) = self.record(intent) {
             // No project mutation reached the NAS. A failed restoration
             // leaves the pending record in place for operator review.
-            if matches!(
-                request.op,
-                crate::action::Action::ComposeCreate(_) | crate::action::Action::ComposeUpdate(_)
-            ) && let Some(snapshot) = previous
+            if marks_project(&request.op)
+                && let Some(snapshot) = previous
             {
                 let _ = self.replace_ownership(snapshot);
             }
@@ -431,13 +438,23 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             let _ = next.retiring_vms.insert(id);
             return self.replace_ownership(next).map(Some);
         }
-        if let crate::action::Action::ComposeUpdate(p) = &request.op {
+        // A start or restart keeps the revision, so it is on record as an
+        // update to the one the project already has.
+        let target = match &request.op {
+            crate::action::Action::ComposeUpdate(p) => Some(p.template.clone()),
+            crate::action::Action::ComposeStart | crate::action::Action::ComposeRestart => self
+                .ownership
+                .get(&request.resource)
+                .and_then(|m| m.template.clone()),
+            _ => None,
+        };
+        if let Some(template) = target {
             let mut next = self.ownership.clone();
             let _ = next.updating_projects.insert(
                 request.resource.id.clone(),
                 PendingUpdate {
                     request: request.request_id.clone(),
-                    template: p.template.clone(),
+                    template,
                 },
             );
             return self.replace_ownership(next).map(Some);
@@ -517,6 +534,13 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
             let _ = self.replace_ownership(next)?;
         } else if let crate::action::Action::ComposeUpdate(p) = &request.op {
             self.settle_update(request, Some(&p.template), done.backend_id.clone())?;
+        } else if matches!(
+            request.op,
+            crate::action::Action::ComposeStart | crate::action::Action::ComposeRestart
+        ) {
+            let mut next = self.ownership.clone();
+            let _ = next.updating_projects.remove(&request.resource.id);
+            let _ = self.replace_ownership(next)?;
         } else if removes && managed.is_some() {
             let mut next = self.ownership.clone();
             let _ = next.remove(&request.resource);
