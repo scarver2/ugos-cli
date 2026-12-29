@@ -205,7 +205,9 @@ jobs:
           expected=$(awk -F '"' '/^channel = / { print $2 }' rust-toolchain.toml)
           [[ $(rustc -V | awk '{print $2}') == "$expected" ]]
           [[ $(getconf GNU_LIBC_VERSION) == 'glibc 2.36' ]]
-          command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq; }
+          # jq for the scripts, envsubst (gettext-base) for the cosign installer.
+          apt-get update -qq
+          apt-get install -y -qq jq gettext-base
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
       - run: cargo build --release --locked --target x86_64-unknown-linux-gnu -p ugos-guard
       - name: It starts on this C library
