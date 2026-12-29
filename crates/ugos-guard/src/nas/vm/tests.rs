@@ -278,6 +278,8 @@ fn block<F: Future>(f: F) -> F::Output {
 struct Guard {
     nas: FakeNas,
     config: VmConfig,
+    /// Whether the NAS has room right before a call is sent.
+    roomy: bool,
 }
 
 impl Backend for Guard {
@@ -293,6 +295,10 @@ impl Backend for Guard {
         super::ops::exists(&self.nas, &self.config, &resource.id).await
     }
     async fn execute(&self, ctx: Context<'_>) -> Result<Done, Refusal> {
+        let ctx = Context {
+            headroom: self.roomy.then_some(&crate::backend::Roomy as _),
+            ..ctx
+        };
         run(&self.nas, &self.config, ctx).await
     }
 }
@@ -312,7 +318,11 @@ fn executor(nas: FakeNas, config: VmConfig) -> Executor<Guard> {
         ownership: Ownership::default(),
         ownership_file: None,
         audit: AuditLog::in_memory(),
-        backend: Guard { nas, config },
+        backend: Guard {
+            nas,
+            config,
+            roomy: true,
+        },
         grants: NoGrants,
         now: || 1_700_000_000,
     }
@@ -360,6 +370,42 @@ fn vm_ref(s: &str) -> ResourceRef {
 }
 
 // ── Lifecycle through the executor ──────────────────────────────────
+
+#[test]
+fn nothing_that_grows_is_sent_without_room_at_the_last_moment() {
+    let mut ex = executor(FakeNas::standard(), config());
+    ex.backend.roomy = false;
+    let out = create(&mut ex, "key-a", "lab-1");
+    assert_eq!(code(&out), Some(RefusalCode::BackendError));
+    assert_eq!(ex.backend.nas.mutations(), Vec::<String>::new());
+    // Known not to have been sent, so nothing is left to reconcile.
+    assert_eq!(ex.ownership, Ownership::default());
+
+    ex.backend.roomy = true;
+    let _ = ok(&create(&mut ex, "key-a", "lab-1"));
+    let snap = send(&mut ex, "key-a", "lab-1", json!({"action": "vm.snapshot"}));
+    let snap = ok(&snap)["snapshot"].clone();
+    let (sent, before) = (ex.backend.nas.mutations(), ex.ownership.clone());
+    ex.backend.roomy = false;
+    for op in [
+        json!({"action": "vm.start"}),
+        json!({"action": "vm.snapshot"}),
+        json!({"action": "vm.revert", "params": {"snapshot": snap}}),
+    ] {
+        let out = send(&mut ex, "key-a", "lab-1", op.clone());
+        assert_eq!(code(&out), Some(RefusalCode::BackendError), "{op}");
+        assert!(format!("{out:?}").contains("headroom"), "{op}: {out:?}");
+        assert_eq!(ex.backend.nas.mutations(), sent, "{op}");
+        assert_eq!(ex.ownership, before, "{op}");
+    }
+    // Making room is still possible.
+    let _ = ok(&send(
+        &mut ex,
+        "key-a",
+        "lab-1",
+        json!({"action": "vm.retire"}),
+    ));
+}
 
 #[test]
 fn full_lifecycle_records_and_forgets_the_vm() {
@@ -1052,6 +1098,7 @@ fn run_refuses_a_non_vm_action() {
             request: &request,
             managed: None,
             ownership: &own,
+            headroom: None,
         },
     ));
     assert!(r.is_err());

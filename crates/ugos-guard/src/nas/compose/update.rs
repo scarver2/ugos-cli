@@ -358,6 +358,7 @@ pub(super) async fn update<A: ProjectApi + Sync>(
     let name = &before.name;
     let seen: BTreeSet<String> = before.binding.containers.values().cloned().collect();
 
+    ctx.check_headroom().await?;
     api.update(name, &new.content)
         .await
         .map_err(|_| uncertain("the update"))?;

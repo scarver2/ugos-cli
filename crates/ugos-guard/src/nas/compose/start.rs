@@ -22,7 +22,7 @@ use super::update::{
     SETTLE_READS, approved_images, is_running, look, require_local, uncertain, verify_images,
 };
 use super::{ComposeConfig, Current, ProjectApi, conflict, container_ids, forbid};
-use crate::backend::Done;
+use crate::backend::{Context, Done};
 use crate::refusal::Refusal;
 
 /// Looks in a row at all containers running that prove a start.
@@ -64,6 +64,7 @@ async fn prepare<A: ProjectApi + Sync>(
 pub(super) async fn start<A: ProjectApi + Sync>(
     api: &A,
     config: &ComposeConfig,
+    ctx: Context<'_>,
     before: &Current<'_>,
 ) -> Result<Done, Refusal> {
     let images = prepare(api, config, before).await.map_err(|mut r| {
@@ -88,6 +89,7 @@ pub(super) async fn start<A: ProjectApi + Sync>(
         }
     };
 
+    ctx.check_headroom().await?;
     api.start(name).await.map_err(|_| uncertain("the start"))?;
     let (mut running, mut finished, mut ran) = (0, 0, false);
     let mut last = None;

@@ -1,6 +1,6 @@
 //! Create and start run the approved images or leave a pending mark.
 
-use super::update::{image_id, persist, reference, revisions, running_with};
+use super::update::{image_id, persist, reference, revisions, running_with, to};
 use super::*;
 
 /// Runs after the fake NAS did a call on the named project.
@@ -431,4 +431,27 @@ fn a_created_project_with_an_unproven_image_stays_unresolved() {
         assert_eq!(code(&out), Some(RefusalCode::Conflict));
         assert_eq!(ex.backend.api.mutations(), ["create guard-p1"]);
     }
+}
+
+#[test]
+fn nothing_that_grows_is_sent_without_room_at_the_last_moment() {
+    let refused = |ex: &mut Executor<Nas>, op: Value| {
+        let (calls, before) = (sent(ex), ex.ownership.clone());
+        ex.backend.roomy = false;
+        let out = send(ex, "key-a", "no-room", "p1", op.clone());
+        assert_eq!(code(&out), Some(RefusalCode::BackendError), "{op}");
+        assert!(format!("{out:?}").contains("headroom"), "{op}: {out:?}");
+        assert_eq!(sent(ex), calls, "{op}");
+        // Known not to have been sent, so nothing is left to reconcile.
+        assert_eq!(ex.ownership, before, "{op}");
+        ex.backend.roomy = true;
+    };
+    let mut ex = executor();
+    refused(
+        &mut ex,
+        json!({"action": "compose.create", "params": {"template": "web-cache", "ports": {"http": 20001}}}),
+    );
+    refused(&mut stopped(), simple("compose.start"));
+    let mut ex = running_with(revisions());
+    refused(&mut ex, to("web-cache-r2"));
 }

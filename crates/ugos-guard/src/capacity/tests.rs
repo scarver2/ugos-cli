@@ -32,16 +32,18 @@ fn limits() -> Value {
     json!({
         "max_memory_mib": 16_384, "max_cpu_millis": 8000,
         "memory_reserve_mib": 8192, "free_percent": 20,
+        "vm_overhead_mib": 64, "service_storage_mib": 32,
         "compose_volume": "volume1",
         "volumes": {"volume1": 100_000, "volume9": 100_000}
     })
 }
 
-/// `web` takes 1 GiB, 1 core and 1000 MiB of storage, `big` twice that.
+/// `web` takes 1 GiB, 1 core and 1000 MiB of storage, `big` twice that. Of the
+/// storage, 32 MiB are for logs and files outside the volume.
 fn compose() -> ComposeConfig {
     let template = |n: u64| {
         json!({
-            "volumes": {"data": {"size_mib": 1000 * n}},
+            "volumes": {"data": {"size_mib": 1000 * n - 32}},
             "services": {"app": {
                 "image": IMAGE, "cpu_millis": 1000 * n, "memory_mib": 1024 * n,
                 "mounts": [{"volume": "data", "target": "/data"}]
@@ -55,13 +57,13 @@ fn compose() -> ComposeConfig {
     .unwrap()
 }
 
-/// `lab` takes 2 GiB, 2 cores and a 10 GiB disk on `volume9`.
+/// `lab` takes 2 GiB with its overhead, 2 cores and a 10 GiB disk on `volume9`.
 fn vm() -> VmConfig {
     serde_json::from_value(json!({
         "enabled": true, "max_snapshots_per_vm": 1,
         "templates": {"lab": {
             "source": {"image": "lab-linux"}, "arch": "x86_64", "system_type": "linux",
-            "vcpus": 2, "memory_mib": 2048, "disk_gib": 10,
+            "vcpus": 2, "memory_mib": 1984, "disk_gib": 10,
             "network": "vnet-lab", "storage": "volume9", "provenance": "test"
         }}
     }))
@@ -146,7 +148,7 @@ impl Backend for Nas {
             return Err(refusal);
         }
         Ok(Done {
-            result: json!({"vcpus": 2, "memory_mib": 2048, "disk_gib": 10}),
+            result: json!({"vcpus": 2, "memory_mib": 1984, "disk_gib": 10}),
             backend_id: Some(format!("nas-{}", ctx.request.resource.id)),
         })
     }
@@ -368,7 +370,19 @@ fn a_missing_wrong_or_old_reading_refuses_growth() {
         ),
         (
             "memory",
-            with(good.clone(), "/taskmgr/mem/0/time", json!(NOW + 121)),
+            with(good.clone(), "/taskmgr/mem/0/time", json!(NOW + 1)),
+        ),
+        (
+            "memory",
+            with(good.clone(), "/kvm/hostStats/hostTotalMem", json!(0)),
+        ),
+        (
+            "storage",
+            with(
+                good.clone(),
+                "/volumes/result/0/available",
+                json!(1001 * GIB),
+            ),
         ),
         ("memory", with(good.clone(), "/taskmgr/mem/0/time", old)),
         (
@@ -509,6 +523,8 @@ fn a_running_vm_is_not_expected_to_take_its_memory_twice() {
         json!({"virName": "nas-guest", "status": state,
             "guestTotalMemory": 2 * GIB / 1024, "hostUsedMemory": held / 1024})
     };
+    let mut credit = limits();
+    credit["credit_running_vms"] = json!(true);
     // The VM was given 2 GiB and `web` needs 1, beside the 8 that must stay.
     for (free, vms, fits) in [
         (9 * GIB, json!([entry("running", 2 * GIB)]), true),
@@ -527,6 +543,13 @@ fn a_running_vm_is_not_expected_to_take_its_memory_twice() {
         let mut ex = guard(&limits(), 31 * GIB);
         done(&create(&mut ex, "key-a", "guest", "lab"));
         *ex.backend.answers.lock().unwrap() = with(answers(free), "/kvm/vmList", vms.clone());
+        // Without the setting, a reported figure alone earns nothing.
+        let out = create(&mut ex, "key-b", "one", "web");
+        assert_eq!(matches!(out, Outcome::Ok { .. }), free == 11 * GIB, "{vms}");
+        if free == 11 * GIB {
+            continue;
+        }
+        ex.backend.limits = serde_json::from_value(credit.clone()).unwrap();
         let out = create(&mut ex, "key-b", "one", "web");
         assert_eq!(matches!(out, Outcome::Ok { .. }), fits, "{vms}: {out:?}");
     }
@@ -571,6 +594,8 @@ fn unusable_limits_are_refused() {
         ("/max_memory_mib", json!(0)),
         ("/max_cpu_millis", json!(0)),
         ("/memory_reserve_mib", json!(0)),
+        ("/vm_overhead_mib", json!(0)),
+        ("/service_storage_mib", json!(31)),
         ("/free_percent", json!(0)),
         ("/free_percent", json!(100)),
         ("/compose_volume", json!("volume2")),
@@ -583,4 +608,138 @@ fn unusable_limits_are_refused() {
         bad.max_age_seconds = age;
         assert!(bad.validate().is_err());
     }
+}
+
+#[test]
+fn a_volume_that_is_short_stops_growth_anywhere() {
+    let mut ex = guard(&limits(), 31 * GIB);
+    done(&create(&mut ex, "key-a", "guest", "lab"));
+    // The VM was promised 20 GiB on volume9, and 200 must stay.
+    let edge = 220 * GIB;
+    for (free, fits) in [
+        (json!(edge - 1), false),
+        (Value::Null, false),
+        (json!(edge), true),
+    ] {
+        let pointer = "/volumes/result/1/available";
+        *ex.backend.answers.lock().unwrap() = with(answers(31 * GIB), pointer, free);
+        let out = create(&mut ex, "key-b", "one", "web");
+        assert_eq!(matches!(out, Outcome::Ok { .. }), fits, "{out:?}");
+    }
+    // Nor may anything grow once a volume is over its own limit.
+    let lower = with(limits(), "/volumes/volume9", json!(20 * 1024 - 1));
+    ex.backend.limits = serde_json::from_value(lower).unwrap();
+    let out = create(&mut ex, "key-b", "two", "web");
+    refused(&out, RefusalCode::QuotaExceeded, "storage limit");
+}
+
+#[test]
+fn volumes_left_behind_keep_their_room() {
+    // Room for one `web` and the 968 MiB volume of another, less one.
+    let limits = with(limits(), "/volumes/volume1", json!(1967));
+    let mut ex = guard(&limits, 31 * GIB);
+    done(&create(&mut ex, "key-a", "one", "web"));
+    done(&ask(
+        &mut ex,
+        "key-a",
+        "compose.remove",
+        "one",
+        &Value::Null,
+    ));
+    assert!(ex.ownership.reservations.is_empty());
+    let left: Vec<_> = ex.ownership.left_behind.values().collect();
+    assert_eq!((left[0].storage_mib, left[0].memory_mib), (968, 0));
+    for key in ["key-a", "key-b"] {
+        let out = create(&mut ex, key, "one", "web");
+        refused(&out, RefusalCode::QuotaExceeded, "storage limit");
+    }
+    // It survives being written down, and a second one adds to it.
+    let saved = serde_json::to_string(&ex.ownership).unwrap();
+    ex.ownership = serde_json::from_str(&saved).unwrap();
+    ex.backend.limits = serde_json::from_value(self::limits()).unwrap();
+    done(&create(&mut ex, "key-a", "one", "web"));
+    done(&ask(
+        &mut ex,
+        "key-a",
+        "compose.remove",
+        "one",
+        &Value::Null,
+    ));
+    assert_eq!(ex.ownership.left_behind.len(), 2);
+    // A VM's disks go with it.
+    done(&create(&mut ex, "key-a", "guest", "lab"));
+    done(&ask(&mut ex, "key-a", "vm.retire", "guest", &Value::Null));
+    assert_eq!(ex.ownership.left_behind.len(), 2);
+}
+
+#[test]
+fn an_unresolved_update_without_a_reservation_stops_all_growth() {
+    let lost = || Some(Refusal::new(RefusalCode::BackendError, "no answer"));
+    let to = json!({"template": "big"});
+    for (action, params) in [("compose.update", &to), ("compose.start", &Value::Null)] {
+        let mut ex = guard(&limits(), 31 * GIB);
+        done(&create(&mut ex, "key-a", "one", "web"));
+        *ex.backend.next.lock().unwrap() = lost();
+        let _ = ask(&mut ex, "key-a", action, "one", params);
+        // Both are accounted for: a start is given nothing new, and says so.
+        done(&create(&mut ex, "key-b", "two", "web"));
+        // One from before the guard recorded either is not trusted.
+        let pending = ex.ownership.updating_projects.get_mut(&id("one")).unwrap();
+        pending.reserved = None;
+        pending.start = false;
+        let out = create(&mut ex, "key-b", "three", "web");
+        refused(&out, RefusalCode::Conflict, "no recorded reservation");
+    }
+}
+
+#[test]
+fn a_raised_snapshot_limit_does_not_apply_to_vms_made_before() {
+    let mut ex = guard(&limits(), 31 * GIB);
+    done(&create(&mut ex, "key-a", "guest", "lab"));
+    ex.backend.vm.max_snapshots_per_vm = 2;
+    let revert = json!({"snapshot": "nas-guest_1"});
+    for (action, params) in [("vm.snapshot", &Value::Null), ("vm.revert", &revert)] {
+        let out = ask(&mut ex, "key-a", action, "guest", params);
+        refused(&out, RefusalCode::QuotaExceeded, "more snapshots");
+    }
+    done(&ask(&mut ex, "key-a", "vm.start", "guest", &Value::Null));
+    done(&create(&mut ex, "key-a", "later", "lab"));
+    done(&ask(&mut ex, "key-a", "vm.snapshot", "later", &Value::Null));
+}
+
+#[test]
+fn a_crash_leaves_every_owners_room_on_disk() {
+    let dir = std::env::temp_dir().join(format!("guard-capacity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let file = || crate::ownership::OwnershipFile::new(dir.join("ledger.json"));
+    file().save(&Ownership::default()).unwrap();
+    let limits = with(limits(), "/max_memory_mib", json!(4096));
+    let open = || {
+        let mut ex = guard(&limits, 31 * GIB);
+        ex.ownership = file().load().unwrap();
+        ex.ownership_file = Some(file());
+        ex
+    };
+    let lost = || Some(Refusal::new(RefusalCode::BackendError, "no answer"));
+    let mut ex = open();
+    done(&create(&mut ex, "key-a", "one", "web"));
+    // An update of A's to 2 GiB and a create of B's, neither answered.
+    *ex.backend.next.lock().unwrap() = lost();
+    let to = json!({"template": "big"});
+    let _ = ask(&mut ex, "key-a", "compose.update", "one", &to);
+    *ex.backend.next.lock().unwrap() = lost();
+    let _ = create(&mut ex, "key-b", "two", "web");
+    let before = ex.ownership.clone();
+    drop(ex);
+
+    let mut ex = open();
+    assert_eq!(ex.ownership, before);
+    for key in ["key-a", "key-b"] {
+        let out = create(&mut ex, key, "three", "web");
+        refused(&out, RefusalCode::QuotaExceeded, "memory limit");
+    }
+    assert!(ex.backend.sent.lock().unwrap().is_empty());
+    assert_eq!(open().ownership, before);
+    std::fs::remove_dir_all(dir).unwrap();
 }

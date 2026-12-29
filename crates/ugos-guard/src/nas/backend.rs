@@ -10,13 +10,16 @@
 //! is answered from the guard's own record) or a request for a disabled area
 //! never reads the credentials file or opens a connection.
 
+use std::future::Future;
+use std::pin::Pin;
+
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 use ugos_client::UgosClient;
 use ugos_client::ops::telemetry;
 
 use crate::action::Action;
-use crate::backend::{Backend, Context, Done};
+use crate::backend::{Backend, Context, Done, Headroom};
 use crate::capacity::{self, CapacityConfig, Reservation};
 use crate::config::NasTarget;
 use crate::id::{ResourceKind, ResourceRef};
@@ -127,6 +130,25 @@ pub fn inventory(ctx: &Context<'_>, kind: ResourceKind) -> Value {
     json!({ "kind": kind, "items": items })
 }
 
+/// Takes new readings and does the whole check again.
+#[derive(Debug)]
+struct Again<'a> {
+    backend: &'a UgosBackend,
+    request: &'a Request,
+    ownership: &'a Ownership,
+}
+
+impl Headroom for Again<'_> {
+    fn check(&self) -> Pin<Box<dyn Future<Output = Result<(), Refusal>> + Send + '_>> {
+        Box::pin(async {
+            self.backend
+                .reserve(self.request, self.ownership)
+                .await
+                .map(drop)
+        })
+    }
+}
+
 impl Backend for UgosBackend {
     async fn exists(&self, resource: &ResourceRef) -> Result<bool, Refusal> {
         let area = lookup_area(resource)?;
@@ -157,6 +179,15 @@ impl Backend for UgosBackend {
     async fn execute(&self, ctx: Context<'_>) -> Result<Done, Refusal> {
         let area = area(&ctx.request.op);
         check_enabled(area, &self.vm, &self.compose)?;
+        let again = Again {
+            backend: self,
+            request: ctx.request,
+            ownership: ctx.ownership,
+        };
+        let ctx = Context {
+            headroom: Some(&again),
+            ..ctx
+        };
         match (&ctx.request.op, area) {
             (Action::InventoryList(p), _) => Ok(Done::result(inventory(&ctx, p.kind))),
             (Action::DiagnosticsRun, _) => {
@@ -300,7 +331,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use std::collections::BTreeSet;
-    use std::future::Future;
 
     use super::*;
     use crate::action::InventoryList;
@@ -422,6 +452,7 @@ mod tests {
             request: &request,
             managed: None,
             ownership: &ownership,
+            headroom: None,
         };
         let done = block_on(offline().execute(ctx)).unwrap();
         assert_eq!(
@@ -447,12 +478,14 @@ mod tests {
         let vm: VmConfig = serde_json::from_value(json!({"enabled": true})).unwrap();
         let limits = json!({"max_memory_mib": 1, "max_cpu_millis": 1,
             "memory_reserve_mib": 1, "free_percent": 20,
+            "vm_overhead_mib": 1, "service_storage_mib": 32,
             "compose_volume": "volume1", "volumes": {"volume1": 1}});
         let limits: CapacityConfig = serde_json::from_value(limits).unwrap();
         let mut full = Ownership::default();
         full.insert(managed(ResourceKind::Vm, "a", "worker-1"))
             .unwrap();
-        let size = json!({"memory_mib": 2, "cpu_millis": 1, "storage_mib": 1, "volume": "volume1"});
+        let size = json!({"memory_mib": 2, "cpu_millis": 1, "storage_mib": 1,
+            "volumes_mib": 0, "snapshots": 0, "volume": "volume1"});
         let size: Reservation = serde_json::from_value(size).unwrap();
         let _ = full.reservations.insert("vm:a".into(), size);
         let request = |op| Request {

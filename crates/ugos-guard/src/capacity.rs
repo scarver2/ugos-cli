@@ -13,11 +13,11 @@
 //! NAS is asked for anything, and stays there while a request is unresolved.
 //! A missing setting, reservation or reading refuses the request.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use ugos_client::types::telemetry::{
-    CapacitySnapshot, Measurement, MeasurementKind, Provider, RunState,
+    CapacitySnapshot, Measurement, MeasurementKind, Provider, RunState, Unit,
 };
 
 use crate::action::Action;
@@ -30,6 +30,9 @@ use crate::refusal::{Refusal, RefusalCode};
 use crate::request::Request;
 
 const MIB: u64 = 1024 * 1024;
+
+/// Least storage budgeted per service. Its logs alone may take 30 MB.
+pub const MIN_SERVICE_STORAGE: u64 = 32;
 
 /// Longest age of a reading the operator may allow, in seconds.
 pub const MAX_READING_AGE: u64 = 300;
@@ -55,6 +58,16 @@ pub struct CapacityConfig {
     pub volumes: BTreeMap<CanonicalId, u64>,
     /// The volume the Docker app keeps its named volumes on.
     pub compose_volume: CanonicalId,
+    /// Memory a VM takes on the NAS beyond what its guest is given, in MiB.
+    pub vm_overhead_mib: u64,
+    /// Storage budgeted for each Compose service's logs and the files it
+    /// writes outside a volume, in MiB, at least [`MIN_SERVICE_STORAGE`].
+    /// Docker enforces only the part for logs.
+    pub service_storage_mib: u64,
+    /// Whether memory a running VM is reported to hold is not expected again.
+    /// Off unless set: only for a NAS where that figure has been verified.
+    #[serde(default)]
+    pub credit_running_vms: bool,
     /// Oldest reading accepted, in seconds, 1 to [`MAX_READING_AGE`].
     #[serde(default = "default_age")]
     pub max_age_seconds: u64,
@@ -72,6 +85,12 @@ impl CapacityConfig {
         }
         if self.memory_reserve_mib == 0 {
             return Err("memory_reserve_mib must be above zero");
+        }
+        if self.vm_overhead_mib == 0 {
+            return Err("vm_overhead_mib must be above zero");
+        }
+        if self.service_storage_mib < MIN_SERVICE_STORAGE {
+            return Err("service_storage_mib must be 32 or more");
         }
         if !(1..=99).contains(&self.free_percent) {
             return Err("free_percent must be 1 to 99");
@@ -97,8 +116,27 @@ pub struct Reservation {
     pub cpu_millis: u64,
     /// Storage in MiB.
     pub storage_mib: u64,
+    /// The part of it that stays when the resource is removed: a project's
+    /// named volumes, which the guard never deletes.
+    pub volumes_mib: u64,
+    /// Snapshots it has room for, for a VM.
+    pub snapshots: u32,
     /// The volume that storage is on.
     pub volume: CanonicalId,
+}
+
+impl Reservation {
+    /// What is still taken once the resource itself is gone, if anything.
+    #[must_use]
+    pub fn left_behind(self) -> Option<Self> {
+        (self.volumes_mib > 0).then_some(Self {
+            memory_mib: 0,
+            cpu_millis: 0,
+            storage_mib: self.volumes_mib,
+            snapshots: 0,
+            ..self
+        })
+    }
 }
 
 fn over(why: &str) -> Refusal {
@@ -162,9 +200,11 @@ fn wanted(
             // Every snapshot can come to hold as much as the disk itself.
             let disks = u64::from(vm.max_snapshots_per_vm).saturating_add(1);
             return Ok(Some(Reservation {
-                memory_mib: t.memory_mib,
+                memory_mib: t.memory_mib.saturating_add(config.vm_overhead_mib),
                 cpu_millis: u64::from(t.vcpus).saturating_mul(1000),
                 storage_mib: t.disk_gib.saturating_mul(1024).saturating_mul(disks),
+                volumes_mib: 0,
+                snapshots: vm.max_snapshots_per_vm,
                 volume: t.storage.clone(),
             }));
         }
@@ -177,10 +217,15 @@ fn wanted(
         .get(template)
         .ok_or_else(|| unapproved(template))?;
     let usage = Usage::of(t);
+    let services = t.services.len() as u64;
     Ok(Some(Reservation {
         memory_mib: usage.memory_mib,
         cpu_millis: usage.cpu_millis,
-        storage_mib: usage.storage_mib,
+        storage_mib: usage
+            .storage_mib
+            .saturating_add(config.service_storage_mib.saturating_mul(services)),
+        volumes_mib: usage.storage_mib,
+        snapshots: 0,
         volume: config.compose_volume.clone(),
     }))
 }
@@ -204,18 +249,26 @@ impl Total {
     /// Everything on record. An unresolved update counts twice, as the old
     /// and as the new revision, because either or both may be there.
     fn of(ownership: &Ownership) -> Result<Self, Refusal> {
-        if ownership
+        let unaccounted = ownership
             .managed
             .keys()
             .any(|key| !ownership.reservations.contains_key(key))
-        {
+            || ownership
+                .updating_projects
+                .values()
+                .any(|p| p.reserved.is_none() && !p.start);
+        if unaccounted {
             return Err(Refusal::new(
                 RefusalCode::Conflict,
                 "a managed resource has no recorded reservation; an operator must reconcile it before anything may grow",
             ));
         }
         let mut total = Self::default();
-        ownership.reservations.values().for_each(|r| total.add(r));
+        ownership
+            .reservations
+            .values()
+            .chain(ownership.left_behind.values())
+            .for_each(|r| total.add(r));
         ownership
             .updating_projects
             .values()
@@ -231,7 +284,6 @@ pub struct Plan<'a> {
     config: &'a CapacityConfig,
     ownership: &'a Ownership,
     total: Total,
-    volumes: BTreeSet<CanonicalId>,
     /// What to record for the request before it is sent, if anything new.
     pub reservation: Option<Reservation>,
 }
@@ -267,13 +319,18 @@ pub fn plan<'a>(
     if let Some(new) = &reservation {
         total.add(new);
     }
-    let volumes: BTreeSet<_> = ownership
-        .reservations
-        .get(&request.resource.to_string())
-        .into_iter()
-        .chain(&reservation)
-        .map(|r| r.volume.clone())
-        .collect();
+    // The room for snapshots is what was recorded, whatever the limit is now.
+    if matches!(request.op, Action::VmSnapshot | Action::VmRevert(_)) {
+        let recorded = ownership
+            .reservations
+            .get(&request.resource.to_string())
+            .map_or(0, |r| r.snapshots);
+        if vm.max_snapshots_per_vm > recorded {
+            return Err(over(
+                "more snapshots are allowed now than this VM was given room for",
+            ));
+        }
+    }
 
     if total.memory_mib > config.max_memory_mib {
         return Err(over("this would pass the memory limit for all principals"));
@@ -281,23 +338,26 @@ pub fn plan<'a>(
     if total.cpu_millis > config.max_cpu_millis {
         return Err(over("this would pass the CPU limit for all principals"));
     }
-    for volume in &volumes {
-        let limit = config.volumes.get(volume).copied().unwrap_or(0);
-        if total.storage_mib.get(volume).copied().unwrap_or(0) > limit {
-            return Err(over("this would pass the storage limit for all principals"));
-        }
+    if total
+        .storage_mib
+        .iter()
+        .any(|(volume, mib)| *mib > config.volumes.get(volume).copied().unwrap_or(0))
+    {
+        return Err(over("this would pass the storage limit for all principals"));
     }
     Ok(Some(Plan {
         config,
         ownership,
         total,
-        volumes,
         reservation,
     }))
 }
 
+/// A current, measured number of bytes; nothing derived, assigned or set.
 fn bytes(m: &Measurement) -> Option<u64> {
-    m.current().and_then(serde_json::Number::as_u64)
+    (m.kind == MeasurementKind::Actual && m.unit == Unit::Bytes)
+        .then(|| m.current()?.as_u64())
+        .flatten()
 }
 
 /// Bytes the task manager's share of memory in use leaves of `total`.
@@ -307,6 +367,9 @@ fn bytes(m: &Measurement) -> Option<u64> {
     clippy::cast_sign_loss
 )]
 fn left_of(total: u64, used_percent: &Measurement) -> Option<u64> {
+    if used_percent.kind != MeasurementKind::Actual || used_percent.unit != Unit::Percent {
+        return None;
+    }
     let percent = used_percent.current()?.as_f64()?;
     (0.0..=100.0)
         .contains(&percent)
@@ -337,6 +400,9 @@ impl Plan<'_> {
     /// Containers get no such credit: their figure may include cache the NAS
     /// counts as available.
     fn held_by_vms(&self, snapshot: &CapacitySnapshot) -> u64 {
+        if !self.config.credit_running_vms {
+            return 0;
+        }
         let ids = |id: &str| {
             self.ownership
                 .managed
@@ -353,7 +419,7 @@ impl Plan<'_> {
                 let id = m.backend_id.as_deref().filter(|id| ids(id) == 1)?;
                 let mut found = snapshot.vms.iter().filter(|vm| vm.id == id);
                 let vm = found.next().filter(|vm| vm.state == RunState::Running)?;
-                if found.next().is_some() || vm.host_memory_used.kind != MeasurementKind::Actual {
+                if found.next().is_some() {
                     return None;
                 }
                 let given = self.ownership.reservations.get(key)?.memory_mib;
@@ -378,11 +444,13 @@ impl Plan<'_> {
             .all(|p| self.fresh(snapshot, p, now))
             .then(|| {
                 let sampled = u64::try_from(host.memory_used_percent.sampled_at?).ok()?;
-                if now.abs_diff(sampled) > self.config.max_age_seconds {
+                // One from the future says that a clock is wrong.
+                if now.checked_sub(sampled)? > self.config.max_age_seconds {
                     return None;
                 }
-                let left = left_of(bytes(&host.memory_total)?, &host.memory_used_percent)?;
-                Some(bytes(&host.memory_available)?.min(left))
+                let total = bytes(&host.memory_total).filter(|total| *total > 0)?;
+                let free = total.checked_sub(bytes(&host.memory_used)?)?;
+                Some(free.min(left_of(total, &host.memory_used_percent)?))
             })
             .flatten()
             .ok_or_else(|| unread("memory"))?;
@@ -396,7 +464,8 @@ impl Plan<'_> {
             return Err(over("the NAS does not have enough memory left"));
         }
 
-        for id in &self.volumes {
+        // Every volume anything is on, since all of them were promised room.
+        for (id, mib) in &self.total.storage_mib {
             let mut found = snapshot.volumes.iter().filter(|v| v.id == id.as_str());
             let (total, free) = found
                 .next()
@@ -408,13 +477,7 @@ impl Plan<'_> {
                 .ok_or_else(|| unread("storage"))?;
             // How much of it is already written is not known, so all of it
             // is still expected.
-            let growth = self
-                .total
-                .storage_mib
-                .get(id)
-                .copied()
-                .unwrap_or(0)
-                .saturating_mul(MIB);
+            let growth = mib.saturating_mul(MIB);
             let left = u128::from(free.saturating_sub(growth)) * 100;
             if free < growth || left < u128::from(total) * u128::from(self.config.free_percent) {
                 return Err(over("the NAS does not have enough storage left"));

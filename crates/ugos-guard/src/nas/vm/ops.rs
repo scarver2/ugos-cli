@@ -177,10 +177,10 @@ pub async fn run<H: Hypervisor>(
         ));
     }
     match op {
-        Action::VmStart => start(hv, config, managed).await,
+        Action::VmStart => start(hv, config, ctx, managed).await,
         Action::VmStop(p) => stop(hv, config, managed, p).await,
-        Action::VmSnapshot => snapshot(hv, config, managed).await,
-        Action::VmRevert(p) => revert(hv, config, managed, p).await,
+        Action::VmSnapshot => snapshot(hv, config, ctx, managed).await,
+        Action::VmRevert(p) => revert(hv, config, ctx, managed, p).await,
         Action::VmRetire => retire(hv, config, managed, ctx.ownership).await,
         _ => Err(Refusal::new(
             RefusalCode::InvalidRequest,
@@ -292,6 +292,7 @@ async fn create<H: Hypervisor>(
 
     // An external client may win the race for the display name. Never
     // infer ownership from it, even when the create response is lost.
+    ctx.check_headroom().await?;
     let backend = hv.create(&body).await?;
     if backend.trim().is_empty() || before.iter().any(|vm| vm.vir_name == backend) {
         return Err(Refusal::new(
@@ -376,6 +377,7 @@ async fn placement<H: Hypervisor>(hv: &H, template: &VmTemplate) -> Result<Image
 async fn start<H: Hypervisor>(
     hv: &H,
     config: &VmConfig,
+    ctx: Context<'_>,
     managed: &Managed,
 ) -> Result<Done, Refusal> {
     let (vm, backend) = current(hv, config, managed).await?;
@@ -387,6 +389,7 @@ async fn start<H: Hypervisor>(
             json!({"changed": false}),
         ));
     }
+    ctx.check_headroom().await?;
     hv.start(&vm).await?;
     Ok(result(
         managed,
@@ -423,6 +426,7 @@ async fn stop<H: Hypervisor>(
 async fn snapshot<H: Hypervisor>(
     hv: &H,
     config: &VmConfig,
+    ctx: Context<'_>,
     managed: &Managed,
 ) -> Result<Done, Refusal> {
     let (vm, backend) = current(hv, config, managed).await?;
@@ -437,6 +441,7 @@ async fn snapshot<H: Hypervisor>(
             ),
         ));
     }
+    ctx.check_headroom().await?;
     let display = hv.snapshot(&vm).await?;
     let after = hv.snapshots(&backend).await?;
     let mut candidates = after.iter().filter(|snap| {
@@ -462,6 +467,7 @@ async fn snapshot<H: Hypervisor>(
 async fn revert<H: Hypervisor>(
     hv: &H,
     config: &VmConfig,
+    ctx: Context<'_>,
     managed: &Managed,
     p: &VmRevert,
 ) -> Result<Done, Refusal> {
@@ -475,6 +481,7 @@ async fn revert<H: Hypervisor>(
             "no room for the snapshot taken before a revert; retire the VM or raise the limit",
         ));
     }
+    ctx.check_headroom().await?;
     hv.revert(&backend, &target.name, first).await?;
     Ok(result(
         managed,

@@ -60,6 +60,9 @@ pub struct PendingUpdate {
     /// What the new revision is given, beside what the old one was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved: Option<Reservation>,
+    /// Whether this is a start, which is given nothing new.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start: bool,
 }
 
 /// Managed and protected resources.
@@ -84,6 +87,11 @@ pub struct Ownership {
     /// What each managed resource was given, written before it was requested.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reservations: BTreeMap<String, Reservation>,
+    /// Storage of volumes that removed projects left behind, by project and
+    /// the request that made it. It counts until an operator has made sure
+    /// the volumes are gone and takes the entry out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub left_behind: BTreeMap<String, Reservation>,
 }
 
 fn key(resource: &ResourceRef) -> String {
@@ -163,7 +171,14 @@ impl Ownership {
     /// Forget a managed resource after it was removed.
     pub fn remove(&mut self, resource: &ResourceRef) -> Option<Managed> {
         let record = self.managed.remove(&key(resource))?;
-        let _ = self.reservations.remove(&key(resource));
+        if let Some(left) = self
+            .reservations
+            .remove(&key(resource))
+            .and_then(Reservation::left_behind)
+        {
+            let made = format!("{resource}#{}", record.created_by_request);
+            let _ = self.left_behind.insert(made, left);
+        }
         if resource.kind == crate::id::ResourceKind::Vm {
             let _ = self.vm_allocations.remove(&resource.id);
             if let Some(id) = &record.backend_id {

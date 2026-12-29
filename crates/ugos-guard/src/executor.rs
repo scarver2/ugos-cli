@@ -336,6 +336,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
                 request: &request,
                 managed: managed.as_ref(),
                 ownership: view,
+                headroom: None,
             })
             .await;
 
@@ -460,6 +461,7 @@ impl<B: Backend, G: GrantVerifier> Executor<B, G> {
                     request: request.request_id.clone(),
                     template,
                     reserved,
+                    start: matches!(request.op, crate::action::Action::ComposeStart),
                 },
             );
             return self.replace_ownership(next).map(Some);

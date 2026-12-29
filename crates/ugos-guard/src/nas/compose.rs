@@ -854,6 +854,7 @@ async fn create<A: ProjectApi + Sync>(
         template: Some(template),
     };
 
+    ctx.check_headroom().await?;
     api.create(&name, &path, &content).await.map_err(|_| {
         Refusal::new(
             RefusalCode::BackendError,
@@ -1005,7 +1006,7 @@ async fn operate<A: ProjectApi + Sync>(
         r
     })?;
     if matches!(ctx.request.op, Action::ComposeStart) {
-        return start::start(api, config, &now).await;
+        return start::start(api, config, ctx, &now).await;
     }
     if matches!(ctx.request.op, Action::ComposeRestart) {
         return Err(start::no_restart());
