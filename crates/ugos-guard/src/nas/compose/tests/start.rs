@@ -12,7 +12,7 @@ impl FakeNas {
         after.map_or(Ok(()), |f| f(self, name))
     }
 
-    fn change(&self, name: &str, f: impl FnOnce(&mut ComposeProject)) {
+    pub fn change(&self, name: &str, f: impl FnOnce(&mut ComposeProject)) {
         f(self.projects.lock().unwrap().get_mut(name).unwrap());
     }
 
@@ -126,6 +126,47 @@ fn a_job_seen_running_and_then_finished_is_proven_and_one_never_seen_is_not() {
     let out = start(&mut ex, "r");
     assert_eq!(code(&out), Some(RefusalCode::BackendError));
     assert_pending(&mut ex, calls, "half started");
+}
+
+#[test]
+fn a_job_is_finished_only_after_five_identical_looks() {
+    let (up, one, other, none) = ((1, 2), (2, 1), (3, 1), (2, 0));
+    let settled: [&[(i64, i64)]; 3] = [
+        &[up, one, one, one, one, one],
+        &[up, none, none, none, none, none],
+        // Changing at first, then the same five times.
+        &[up, one, none, other, one, one, one, one, one],
+    ];
+    let moving: [&[(i64, i64)]; 4] = [
+        // Never more than four alike: the count changes, the status changes,
+        // or it runs in full again in between.
+        &[up, one, none, one, none, one, none, one, none, one],
+        &[up, one, other, one, other, one, other, one, other, one],
+        &[up, one, one, one, one, none, none, none, none, one],
+        &[up, one, one, one, one, up, one, one, one, one],
+    ];
+    for (proven, looks) in settled
+        .iter()
+        .map(|l| (true, l))
+        .chain(moving.iter().map(|l| (false, l)))
+    {
+        let mut ex = stopped();
+        let calls = sent(&ex);
+        let states = looks.to_vec();
+        *ex.backend.api.after.lock().unwrap() = Some(Box::new(move |nas, _| {
+            nas.states.lock().unwrap().extend(states);
+            Ok(())
+        }));
+        let out = start(&mut ex, "r");
+        if proven {
+            let last = looks[looks.len() - 1].1;
+            assert_eq!(result(out)["running"], last, "{looks:?}");
+            assert!(ex.ownership.updating_projects.is_empty());
+        } else {
+            assert_eq!(code(&out), Some(RefusalCode::BackendError), "{looks:?}");
+            assert_pending(&mut ex, calls, &format!("{looks:?}"));
+        }
+    }
 }
 
 #[test]

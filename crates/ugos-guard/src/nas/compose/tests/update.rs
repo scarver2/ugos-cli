@@ -54,6 +54,13 @@ pub enum Script {
 impl FakeNas {
     /// Time passes: a change that was still under way may land.
     pub fn tick(&self) {
+        let next = self.states.lock().unwrap().pop_front();
+        if let Some((status, running)) = next {
+            self.change("guard-p1", |p| {
+                p.status = status;
+                p.run_container_sum = running;
+            });
+        }
         let mut later = self.later.lock().unwrap();
         if let Some((left, _)) = later.as_mut() {
             *left -= 1;

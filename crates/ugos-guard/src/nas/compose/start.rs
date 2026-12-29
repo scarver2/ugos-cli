@@ -12,8 +12,8 @@
 //! stays pending in the ownership record, like after an ambiguous update.
 //!
 //! A restart has no such evidence: the project runs before and after, and UGOS
-//! reports no start times. `compose.restart` is therefore refused; a stop and
-//! a start do the same and can be proven.
+//! reports no start times. `compose.restart` is therefore refused; a stop
+//! and then a start are two calls that each show a change instead.
 
 use serde_json::json;
 use ugos_client::types::docker::ComposeProject;
@@ -27,7 +27,7 @@ use crate::refusal::Refusal;
 
 /// Looks in a row at all containers running that prove a start.
 const RUNNING_READS: u32 = 2;
-/// Looks in a row, once all containers ran, that prove some finished.
+/// Identical looks in a row, once all containers ran, that prove some finished.
 const FINISHED_READS: u32 = 5;
 
 /// The refusal of every restart. Nothing is sent.
@@ -90,12 +90,20 @@ pub(super) async fn start<A: ProjectApi + Sync>(
 
     api.start(name).await.map_err(|_| uncertain("the start"))?;
     let (mut running, mut finished, mut ran) = (0, 0, false);
+    let mut last = None;
     for _ in 0..SETTLE_READS {
         api.pause().await;
         let Ok(project) = look(api, before, before.template, &images, same).await else {
             (running, finished, ran) = (0, 0, false);
+            last = None;
             continue;
         };
+        // Counts that still change show a project that has not settled.
+        let state = Some((project.status, project.run_container_sum));
+        if state != last {
+            finished = 0;
+        }
+        last = state;
         if is_running(&project) {
             (running, finished, ran) = (running + 1, 0, true);
         } else {

@@ -222,7 +222,7 @@ only proof removes the mark:
 
 - **What counts:** the guard saw every container stopped before the call, and
   sees all of them running after it, twice in a row. For a job, once is enough
-  if it then stays finished for five looks. The answer says how many run.
+  if the next five looks in a row then show the same status and running count. The answer says how many run.
 - **What does not:** a look that finds the project as it was before the call. A
   job that is over before the guard's first look, two seconds after the call,
   is therefore never proven.
@@ -238,7 +238,10 @@ call itself.
 
 **A restart is always refused,** and nothing is sent. The project runs before
 and after it, and UGOS reports no start times, so nothing would show that it
-happened. A stop and then a start do the same and can be proven.
+happened. A stop and then a start each show a change instead. They are not yet
+a proven replacement: a stop that acts late could end the project again after
+the start. Do not use the pair routinely before the
+[**One stop** gate](#what-is-proven-offline-and-what-is-not) is met.
 
 **Projects from before the guard turned pulling off** cannot be started. Their
 stored Compose file may still allow a pull, and the guard cannot read it. The
@@ -588,6 +591,10 @@ of these gates must be met. The code and its offline tests cannot meet them:
 - **One start.** Show that `StartProject` acts at most once per call, and that
   a call which seems finished cannot act later, also after an error, a lost
   connection or a Docker app restart.
+- **One stop.** Show that `StopProject` acts at most once per call, and that a
+  call which seems finished cannot act later, for example on a project that was
+  started again since. Until then, a stop followed by a start is not a proven
+  restart and not for routine use.
 - **No pull.** Show that UGOS honours `pull_policy: never` in `CreateProject`,
   `StartProject` and `UpdateProject`.
 - **A tested recovery procedure** for a pending update.

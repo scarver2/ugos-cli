@@ -141,6 +141,8 @@ struct FakeNas {
     local_fails_after: Mutex<Option<usize>>,
     /// A project state that lands after so many pauses.
     later: Mutex<Option<(u32, ComposeProject)>>,
+    /// Status and running count of `guard-p1` after each coming pause.
+    states: Mutex<VecDeque<(i64, i64)>>,
     /// What the next create or start does once it did its work.
     after: Mutex<Option<start::After>>,
 }
