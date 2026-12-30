@@ -465,7 +465,9 @@ impl UgosGuardMcp {
         self.send(ops::compose_update(&p), p.grant.as_deref()).await
     }
 
-    #[tool(description = "Start a guard-managed Compose project you own.")]
+    #[tool(
+        description = "Start a stopped guard-managed Compose project you own. If its services are not seen going from stopped to running, it stays pending for an operator."
+    )]
     async fn ugos_guard_compose_start(&self, Parameters(p): Parameters<IdParam>) -> String {
         self.send(ops::compose_start(&p), p.grant.as_deref()).await
     }
@@ -475,7 +477,9 @@ impl UgosGuardMcp {
         self.send(ops::compose_stop(&p), p.grant.as_deref()).await
     }
 
-    #[tool(description = "Restart a guard-managed Compose project you own.")]
+    #[tool(
+        description = "Always refused: a restart of a guard-managed Compose project cannot be verified. Stop the project, then start it."
+    )]
     async fn ugos_guard_compose_restart(&self, Parameters(p): Parameters<IdParam>) -> String {
         self.send(ops::compose_restart(&p), p.grant.as_deref())
             .await

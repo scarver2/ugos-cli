@@ -6,6 +6,7 @@
     clippy::needless_pass_by_value
 )]
 
+mod start;
 mod update;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -38,6 +39,7 @@ fn config_json() -> Value {
     json!({
         "enabled": true,
         "images": [NGINX, REDIS],
+        "image_ids": {NGINX: update::image_id(NGINX), REDIS: update::image_id(REDIS)},
         "templates": {
             "web-cache": {
                 "description": "a web server and a cache",
@@ -139,6 +141,10 @@ struct FakeNas {
     local_fails_after: Mutex<Option<usize>>,
     /// A project state that lands after so many pauses.
     later: Mutex<Option<(u32, ComposeProject)>>,
+    /// Status and running count of `guard-p1` after each coming pause.
+    states: Mutex<VecDeque<(i64, i64)>>,
+    /// What the next create or start does once it did its work.
+    after: Mutex<Option<start::After>>,
 }
 
 struct FakeLog(std::vec::IntoIter<String>);
@@ -227,7 +233,7 @@ impl ProjectApi for FakeNas {
         if self.fail_create {
             return Err("compose up failed".into());
         }
-        Ok(())
+        self.then(name)
     }
 
     async fn start(&self, name: &str) -> Result<(), String> {
@@ -236,7 +242,7 @@ impl ProjectApi for FakeNas {
             p.status = 1;
             p.run_container_sum = p.container_sum;
         }
-        Ok(())
+        self.then(name)
     }
 
     async fn update(&self, name: &str, content: &str) -> Result<(), String> {
@@ -270,11 +276,10 @@ impl ProjectApi for FakeNas {
 
     async fn stop(&self, name: &str) -> Result<(), String> {
         self.call(format!("stop {name}"));
-        Ok(())
-    }
-
-    async fn restart(&self, name: &str) -> Result<(), String> {
-        self.call(format!("restart {name}"));
+        if let Some(p) = self.projects.lock().unwrap().get_mut(name) {
+            p.status = 0;
+            p.run_container_sum = 0;
+        }
         Ok(())
     }
 
@@ -325,7 +330,11 @@ fn principal(name: &str, roles: &[Role]) -> Principal {
     }
 }
 
+/// The NAS holds every approved image unless the test already loaded some.
 fn executor_with(api: FakeNas, config: ComposeConfig, audit: AuditLog) -> Executor<Nas> {
+    if api.local.lock().unwrap().is_empty() {
+        *api.local.lock().unwrap() = config.image_ids.values().cloned().collect();
+    }
     let mut identities = IdentityMap::default();
     for (key, p) in [
         ("key-a", principal("worker-a", &[Role::DevOperator])),
@@ -411,7 +420,7 @@ fn fixture_config_loads_and_renders_only_guard_keys() {
         &id("r1"),
     );
     let ports = BTreeMap::from([("http".to_owned(), 20_001)]);
-    let text = render(template, &names, &ports, false);
+    let text = render(template, &names, &ports);
     let doc: Value = serde_json::from_str(&text).unwrap();
 
     assert_eq!(doc["name"], "guard-p1");
@@ -749,7 +758,7 @@ fn owned_project_lifecycle() {
     for (rid, action) in [
         ("r3", "compose.start"),
         ("r4", "compose.stop"),
-        ("r5", "compose.restart"),
+        ("r5", "compose.start"),
     ] {
         let _ = result(send(&mut ex, "key-a", rid, "p1", simple(action)));
     }
@@ -766,7 +775,7 @@ fn owned_project_lifecycle() {
             "create guard-p1",
             "start guard-p1",
             "stop guard-p1",
-            "restart guard-p1",
+            "start guard-p1",
             "remove guard-p1"
         ]
     );
@@ -953,7 +962,7 @@ fn a_33_service_project_runs_its_lifecycle_within_quota() {
         serde_json::from_str(contents.values().next().unwrap()).unwrap()
     };
     assert_eq!(written["services"].as_object().unwrap().len(), 33);
-    for (i, action) in ["start", "status", "restart", "stop"].iter().enumerate() {
+    for (i, action) in ["start", "status", "stop", "start"].iter().enumerate() {
         let op = simple(&format!("compose.{action}"));
         let _ = result(send(&mut ex, "key-a", &format!("op{i}"), "p1", op));
     }

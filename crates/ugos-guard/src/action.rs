@@ -175,7 +175,8 @@ pub enum Action {
     /// Stop the project.
     #[serde(rename = "compose.stop")]
     ComposeStop,
-    /// Restart the project.
+    /// Restart the project. Always refused, because UGOS reports nothing that
+    /// would show it happened.
     #[serde(rename = "compose.restart")]
     ComposeRestart,
     /// The project's state.
