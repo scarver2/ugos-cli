@@ -131,6 +131,45 @@ There is deliberately no APT signing key and no R2 credential here. Everything
 the archive needs sits in its own protected environment, and the only thing
 this repository may do is knock.
 
+## The guard is not released yet
+
+`ugos-guard` is in none of the channels above. CI proves on every pull request
+that it can be built and packed for a NAS, and stops there: nothing is
+uploaded, published or installed.
+
+- **C library.** `ubuntu-latest` has a newer GLIBC than UGOS, whose Debian 12
+  base has 2.36, so a binary built there might not start. The `guard-artifact`
+  job builds in a Debian 12 image pinned by digest, and
+  `scripts/release/guard-artifact.sh check` refuses a binary that needs more
+  than GLIBC 2.36, or a shared library other than the C library's own and
+  `libgcc_s`.
+- **Set.** `pack` writes the archive, `provenance.json` (commit, tree,
+  `Cargo.lock` digest, build image, toolchain, digests) and `SHA256SUMS` over
+  both. It refuses a source tree with uncommitted changes, another build image
+  and another toolchain.
+- **Signature.** One cosign bundle over `SHA256SUMS`. `verify` accepts exactly
+  one kind of signer, a public key file, and passes no other option on.
+- **Verification.** `verify` copies the four plain files first and works on the
+  copy. It checks the signature before it believes anything else, reads the one
+  plain file out of the archive without unpacking it, checks that binary, and
+  writes it to a new file, never over or through anything that has that name.
+  That file is the one to use. Give a directory that nobody else can write to.
+- **Provenance.** `verify` works out the whole of `provenance.json` again, from
+  the commit it was told to expect and its own clone, and wants the same bytes.
+- **Tests.** `scripts/tests/guard_artifact.sh` signs with a key made for the run
+  and shows that altered and invalid sets are refused, also well-signed ones.
+
+What is not shown:
+
+- **That the build happened as stated.** Image and toolchain are checked
+  against what this repository expects, but that they were used is the word of
+  whoever signs. The CI test is not an independent attestation.
+- **Who may sign.** Verifying against a key file is not a release trust policy:
+  it accepts whoever holds that key, and the test key stands for no one. A real
+  release needs a decision about the signing identity and the channel first, and
+  its own mode in `verify`.
+- That two builds give the same binary, or that the binary works on a NAS.
+
 ## Testing the packaging locally
 
 `build-deb.sh` runs outside CI. On a machine without `dpkg-deb`, a container
