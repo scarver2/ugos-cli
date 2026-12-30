@@ -106,12 +106,15 @@ pub fn unix_utc(text: &str) -> Result<i64> {
     let (date, clock) = text.trim().split_once(' ').ok_or_else(bad)?;
     let [year, month, day] = triple(date, '-').ok_or_else(bad)?;
     let [hour, minute, second] = triple(clock, ':').ok_or_else(bad)?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
+    let leap = year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(bad()),
+    };
+    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 || second > 59 {
         return Err(bad());
     }
     let (year, shifted) = if month <= 2 {
