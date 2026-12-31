@@ -11,7 +11,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use ugos_guard::action::{ComposeCreate, InventoryList, VmCreate, VmRevert, VmStop};
+use ugos_guard::action::{
+    ComposeCreate, ComposeLogs, ComposeUpdate, InventoryList, VmCreate, VmRevert, VmStop,
+};
 use ugos_guard::client::{self, Operation};
 use ugos_guard::id::CanonicalId;
 use ugos_guard::transport::GuardCommand;
@@ -91,10 +93,23 @@ pub fn operation(action: &GuardAction) -> Result<Option<Operation>> {
                     ports: parse_ports(ports)?,
                 }),
             )?,
+            GuardComposeAction::Update { id, template } => compose(
+                id,
+                Action::ComposeUpdate(ComposeUpdate {
+                    template: canonical(template)?,
+                }),
+            )?,
             GuardComposeAction::Start { id } => compose(id, Action::ComposeStart)?,
             GuardComposeAction::Stop { id } => compose(id, Action::ComposeStop)?,
             GuardComposeAction::Restart { id } => compose(id, Action::ComposeRestart)?,
             GuardComposeAction::Status { id } => compose(id, Action::ComposeStatus)?,
+            GuardComposeAction::Logs { id, service, lines } => compose(
+                id,
+                Action::ComposeLogs(ComposeLogs {
+                    service: canonical(service)?,
+                    lines: *lines,
+                }),
+            )?,
             GuardComposeAction::Remove { id } => compose(id, Action::ComposeRemove)?,
         },
         GuardAction::Inventory { kind } => Operation::host(Action::InventoryList(InventoryList {
@@ -284,6 +299,11 @@ mod tests {
                 json!({"id": "web", "template": "stack-1", "ports": {"http": 18080}}),
             ),
             (
+                vec!["compose", "update", "web", "--template", "stack-2"],
+                "ugos_guard_compose_update",
+                json!({"id": "web", "template": "stack-2"}),
+            ),
+            (
                 vec!["compose", "start", "web"],
                 "ugos_guard_compose_start",
                 json!({"id": "web"}),
@@ -302,6 +322,24 @@ mod tests {
                 vec!["compose", "status", "web"],
                 "ugos_guard_compose_status",
                 json!({"id": "web"}),
+            ),
+            (
+                vec!["compose", "logs", "web", "--service", "app"],
+                "ugos_guard_compose_logs",
+                json!({"id": "web", "service": "app"}),
+            ),
+            (
+                vec![
+                    "compose",
+                    "logs",
+                    "web",
+                    "--service",
+                    "app",
+                    "--lines",
+                    "50",
+                ],
+                "ugos_guard_compose_logs",
+                json!({"id": "web", "service": "app", "lines": 50}),
             ),
             (
                 vec!["compose", "remove", "web"],

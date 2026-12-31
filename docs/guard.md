@@ -197,9 +197,13 @@ alone and why the guard's action list is closed.
 | Role | May |
 |---|---|
 | `observer` | `inventory.list`, `diagnostics.run`, `telemetry.snapshot`, `compose.status` |
-| `dev_operator` | the observer's actions, plus `vm.create`, `vm.start`, `vm.stop`, `vm.retire`, `compose.create`, `compose.start`, `compose.stop`, `compose.restart`, `compose.remove` |
+| `dev_operator` | the observer's actions, plus `vm.create`, `vm.start`, `vm.stop`, `vm.retire`, `compose.create`, `compose.update`, `compose.start`, `compose.stop`, `compose.restart`, `compose.logs`, `compose.remove` |
 | `resource_manager` | the dev operator's actions, plus `vm.snapshot`, `vm.revert` |
 | `administrator` | the resource manager's actions; held by the owner alone |
+
+`compose.logs` is a read, but application logs can hold secrets, so it comes
+with the role that owns projects and not with `observer`. See
+[guard-compose.md](guard-compose.md#logs).
 
 Every action except the host-wide reads acts on resources the principal
 owns. The administrator's actions on a resource it does not own need a
@@ -268,6 +272,8 @@ remote CLI and MCP clients independent of its operating system.
 | Observer creates, dev operator reverts, anyone acts on a foreign resource | `role_insufficient` / `foreign_resource` | `tests/negative.rs` |
 | The administrator acts on a foreign resource without a grant | `grant_required` | `tests/negative.rs` |
 | Any role, with or without a grant, touches a protected resource | `protected_resource`, first | `tests/negative.rs` |
+| A worker reads another's logs, or names a container instead of a service | `foreign_resource` / `invalid_request` | `src/nas/compose/tests.rs` |
+| A log floods the guard, never ends, or carries terminal codes | limits applied while reading; control characters replaced | `src/nas/compose/logs/tests.rs` |
 | A request is replayed, also after a restart | `replay`, rebuilt from the receipt chain | `tests/state_dir.rs` |
 | Two requests race the same record | the state lock serialises them; the second sees the first's create | `tests/state_dir.rs` |
 | A state file swapped for a link, or made writable by others | refused | `tests/state_dir.rs` |
