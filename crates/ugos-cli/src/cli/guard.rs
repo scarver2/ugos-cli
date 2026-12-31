@@ -156,7 +156,7 @@ pub enum GuardComposeAction {
         /// The project's id.
         id: String,
     },
-    /// Restart the project.
+    /// Always refused: stop the project, then start it.
     Restart {
         /// The project's id.
         id: String,

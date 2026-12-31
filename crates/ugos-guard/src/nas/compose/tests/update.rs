@@ -13,7 +13,7 @@ const NGINX2: &str = "docker.io/library/nginx:1.28@sha256:cccccccccccccccccccccc
 
 /// The image id the fake NAS reports for a pinned image. As on a real NAS,
 /// it is not the pinned digest.
-fn image_id(image: &str) -> String {
+pub fn image_id(image: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("sha256:{}", hex::encode(Sha256::digest(image)))
 }
@@ -54,6 +54,13 @@ pub enum Script {
 impl FakeNas {
     /// Time passes: a change that was still under way may land.
     pub fn tick(&self) {
+        let next = self.states.lock().unwrap().pop_front();
+        if let Some((status, running)) = next {
+            self.change("guard-p1", |p| {
+                p.status = status;
+                p.run_container_sum = running;
+            });
+        }
         let mut later = self.later.lock().unwrap();
         if let Some((left, _)) = later.as_mut() {
             *left -= 1;
@@ -173,7 +180,7 @@ impl FakeNas {
 }
 
 /// The fixture with a second revision of `web-cache` and approved ids.
-fn revisions() -> Value {
+pub fn revisions() -> Value {
     let mut v = config_json();
     v["images"] = json!([NGINX, NGINX2, REDIS]);
     v["image_ids"] = json!({
@@ -199,20 +206,12 @@ fn same_images() -> Value {
     v
 }
 
-/// What an update sends for a revision `create` rendered as `doc`.
-fn never_pulling(mut doc: Value) -> Value {
-    for service in doc["services"].as_object_mut().unwrap().values_mut() {
-        service["pull_policy"] = json!("never");
-    }
-    doc
-}
-
-fn reference(name: &str) -> ResourceRef {
+pub fn reference(name: &str) -> ResourceRef {
     ResourceRef::new(ResourceKind::ComposeProject, id(name))
 }
 
 /// Worker A's `p1`, created from `web-cache` and running.
-fn running_with(config: Value) -> Executor<Nas> {
+pub fn running_with(config: Value) -> Executor<Nas> {
     let mut ex = executor_with(
         FakeNas::default(),
         load(config).unwrap(),
@@ -291,8 +290,7 @@ fn an_update_moves_the_project_and_keeps_volumes_network_and_ports() {
     let second = ex.backend.api.doc("guard-p1");
     assert_eq!(second["services"]["web"]["image"], NGINX2);
     assert_eq!(second["services"]["web"]["pull_policy"], "never");
-    // Creating a project may still pull.
-    assert_eq!(first["services"]["web"]["pull_policy"], Value::Null);
+    assert_eq!(first["services"]["web"]["pull_policy"], "never");
     assert_eq!(
         second["services"]["web"]["ports"],
         json!([{"target": 8080, "published": "20001", "protocol": "tcp"}])
@@ -323,7 +321,7 @@ fn an_update_moves_the_project_and_keeps_volumes_network_and_ports() {
     let _ = result(send(&mut ex, "key-a", "s1", "p1", simple("compose.status")));
     let _ = result(send(&mut ex, "key-a", "u2", "p1", to("web-cache")));
     let third = ex.backend.api.doc("guard-p1");
-    assert_eq!(third, never_pulling(first));
+    assert_eq!(third, first);
     let removed = result(send(&mut ex, "key-a", "rm", "p1", simple("compose.remove")));
     assert_eq!(
         removed["volumes_left"],
@@ -686,10 +684,10 @@ fn an_update_that_lands_after_the_last_look_stays_pending() {
 
 #[test]
 fn an_update_is_refused_when_the_old_images_cannot_be_confirmed() {
-    // The first look is for the new images, the second for the old ones.
+    // Create and start look once each, then the update for the new images.
     let mut ex = running();
     let before = ex.ownership.clone();
-    *ex.backend.api.local_fails_after.lock().unwrap() = Some(1);
+    *ex.backend.api.local_fails_after.lock().unwrap() = Some(3);
     let out = update(&mut ex, "key-a", "u1", "p1");
     assert!(matches!(out, Outcome::Failed { .. }), "{out:?}");
     assert_eq!(ex.backend.api.mutations(), BEFORE);
@@ -697,7 +695,7 @@ fn an_update_is_refused_when_the_old_images_cannot_be_confirmed() {
 }
 
 /// Keep the ledger and the receipts of `ex` in a fresh directory.
-fn persist(ex: &mut Executor<Nas>, tag: &str) -> PathBuf {
+pub fn persist(ex: &mut Executor<Nas>, tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("compose-update-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
@@ -838,6 +836,8 @@ fn image_ids_must_be_digests_of_allowlisted_images() {
         v["image_ids"][image] = json!(value);
         assert!(load(v).is_err(), "{image} {value}");
     }
-    // A configuration from before revisions still loads.
-    assert!(config().image_ids.is_empty());
+    // A configuration without any still loads; status, stop and remove work.
+    let mut v = revisions();
+    let _ = v.as_object_mut().unwrap().remove("image_ids");
+    assert!(load(v).unwrap().image_ids.is_empty());
 }
