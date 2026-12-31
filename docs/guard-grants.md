@@ -203,7 +203,9 @@ Exit 3 indicates reconciliation work. Keep the report with the incident.
   precede a failed intent append. No action was dispatched for that spend.
   Preserve the ledger and reconcile the request with the owner. The nonce
   remains unavailable. A verified matching intent clears the pending link
-  on subsequent serving.
+  on subsequent serving. So does a refusal recorded after the spend, for
+  example because the NAS had no room: nothing was sent, but the grant is used
+  up and the request needs a new one.
 - An unfinished intent can mean that the action already took effect. A
   failed outcome write returns a failure with no receipt. Compare operator
   inventory, ownership and the verified intent before deciding whether

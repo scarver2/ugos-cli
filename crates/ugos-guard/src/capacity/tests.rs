@@ -96,6 +96,8 @@ struct Nas {
     vm: VmConfig,
     compose: ComposeConfig,
     answers: Mutex<Value>,
+    /// What it answers from the second look on, if anything else.
+    later: Mutex<Option<Value>>,
     /// Seconds ago the answers arrived.
     age: u64,
     /// What the next action ends in.
@@ -141,7 +143,16 @@ impl Backend for Nas {
         plan.headroom(&self.snapshot(), NOW)?;
         Ok(plan.reservation)
     }
+    /// Checks again with the record it is handed, like the real one.
     async fn execute(&self, ctx: Context<'_>) -> Result<Done, Refusal> {
+        let later = self.later.lock().unwrap().take();
+        if let Some(later) = later {
+            *self.answers.lock().unwrap() = later;
+        }
+        if let Err(mut refusal) = self.reserve(ctx.request, ctx.ownership).await {
+            refusal.create_not_sent = true;
+            return Err(refusal);
+        }
         self.sent.lock().unwrap().push(ctx.request.op.name());
         let next = self.next.lock().unwrap().take();
         if let Some(refusal) = next {
@@ -174,6 +185,7 @@ fn guard(limits: &Value, free: u64) -> Executor<Nas> {
             vm: vm(),
             compose: compose(),
             answers: Mutex::new(answers(free)),
+            later: Mutex::new(None),
             age: 0,
             next: Mutex::new(None),
             sent: Mutex::new(Vec::new()),
@@ -462,6 +474,32 @@ fn starts_and_other_growth_need_fresh_headroom_and_the_rest_does_not() {
     *ex.backend.answers.lock().unwrap() = answers(31 * GIB);
     let out = create(&mut ex, "key-a", "one", "web");
     refused(&out, RefusalCode::BackendError, "no capacity limits");
+}
+
+#[test]
+fn room_that_is_gone_by_the_second_look_sends_nothing_and_changes_nothing() {
+    let mut ex = guard(&limits(), 31 * GIB);
+    done(&create(&mut ex, "key-a", "one", "web"));
+    done(&create(&mut ex, "key-a", "guest", "lab"));
+    let (before, sent) = (ex.ownership.clone(), ex.backend.sent.lock().unwrap().len());
+    for (action, name, params) in [
+        ("compose.create", "two", json!({"template": "web"})),
+        ("compose.start", "one", Value::Null),
+        ("compose.update", "one", json!({"template": "big"})),
+        ("vm.create", "other", json!({"template": "lab"})),
+        ("vm.start", "guest", Value::Null),
+        ("vm.snapshot", "guest", Value::Null),
+    ] {
+        *ex.backend.answers.lock().unwrap() = answers(31 * GIB);
+        *ex.backend.later.lock().unwrap() = Some(answers(10 * GIB));
+        let out = ask(&mut ex, "key-a", action, name, &params);
+        let Outcome::Failed { refusal } = &out else {
+            panic!("{action}: {out:?}");
+        };
+        assert_eq!(refusal.code, RefusalCode::QuotaExceeded, "{action}");
+        assert_eq!(ex.ownership, before, "{action}");
+        assert_eq!(ex.backend.sent.lock().unwrap().len(), sent, "{action}");
+    }
 }
 
 #[test]

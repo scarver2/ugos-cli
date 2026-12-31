@@ -144,7 +144,8 @@ by creating over it.
   configuration blocks further creates for its owner until it is retired,
   even when its original allocation is known.
 - **Everyone together:** the total of all owners, and what the NAS has left, are
-  checked before every create, start, snapshot and revert. See
+  checked before every create, start, snapshot and revert. This comes before
+  the guard looks at the VM, so even a start of a running one can be refused. See
   [guard-capacity.md](guard-capacity.md).
 - **Host memory:** before creating, UGOS's `CheckResource` is asked whether
   the host can back the guest's memory. Anything but "fits" refuses with
@@ -193,6 +194,12 @@ Only a fresh, authorized retirement request may reconcile the recorded ID.
   case authorizes automatic cleanup. If an outcome write fails, the client
   receives an error even when the NAS action succeeded. Verify state and
   repair any incomplete log tail before reopening the guard.
+- **Unsettled snapshot or revert.** The VM is closed to every action, retirement
+  included, until an operator has reconciled it. `ugos-guard verify-audit` lists
+  it under `pending_vms` with `unsettled`. Without an intent nothing was sent.
+  With one, a snapshot may still appear. The guard has no command that settles
+  it, and this page gives no recovery procedure. One must be written and tested
+  before live use.
 - **Interrupted requests:** an `intent` without an `outcome` shows in
   `AuditLog::unfinished`, for a person to reconcile against the NAS.
 

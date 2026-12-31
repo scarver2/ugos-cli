@@ -94,6 +94,7 @@ It is written before the NAS is asked for anything.
 - **Editing a template changes nothing** for what was already made from it.
 - **A resource or an unresolved update without a reservation,** from a guard
   before this one, stops all growth until it is removed or reconciled.
+  `ugos-guard verify-audit` names it under `without_reservation`.
 
 ## What it does not cover
 
@@ -122,6 +123,8 @@ The offline tests use made-up readings. These need a real NAS:
 - volumes, container files and logs are all on `compose_volume`;
 - `vm_overhead_mib` and `service_storage_mib` cover what is really used;
 - a snapshot or revert has really ended when UGOS answers;
+- a snapshot, also of a running VM, never takes more than the VM's disk size;
+- retiring a VM frees its disk and its snapshots, since their room is given back;
 - `compose_volume` is where named volumes really are;
 - all readings arrive within the guard's time limits;
 - the limits come from a measured baseline.

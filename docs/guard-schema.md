@@ -198,7 +198,10 @@ directory:
 without an outcome. It also lists unresolved reservations under
 `pending_vms` and `pending_projects`, including the request ID and whether the verified chain
 contains a matching intent. An unsettled Compose update is listed there too,
-with the revisions under `update`. Exit 3 means a list needs attention.
+with the revisions under `update`, and so is a VM closed by an unsettled snapshot or
+revert, with `unsettled`. `without_reservation` names whatever has no recorded
+size; nothing may grow while there is any (see [guard-capacity.md](guard-capacity.md)).
+`spends_without_intent` lists used grants that no receipt accounts for. Exit 3 means a list needs attention.
 Exit 0 means all lists are empty and the chain is sound. Exit 1 indicates
 a verification or output error. Follow [VM recovery](guard-vm.md) and
 never adopt or delete a VM by display name. A guard whose chain does not verify refuses every request rather than
@@ -273,10 +276,13 @@ are refused in every object below.
   `Policy::default()`.
 - `protected` is the operator's list and replaces whatever the ownership
   record held.
-- VM and Compose actions are off unless enabled. A disabled create returns
-  `refused` during the availability check. An authorized existing-resource
-  action reaches the backend after intent recording and returns `failed`.
-  Both use `backend_error` without contacting the NAS.
+- VM and Compose actions are off unless enabled. In a disabled area, whatever
+  could grow (a create, start, update, snapshot or revert) returns `refused`
+  before the intent. Any other authorized action on an existing resource returns
+  `failed` after it. Both use `backend_error` without contacting the NAS.
+- `capacity` holds the limits for everything managed together. The example
+  leaves it out, so nothing could grow even with an area enabled. See
+  [guard-capacity.md](guard-capacity.md).
 
 ## What this does not imply
 

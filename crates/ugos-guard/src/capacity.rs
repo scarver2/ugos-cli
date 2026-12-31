@@ -254,15 +254,7 @@ impl Total {
     /// Everything on record. An unresolved update counts twice, as the old
     /// and as the new revision, because either or both may be there.
     fn of(ownership: &Ownership) -> Result<Self, Refusal> {
-        let unaccounted = ownership
-            .managed
-            .keys()
-            .any(|key| !ownership.reservations.contains_key(key))
-            || ownership
-                .updating_projects
-                .values()
-                .any(|p| p.reserved.is_none() && !p.start);
-        if unaccounted {
+        if !ownership.unaccounted().is_empty() {
             return Err(Refusal::new(
                 RefusalCode::Conflict,
                 "a managed resource has no recorded reservation; an operator must reconcile it before anything may grow",

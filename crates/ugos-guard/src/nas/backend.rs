@@ -408,6 +408,7 @@ mod tests {
 
     fn block_on<F: Future>(f: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap()
             .block_on(f)
@@ -471,6 +472,69 @@ mod tests {
         assert_eq!(refusal.code, RefusalCode::BackendError);
         assert!(refusal.message.contains("disabled"));
         assert!(backend.inner.get().is_none());
+    }
+
+    #[test]
+    fn the_second_look_asks_the_nas_again() {
+        // Nothing listens on port 1 of this machine, so no reading arrives.
+        let creds = ugos_client::auth::Credentials {
+            username: "guard".into(),
+            password: "x".into(),
+            otp: None,
+            otp_secret: None,
+        };
+        let session = serde_json::from_value(json!({"token": "x"}));
+        let client = UgosClient::from_session(
+            "127.0.0.1",
+            1,
+            creds,
+            session.unwrap(),
+            &ugos_client::TlsPolicy::Insecure,
+        )
+        .unwrap();
+        let limits = json!({"max_memory_mib": 4, "max_cpu_millis": 4,
+            "memory_reserve_mib": 1, "free_percent": 20,
+            "vm_overhead_mib": 1, "service_storage_mib": 32,
+            "compose_volume": "volume1", "volumes": {"volume1": 4}});
+        let mut backend = UgosBackend {
+            client,
+            vm: serde_json::from_value(json!({"enabled": true})).unwrap(),
+            compose: ComposeConfig::default(),
+            capacity: Some(serde_json::from_value(limits).unwrap()),
+        };
+        let mut request = Request {
+            schema: 1,
+            request_id: id("r1"),
+            resource: ResourceRef::new(ResourceKind::Vm, id("a")),
+            op: Action::VmStart,
+            grant: None,
+        };
+        let empty = Ownership::default();
+        let look = |backend: &UgosBackend, request: &Request, ownership: &Ownership| {
+            block_on(
+                Again {
+                    backend,
+                    request,
+                    ownership,
+                }
+                .check(),
+            )
+        };
+        let refusal = look(&backend, &request, &empty).unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::BackendError);
+        assert!(refusal.message.contains("memory"), "{refusal}");
+        // It looks at the record it was handed, before any reading.
+        let mut unknown = Ownership::default();
+        unknown
+            .insert(managed(ResourceKind::Vm, "b", "worker-1"))
+            .unwrap();
+        let refusal = look(&backend, &request, &unknown).unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::Conflict);
+        // Without limits it refuses as well, but not what cannot grow.
+        backend.capacity = None;
+        assert!(look(&backend, &request, &empty).is_err());
+        request.op = Action::VmRetire;
+        look(&backend, &request, &unknown).unwrap();
     }
 
     #[test]

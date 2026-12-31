@@ -138,6 +138,23 @@ impl Ownership {
             .flatten()
     }
 
+    /// What nobody recorded a size for: managed resources, and projects with
+    /// an unsettled update. Nothing may grow while there is any.
+    #[must_use]
+    pub fn unaccounted(&self) -> BTreeSet<String> {
+        let resources = self.managed.keys();
+        let updates = self
+            .updating_projects
+            .iter()
+            .filter(|(_, p)| p.reserved.is_none() && !p.start)
+            .map(|(id, _)| ResourceRef::new(crate::id::ResourceKind::ComposeProject, id.clone()));
+        resources
+            .filter(|key| !self.reservations.contains_key(*key))
+            .cloned()
+            .chain(updates.map(|resource| key(&resource)))
+            .collect()
+    }
+
     /// Whether `resource` is protected.
     #[must_use]
     pub fn is_protected(&self, resource: &ResourceRef) -> bool {
