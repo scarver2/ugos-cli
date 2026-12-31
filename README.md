@@ -386,6 +386,8 @@ ugos-cli guard inventory vm                  # your own managed VMs
 ugos-cli guard vm create dev-1 --template base-1
 ugos-cli guard vm stop dev-1 --force
 ugos-cli guard compose status web
+ugos-cli guard compose logs web --service app --lines 50
+ugos-cli guard compose update web --template web-r2
 ugos-cli guard request --json request.json   # a request written out in full
 ```
 

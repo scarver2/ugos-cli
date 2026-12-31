@@ -109,6 +109,14 @@ fn the_observer_may_only_read() {
 }
 
 #[test]
+fn logs_are_for_the_roles_that_own_projects() {
+    let roles = Policy::default().roles;
+    let may = |r: Role| roles[&r].contains("compose.logs");
+    assert!(!may(Role::Observer));
+    assert!(may(Role::DevOperator) && may(Role::ResourceManager) && may(Role::Administrator));
+}
+
+#[test]
 fn duplicate_role_keys_cannot_widen_permissions() {
     let raw = r#"{"roles":{"observer":["inventory.list"],"observer":["vm.create"]}}"#;
     assert!(Policy::from_json(raw).is_err());

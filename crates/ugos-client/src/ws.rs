@@ -15,6 +15,8 @@ use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use crate::client::UgosClient;
 use crate::crypto::urlencode_component;
@@ -30,6 +32,8 @@ fn fail(what: &str) -> UgosError {
 /// An open WebSocket to the NAS that speaks JSON text frames.
 pub struct Socket {
     inner: WebSocketStream<TlsStream<TcpStream>>,
+    /// Report what [`Socket::next_json`] would otherwise pass over.
+    strict: bool,
 }
 
 impl std::fmt::Debug for Socket {
@@ -46,6 +50,36 @@ impl Socket {
     /// Returns [`UgosError::Socket`] when the connection, the TLS handshake
     /// or the upgrade fails. The message names the step, never the address.
     pub async fn open(client: &UgosClient, path: &str, query: &[(&str, &str)]) -> Result<Self> {
+        Self::open_with(client, path, query, None).await
+    }
+
+    /// As [`Socket::open`], but a message longer than `max_message` bytes
+    /// breaks the connection instead of being buffered. A message that is
+    /// not JSON is an error too, and so is every end of the connection but a
+    /// normal close, so `None` means that everything the NAS had to send was
+    /// read. It is returned once; reading on after it is an error.
+    ///
+    /// # Errors
+    ///
+    /// As [`Socket::open`].
+    pub async fn open_limited(
+        client: &UgosClient,
+        path: &str,
+        query: &[(&str, &str)],
+        max_message: usize,
+    ) -> Result<Self> {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(max_message))
+            .max_frame_size(Some(max_message));
+        Self::open_with(client, path, query, Some(config)).await
+    }
+
+    async fn open_with(
+        client: &UgosClient,
+        path: &str,
+        query: &[(&str, &str)],
+        limits: Option<WebSocketConfig>,
+    ) -> Result<Self> {
         let (host, port, policy, token) = client.socket_target().await?;
         let mut pairs: Vec<String> = query
             .iter()
@@ -72,12 +106,15 @@ impl Socket {
                 .connect(name, tcp)
                 .await
                 .map_err(|_| fail("the TLS handshake failed (certificate not the pinned one?)"))?;
-            let (inner, _) = tokio_tungstenite::client_async(request, tls)
+            let (inner, _) = tokio_tungstenite::client_async_with_config(request, tls, limits)
                 .await
                 .map_err(|e| {
                     UgosError::Socket(format!("the NAS refused the upgrade: {}", short(&e)))
                 })?;
-            Ok::<_, UgosError>(Self { inner })
+            Ok::<_, UgosError>(Self {
+                inner,
+                strict: limits.is_some(),
+            })
         };
         tokio::time::timeout(OPEN_TIMEOUT, open)
             .await
@@ -97,7 +134,8 @@ impl Socket {
     }
 
     /// The next JSON frame, or `None` when the NAS closed the connection.
-    /// Frames that are not JSON text are skipped.
+    /// Frames that are not JSON text are skipped, except after
+    /// [`Socket::open_limited`].
     ///
     /// # Errors
     ///
@@ -105,22 +143,41 @@ impl Socket {
     pub async fn next_json(&mut self) -> Result<Option<Value>> {
         loop {
             match self.inner.next().await {
+                Some(Ok(Message::Close(why)))
+                    if self.strict && why.as_ref().is_none_or(|w| w.code != CloseCode::Normal) =>
+                {
+                    return Err(fail("the connection was not closed normally"));
+                }
+                None if self.strict => {
+                    return Err(fail("the connection ended without a close"));
+                }
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
                 Some(Err(_)) => return Err(fail("the connection broke")),
                 Some(Ok(Message::Text(text))) => {
                     if let Ok(value) = serde_json::from_str(text.as_str()) {
                         return Ok(Some(value));
                     }
+                    if self.strict {
+                        return Err(fail("a message was not JSON"));
+                    }
                 }
                 Some(Ok(Message::Binary(bytes))) => {
                     if let Ok(value) = serde_json::from_slice(&bytes) {
                         return Ok(Some(value));
+                    }
+                    if self.strict {
+                        return Err(fail("a message was not JSON"));
                     }
                 }
                 // Pings are answered by the library on the next read.
                 Some(Ok(_)) => {}
             }
         }
+    }
+
+    /// Whether this is a [`Socket::open_limited`] connection.
+    pub(crate) const fn is_strict(&self) -> bool {
+        self.strict
     }
 
     /// Close the connection. Errors are dropped: it is going away anyway.

@@ -178,12 +178,51 @@ jobs:
           # secret, never one from a publish environment.
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
 
+  # The guard as it would be installed: built against the oldest C library it
+  # has to run on, then packed, signed and verified. The key lives only for
+  # this run. The job has no write permission, uploads nothing and signs with
+  # no public identity; publishing the guard is a separate decision.
+  guard-artifact:
+    name: Guard artifact
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Debian 12 carries GLIBC 2.36. The tag names the toolchain of
+    # rust-toolchain.toml; the digest is what counts.
+    container: rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+    env:
+      GUARD_BUILD_IMAGE: docker.io/library/rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Require the pinned toolchain and C library
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          expected=$(awk -F '"' '/^channel = / { print $2 }' rust-toolchain.toml)
+          [[ $(rustc -V | awk '{print $2}') == "$expected" ]]
+          [[ $(getconf GNU_LIBC_VERSION) == 'glibc 2.36' ]]
+          # jq for the scripts, envsubst (gettext-base) for the cosign installer.
+          apt-get update -qq
+          apt-get install -y -qq jq gettext-base
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - run: cargo build --release --locked --target x86_64-unknown-linux-gnu -p ugos-guard
+      - name: It starts on this C library
+        run: target/x86_64-unknown-linux-gnu/release/ugos-guard --version
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+      - run: scripts/tests/guard_artifact.sh target/x86_64-unknown-linux-gnu/release/ugos-guard
+
   # The only required check in the ruleset. Matrix changes therefore do not
   # break the repository configuration.
   ci-success:
     name: CI Success
     if: always()
-    needs: [quality, test, msrv, secrets, commit-hygiene]
+    needs: [quality, test, msrv, guard-artifact, secrets, commit-hygiene]
     runs-on: ubuntu-24.04
     steps:
       - name: Every preceding job must have succeeded or been skipped
