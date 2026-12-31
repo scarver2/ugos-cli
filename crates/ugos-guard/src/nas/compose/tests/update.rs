@@ -227,7 +227,7 @@ fn running() -> Executor<Nas> {
     running_with(revisions())
 }
 
-fn to(template: &str) -> Value {
+pub fn to(template: &str) -> Value {
     json!({"action": "compose.update", "params": {"template": template}})
 }
 

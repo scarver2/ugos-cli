@@ -311,14 +311,28 @@ impl ProjectApi for FakeNas {
 struct Nas {
     api: FakeNas,
     config: ComposeConfig,
+    /// Whether the NAS has room right before a call is sent.
+    roomy: bool,
 }
 
 impl Backend for Nas {
+    async fn reserve(
+        &self,
+        _: &crate::request::Request,
+        _: &Ownership,
+    ) -> Result<Option<crate::capacity::Reservation>, Refusal> {
+        Ok(None)
+    }
+
     async fn exists(&self, resource: &ResourceRef) -> Result<bool, Refusal> {
         exists_with(&self.api, &self.config, &resource.id).await
     }
 
     async fn execute(&self, ctx: Context<'_>) -> Result<Done, Refusal> {
+        let ctx = Context {
+            headroom: self.roomy.then_some(&crate::backend::Roomy as _),
+            ..ctx
+        };
         execute_with(&self.api, &self.config, ctx).await
     }
 }
@@ -349,7 +363,11 @@ fn executor_with(api: FakeNas, config: ComposeConfig, audit: AuditLog) -> Execut
         ownership: Ownership::default(),
         ownership_file: None,
         audit,
-        backend: Nas { api, config },
+        backend: Nas {
+            api,
+            config,
+            roomy: true,
+        },
         grants: NoGrants,
         now: || 1_700_000_000,
     }
@@ -431,6 +449,10 @@ fn fixture_config_loads_and_renders_only_guard_keys() {
         assert_eq!(svc["networks"], json!([NETWORK_KEY]));
         assert_eq!(svc["security_opt"], json!(["no-new-privileges:true"]));
         assert_eq!(svc["restart"], "no");
+        assert_eq!(
+            svc["logging"],
+            json!({"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}})
+        );
     }
     for word in [
         "privileged",

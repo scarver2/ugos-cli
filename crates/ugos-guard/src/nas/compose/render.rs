@@ -41,6 +41,7 @@ pub const SERVICE_KEYS: &[&str] = &[
     "mem_limit",
     "pids_limit",
     "security_opt",
+    "logging",
     "restart",
     "labels",
 ];
@@ -141,6 +142,10 @@ pub fn render(template: &ProjectTemplate, names: &Names, ports: &BTreeMap<String
         let _ = svc.insert("pids_limit".into(), json!(spec.pids_limit));
         let _ = svc.insert("security_opt".into(), json!(["no-new-privileges:true"]));
         let _ = svc.insert("restart".into(), json!("no"));
+        let _ = svc.insert(
+            "logging".into(),
+            json!({"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}}),
+        );
         let _ = svc.insert("labels".into(), labels(names, &names.template));
         let _ = services.insert(name.clone(), Value::Object(svc));
     }

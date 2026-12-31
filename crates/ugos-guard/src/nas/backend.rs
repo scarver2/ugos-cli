@@ -10,18 +10,25 @@
 //! is answered from the guard's own record) or a request for a disabled area
 //! never reads the credentials file or opens a connection.
 
+use std::future::Future;
+use std::pin::Pin;
+
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 use ugos_client::UgosClient;
+use ugos_client::ops::telemetry;
 
 use crate::action::Action;
-use crate::backend::{Backend, Context, Done};
+use crate::backend::{Backend, Context, Done, Headroom};
+use crate::capacity::{self, CapacityConfig, Reservation};
 use crate::config::NasTarget;
 use crate::id::{ResourceKind, ResourceRef};
 use crate::nas::compose::{self, ComposeConfig};
 use crate::nas::read;
 use crate::nas::vm::{self, VmConfig};
+use crate::ownership::Ownership;
 use crate::refusal::{Refusal, RefusalCode};
+use crate::request::Request;
 
 /// The backend that talks to one NAS through `ugos-client`.
 #[derive(Debug, Clone)]
@@ -32,6 +39,8 @@ pub struct UgosBackend {
     pub vm: VmConfig,
     /// The Compose area's configuration.
     pub compose: ComposeConfig,
+    /// Limits for everything managed together.
+    pub capacity: Option<CapacityConfig>,
 }
 
 /// The areas of the NAS the actions fall into.
@@ -121,6 +130,25 @@ pub fn inventory(ctx: &Context<'_>, kind: ResourceKind) -> Value {
     json!({ "kind": kind, "items": items })
 }
 
+/// Takes new readings and does the whole check again.
+#[derive(Debug)]
+struct Again<'a> {
+    backend: &'a UgosBackend,
+    request: &'a Request,
+    ownership: &'a Ownership,
+}
+
+impl Headroom for Again<'_> {
+    fn check(&self) -> Pin<Box<dyn Future<Output = Result<(), Refusal>> + Send + '_>> {
+        Box::pin(async {
+            self.backend
+                .reserve(self.request, self.ownership)
+                .await
+                .map(drop)
+        })
+    }
+}
+
 impl Backend for UgosBackend {
     async fn exists(&self, resource: &ResourceRef) -> Result<bool, Refusal> {
         let area = lookup_area(resource)?;
@@ -131,9 +159,35 @@ impl Backend for UgosBackend {
         }
     }
 
+    async fn reserve(
+        &self,
+        request: &Request,
+        ownership: &Ownership,
+    ) -> Result<Option<Reservation>, Refusal> {
+        check_enabled(area(&request.op), &self.vm, &self.compose)?;
+        let limits = self.capacity.as_ref();
+        let Some(plan) = capacity::plan(limits, &self.vm, &self.compose, request, ownership)?
+        else {
+            return Ok(None);
+        };
+        let age = limits.map_or(0, |c| c.max_age_seconds);
+        let snapshot = telemetry::guarded_snapshot(&self.client, age).await;
+        plan.headroom(&snapshot, crate::executor::system_now())?;
+        Ok(plan.reservation)
+    }
+
     async fn execute(&self, ctx: Context<'_>) -> Result<Done, Refusal> {
         let area = area(&ctx.request.op);
         check_enabled(area, &self.vm, &self.compose)?;
+        let again = Again {
+            backend: self,
+            request: ctx.request,
+            ownership: ctx.ownership,
+        };
+        let ctx = Context {
+            headroom: Some(&again),
+            ..ctx
+        };
         match (&ctx.request.op, area) {
             (Action::InventoryList(p), _) => Ok(Done::result(inventory(&ctx, p.kind))),
             (Action::DiagnosticsRun, _) => {
@@ -166,17 +220,24 @@ pub struct ConnectOnUse {
     target: NasTarget,
     vm: VmConfig,
     compose: ComposeConfig,
+    capacity: Option<CapacityConfig>,
     inner: OnceCell<UgosBackend>,
 }
 
 impl ConnectOnUse {
     /// A backend for `target` that has not signed in yet.
     #[must_use]
-    pub const fn new(target: NasTarget, vm: VmConfig, compose: ComposeConfig) -> Self {
+    pub const fn new(
+        target: NasTarget,
+        vm: VmConfig,
+        compose: ComposeConfig,
+        capacity: Option<CapacityConfig>,
+    ) -> Self {
         Self {
             target,
             vm,
             compose,
+            capacity,
             inner: OnceCell::const_new(),
         }
     }
@@ -216,6 +277,7 @@ impl ConnectOnUse {
                     client,
                     vm: self.vm.clone(),
                     compose: self.compose.clone(),
+                    capacity: self.capacity.clone(),
                 })
             })
             .await
@@ -226,6 +288,21 @@ impl Backend for ConnectOnUse {
     async fn exists(&self, resource: &ResourceRef) -> Result<bool, Refusal> {
         check_enabled(lookup_area(resource)?, &self.vm, &self.compose)?;
         self.connected().await?.exists(resource).await
+    }
+
+    async fn reserve(
+        &self,
+        request: &Request,
+        ownership: &Ownership,
+    ) -> Result<Option<Reservation>, Refusal> {
+        // Whatever the guard's own files already rule out needs no sign-in.
+        if !capacity::grows(&request.op) {
+            return Ok(None);
+        }
+        check_enabled(area(&request.op), &self.vm, &self.compose)?;
+        let limits = self.capacity.as_ref();
+        let _ = capacity::plan(limits, &self.vm, &self.compose, request, ownership)?;
+        self.connected().await?.reserve(request, ownership).await
     }
 
     async fn execute(&self, ctx: Context<'_>) -> Result<Done, Refusal> {
@@ -254,7 +331,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use std::collections::BTreeSet;
-    use std::future::Future;
 
     use super::*;
     use crate::action::InventoryList;
@@ -308,6 +384,7 @@ mod tests {
             },
             VmConfig::default(),
             ComposeConfig::default(),
+            None,
         )
     }
 
@@ -331,6 +408,7 @@ mod tests {
 
     fn block_on<F: Future>(f: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap()
             .block_on(f)
@@ -375,6 +453,7 @@ mod tests {
             request: &request,
             managed: None,
             ownership: &ownership,
+            headroom: None,
         };
         let done = block_on(offline().execute(ctx)).unwrap();
         assert_eq!(
@@ -396,11 +475,129 @@ mod tests {
     }
 
     #[test]
+    fn the_second_look_asks_the_nas_again() {
+        // Nothing listens on port 1 of this machine, so no reading arrives.
+        let creds = ugos_client::auth::Credentials {
+            username: "guard".into(),
+            password: "x".into(),
+            otp: None,
+            otp_secret: None,
+        };
+        let session = serde_json::from_value(json!({"token": "x"}));
+        let client = UgosClient::from_session(
+            "127.0.0.1",
+            1,
+            creds,
+            session.unwrap(),
+            &ugos_client::TlsPolicy::Insecure,
+        )
+        .unwrap();
+        let limits = json!({"max_memory_mib": 4, "max_cpu_millis": 4,
+            "memory_reserve_mib": 1, "free_percent": 20,
+            "vm_overhead_mib": 1, "service_storage_mib": 32,
+            "compose_volume": "volume1", "volumes": {"volume1": 4}});
+        let mut backend = UgosBackend {
+            client,
+            vm: serde_json::from_value(json!({"enabled": true})).unwrap(),
+            compose: ComposeConfig::default(),
+            capacity: Some(serde_json::from_value(limits).unwrap()),
+        };
+        let mut request = Request {
+            schema: 1,
+            request_id: id("r1"),
+            resource: ResourceRef::new(ResourceKind::Vm, id("a")),
+            op: Action::VmStart,
+            grant: None,
+        };
+        let empty = Ownership::default();
+        let look = |backend: &UgosBackend, request: &Request, ownership: &Ownership| {
+            block_on(
+                Again {
+                    backend,
+                    request,
+                    ownership,
+                }
+                .check(),
+            )
+        };
+        let refusal = look(&backend, &request, &empty).unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::BackendError);
+        assert!(refusal.message.contains("memory"), "{refusal}");
+        // It looks at the record it was handed, before any reading.
+        let mut unknown = Ownership::default();
+        unknown
+            .insert(managed(ResourceKind::Vm, "b", "worker-1"))
+            .unwrap();
+        let refusal = look(&backend, &request, &unknown).unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::Conflict);
+        // Without limits it refuses as well, but not what cannot grow.
+        backend.capacity = None;
+        assert!(look(&backend, &request, &empty).is_err());
+        request.op = Action::VmRetire;
+        look(&backend, &request, &unknown).unwrap();
+    }
+
+    #[test]
+    fn growth_the_guards_own_files_rule_out_needs_no_sign_in() {
+        let vm: VmConfig = serde_json::from_value(json!({"enabled": true})).unwrap();
+        let limits = json!({"max_memory_mib": 1, "max_cpu_millis": 1,
+            "memory_reserve_mib": 1, "free_percent": 20,
+            "vm_overhead_mib": 1, "service_storage_mib": 32,
+            "compose_volume": "volume1", "volumes": {"volume1": 1}});
+        let limits: CapacityConfig = serde_json::from_value(limits).unwrap();
+        let mut full = Ownership::default();
+        full.insert(managed(ResourceKind::Vm, "a", "worker-1"))
+            .unwrap();
+        let size = json!({"memory_mib": 2, "cpu_millis": 1, "storage_mib": 1,
+            "volumes_mib": 0, "overhead_mib": 0, "snapshots": 0, "volume": "volume1"});
+        let size: Reservation = serde_json::from_value(size).unwrap();
+        let _ = full.reservations.insert("vm:a".into(), size);
+        let request = |op| Request {
+            schema: 1,
+            request_id: id("r1"),
+            resource: ResourceRef::new(ResourceKind::Vm, id("a")),
+            op,
+            grant: None,
+        };
+        for (vm, limits, op, code) in [
+            (&vm, None, Action::VmStart, Some(RefusalCode::BackendError)),
+            (
+                &vm,
+                Some(&limits),
+                Action::VmStart,
+                Some(RefusalCode::QuotaExceeded),
+            ),
+            (
+                &VmConfig::default(),
+                Some(&limits),
+                Action::VmStart,
+                Some(RefusalCode::BackendError),
+            ),
+            (&vm, None, Action::VmRetire, None),
+        ] {
+            let backend = ConnectOnUse::new(
+                offline().target,
+                vm.clone(),
+                ComposeConfig::default(),
+                limits.cloned(),
+            );
+            let out = block_on(backend.reserve(&request(op), &full));
+            assert_eq!(out.as_ref().err().map(|r| r.code), code, "{out:?}");
+            assert!(
+                out.err()
+                    .is_none_or(|r| !r.message.contains("sign-in") && !r.message.contains("reach"))
+            );
+            assert!(backend.inner.get().is_none());
+        }
+    }
+
+    #[test]
     fn an_unusable_sign_in_names_no_path() {
         let backend = ConnectOnUse::new(
             offline().target,
             serde_json::from_value(json!({"enabled": true})).unwrap(),
             ComposeConfig::default(),
+            None,
         );
         let resource = ResourceRef::new(ResourceKind::Vm, id("a"));
         let refusal = block_on(backend.exists(&resource)).unwrap_err();

@@ -163,6 +163,41 @@ fn pending_vm_is_reported_to_the_operator_but_absent_from_inventory() {
 }
 
 #[test]
+fn a_closed_vm_and_a_missing_size_are_reported_to_the_operator() {
+    let s = setup("unsettled");
+    let size = json!({"memory_mib": 1, "cpu_millis": 1, "storage_mib": 1,
+        "volumes_mib": 0, "overhead_mib": 0, "snapshots": 1, "volume": "volume1"});
+    let vm = json!({"kind":"vm","id":"dev-1"});
+    let settled = json!({"managed":{"vm:dev-1":{
+        "resource":vm, "owner":"watcher","backend_id":"nas-1",
+        "created_at":1,"created_by_request":"made-1"
+    }},"protected":[],"reservations":{"vm:dev-1":size}});
+    let file = s.dir.join("state/ownership.json");
+    fs::write(&file, settled.to_string()).unwrap();
+    let (code, report) = verify(&s);
+    assert_eq!(code, 0, "{report}");
+
+    let mut closed = settled.clone();
+    closed["unsettled_vms"] = json!({"dev-1": "snap-1"});
+    fs::write(&file, closed.to_string()).unwrap();
+    let (code, report) = verify(&s);
+    assert_eq!(code, 3, "{report}");
+    assert_eq!(
+        report["pending_vms"],
+        json!([{"resource":vm,"request_id":"snap-1","has_intent":false,"unsettled":true}])
+    );
+    assert_eq!(report["without_reservation"], json!([]));
+
+    let mut old = settled;
+    let _ = old.as_object_mut().unwrap().remove("reservations").unwrap();
+    fs::write(&file, old.to_string()).unwrap();
+    let (code, report) = verify(&s);
+    assert_eq!(code, 3, "{report}");
+    assert_eq!(report["without_reservation"], json!(["vm:dev-1"]));
+    assert_eq!(report["pending_vms"], json!([]));
+}
+
+#[test]
 fn pending_project_is_reported_to_the_operator_but_absent_from_inventory() {
     let s = setup("pending-project");
     let project = json!({"kind":"compose_project","id":"dev-1"});

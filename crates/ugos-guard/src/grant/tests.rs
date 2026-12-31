@@ -593,9 +593,21 @@ fn spent_nonces_are_pruned_after_expiry() {
 #[derive(Default)]
 struct Fake {
     calls: Mutex<Vec<String>>,
+    full: bool,
 }
 
 impl Backend for Fake {
+    async fn reserve(
+        &self,
+        _: &Request,
+        _: &Ownership,
+    ) -> Result<Option<crate::capacity::Reservation>, Refusal> {
+        if self.full {
+            return Err(Refusal::new(RefusalCode::QuotaExceeded, "no room"));
+        }
+        Ok(None)
+    }
+
     async fn exists(&self, _: &ResourceRef) -> Result<bool, Refusal> {
         Ok(false)
     }
@@ -665,6 +677,35 @@ fn with_grant(req: &Request, token: Option<&str>) -> String {
 
 fn refused_with(outcome: &Outcome, code: RefusalCode) -> bool {
     matches!(outcome, Outcome::Refused { refusal } if refusal.code == code)
+}
+
+#[test]
+fn a_refusal_after_the_spend_leaves_nothing_to_reconcile() {
+    let dir = scratch("no-room");
+    let owner = Owner::new();
+    let mut ex = admin_executor(&owner, &dir);
+    ex.backend.full = true;
+    let admin = TransportIdentity("key-admin".into());
+    let req = retire("r-1");
+    let token = owner.sign(&owner.statement(&req, "owner", N1));
+    let resp = block(ex.handle(&admin, &with_grant(&req, Some(&token))));
+    assert!(refused_with(&resp.outcome, RefusalCode::QuotaExceeded));
+    assert!(ex.backend.calls.lock().unwrap().is_empty());
+
+    let store = NonceStore::new(dir.join("grant-nonces.json"));
+    // Without its receipt the spend stays open.
+    let open = store.unrecorded(&AuditLog::in_memory(), true).unwrap();
+    assert_eq!(open[N1], "r-1");
+    // The receipt closes it, and the grant stays used.
+    assert!(store.unrecorded(&ex.audit, true).unwrap().is_empty());
+    assert!(store.is_spent(N1).unwrap());
+    // A refusal that names the grant but did not spend it closes nothing.
+    store.spend(N2, "r-2", NOW + 1000, NOW).unwrap();
+    let again = retire("r-2");
+    let bad = owner.sign(&owner.statement(&req, "owner", N2));
+    let resp = block(ex.handle(&admin, &with_grant(&again, Some(&bad))));
+    assert!(refused_with(&resp.outcome, RefusalCode::GrantRequired));
+    assert_eq!(store.unrecorded(&ex.audit, true).unwrap()[N2], "r-2");
 }
 
 #[test]

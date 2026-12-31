@@ -194,6 +194,7 @@ fn serve_stdio(config: Option<&Path>, identity: Option<&str>) -> ExitCode {
         config.nas.clone(),
         config.vm.clone(),
         config.compose.clone(),
+        config.capacity.clone(),
     );
     let response = runtime.block_on(serve(&config, identity, &input, backend));
     write_json(&response)
@@ -436,7 +437,7 @@ fn unfinished_intents(log: &AuditLog) -> Vec<Value> {
         .collect()
 }
 
-/// Reservations and updates without a settled result: VMs, then projects.
+/// Whatever is on record without a settled result: VMs, then projects.
 fn pending_custody(ownership: &Ownership, receipts: &[Receipt]) -> (Vec<Value>, Vec<Value>) {
     let has_intent = |request: &CanonicalId, resource: &ResourceRef| {
         receipts.iter().any(|r| {
@@ -459,7 +460,16 @@ fn pending_custody(ownership: &Ownership, receipts: &[Receipt]) -> (Vec<Value>, 
             })
             .collect::<Vec<_>>()
     };
-    let pending_vms = pending(ugos_guard::ResourceKind::Vm);
+    let mut pending_vms = pending(ugos_guard::ResourceKind::Vm);
+    pending_vms.extend(ownership.unsettled_vms.iter().map(|(id, request)| {
+        let resource = ResourceRef::new(ugos_guard::ResourceKind::Vm, id.clone());
+        json!({
+            "has_intent": has_intent(request, &resource),
+            "resource": resource,
+            "request_id": request,
+            "unsettled": true,
+        })
+    }));
     let mut pending_projects = pending(ugos_guard::ResourceKind::ComposeProject);
     pending_projects.extend(ownership.managed.values().filter_map(|m| {
         let update = ownership.pending_update(&m.resource)?;
@@ -532,10 +542,12 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
         );
     };
     let (pending_vms, pending_projects) = pending_custody(&ownership, &receipts);
+    let without_reservation = ownership.unaccounted();
     let code = if unrecorded.is_empty()
         && unfinished.is_empty()
         && pending_vms.is_empty()
         && pending_projects.is_empty()
+        && without_reservation.is_empty()
     {
         0
     } else {
@@ -550,6 +562,7 @@ fn verify_audit(config: Option<&Path>) -> ExitCode {
             "spends_without_intent": unrecorded,
             "pending_vms": pending_vms,
             "pending_projects": pending_projects,
+            "without_reservation": without_reservation,
         }),
         code,
     )
@@ -579,6 +592,14 @@ mod tests {
     }
 
     impl Backend for &Fake {
+        async fn reserve(
+            &self,
+            _: &ugos_guard::request::Request,
+            _: &Ownership,
+        ) -> Result<Option<ugos_guard::capacity::Reservation>, Refusal> {
+            Ok(None)
+        }
+
         async fn exists(&self, _: &ResourceRef) -> Result<bool, Refusal> {
             Ok(false)
         }

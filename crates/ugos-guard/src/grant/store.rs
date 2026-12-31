@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::audit::Phase;
 use crate::refusal::{Refusal, RefusalCode};
 
 /// Nonces no grant may use, and owner keys no grant may be signed with.
@@ -57,7 +58,7 @@ struct Spent {
     used: BTreeMap<String, u64>,
     /// Monotone floor for snapshots observed under the guard lock.
     revocations: Revocations,
-    /// Spends waiting for a matching verified intent, independent of TTL.
+    /// Spends waiting for a matching verified receipt, independent of TTL.
     pending: BTreeMap<String, String>,
 }
 
@@ -154,8 +155,9 @@ impl NonceStore {
         Ok(())
     }
 
-    /// Find spends without a matching intent in the verified chain. During
-    /// serving, forget confirmed links only, never an outstanding spend.
+    /// Find spends the verified chain does not account for. An intent does, and
+    /// so does a refusal after the spend, which says that nothing was sent.
+    /// During serving, forget confirmed links only, never an outstanding spend.
     ///
     /// # Errors
     /// Fails on missing or damaged state or an unsuccessful checkpoint.
@@ -169,7 +171,7 @@ impl NonceStore {
         if count > 0 {
             for receipt in log.receipts() {
                 let entry = &receipt.entry;
-                if entry.phase == crate::audit::Phase::Intent
+                if matches!(entry.phase, Phase::Intent | Phase::Refused)
                     && let Some(used) = entry.grant.as_ref().and_then(|g| g.used.as_ref())
                     && spent.pending.get(&used.nonce) == Some(&entry.request_id)
                 {

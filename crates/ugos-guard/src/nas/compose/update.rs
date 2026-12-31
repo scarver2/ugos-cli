@@ -332,6 +332,7 @@ fn evidence(
         volumes: before.binding.volumes.clone(),
         origin: Some(origin.clone()),
         never_pulls: true,
+        logs_capped: true,
     })
     .map_err(|_| conflict("cannot record project identity"))
 }
@@ -358,6 +359,7 @@ pub(super) async fn update<A: ProjectApi + Sync>(
     let name = &before.name;
     let seen: BTreeSet<String> = before.binding.containers.values().cloned().collect();
 
+    ctx.check_headroom().await?;
     api.update(name, &new.content)
         .await
         .map_err(|_| uncertain("the update"))?;

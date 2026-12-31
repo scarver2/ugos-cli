@@ -177,10 +177,10 @@ pub async fn run<H: Hypervisor>(
         ));
     }
     match op {
-        Action::VmStart => start(hv, config, managed).await,
+        Action::VmStart => start(hv, config, ctx, managed).await,
         Action::VmStop(p) => stop(hv, config, managed, p).await,
-        Action::VmSnapshot => snapshot(hv, config, managed).await,
-        Action::VmRevert(p) => revert(hv, config, managed, p).await,
+        Action::VmSnapshot => snapshot(hv, config, ctx, managed).await,
+        Action::VmRevert(p) => revert(hv, config, ctx, managed, p).await,
         Action::VmRetire => retire(hv, config, managed, ctx.ownership).await,
         _ => Err(Refusal::new(
             RefusalCode::InvalidRequest,
@@ -292,6 +292,7 @@ async fn create<H: Hypervisor>(
 
     // An external client may win the race for the display name. Never
     // infer ownership from it, even when the create response is lost.
+    ctx.check_headroom().await?;
     let backend = hv.create(&body).await?;
     if backend.trim().is_empty() || before.iter().any(|vm| vm.vir_name == backend) {
         return Err(Refusal::new(
@@ -376,6 +377,7 @@ async fn placement<H: Hypervisor>(hv: &H, template: &VmTemplate) -> Result<Image
 async fn start<H: Hypervisor>(
     hv: &H,
     config: &VmConfig,
+    ctx: Context<'_>,
     managed: &Managed,
 ) -> Result<Done, Refusal> {
     let (vm, backend) = current(hv, config, managed).await?;
@@ -387,6 +389,7 @@ async fn start<H: Hypervisor>(
             json!({"changed": false}),
         ));
     }
+    ctx.check_headroom().await?;
     hv.start(&vm).await?;
     Ok(result(
         managed,
@@ -420,11 +423,18 @@ async fn stop<H: Hypervisor>(
     ))
 }
 
-async fn snapshot<H: Hypervisor>(
+/// Nothing was sent when `refusal` came up, so there is nothing to reconcile.
+const fn not_sent(mut refusal: Refusal) -> Refusal {
+    refusal.create_not_sent = true;
+    refusal
+}
+
+/// Everything that can refuse a snapshot before the NAS is asked for it.
+async fn prepare_snapshot<H: Hypervisor>(
     hv: &H,
     config: &VmConfig,
     managed: &Managed,
-) -> Result<Done, Refusal> {
+) -> Result<(VmSummary, String, Vec<Snapshot>), Refusal> {
     let (vm, backend) = current(hv, config, managed).await?;
     let before = hv.snapshots(&backend).await?;
     let held = before.len();
@@ -437,6 +447,19 @@ async fn snapshot<H: Hypervisor>(
             ),
         ));
     }
+    Ok((vm, backend, before))
+}
+
+async fn snapshot<H: Hypervisor>(
+    hv: &H,
+    config: &VmConfig,
+    ctx: Context<'_>,
+    managed: &Managed,
+) -> Result<Done, Refusal> {
+    let (vm, backend, before) = prepare_snapshot(hv, config, managed)
+        .await
+        .map_err(not_sent)?;
+    ctx.check_headroom().await?;
     let display = hv.snapshot(&vm).await?;
     let after = hv.snapshots(&backend).await?;
     let mut candidates = after.iter().filter(|snap| {
@@ -459,28 +482,58 @@ async fn snapshot<H: Hypervisor>(
     ))
 }
 
-async fn revert<H: Hypervisor>(
+/// Everything that can refuse a revert before the NAS is asked for it.
+async fn prepare_revert<H: Hypervisor>(
     hv: &H,
     config: &VmConfig,
     managed: &Managed,
     p: &VmRevert,
-) -> Result<Done, Refusal> {
+) -> Result<(String, String, Vec<Snapshot>), Refusal> {
     let (_, backend) = current(hv, config, managed).await?;
-    let snapshots = hv.snapshots(&backend).await?;
-    let target = identity::own_snapshot(&snapshots, &backend, &p.snapshot)?;
-    let first = config.revert_snapshot_first;
-    if first && snapshots.len() >= config.max_snapshots_per_vm as usize {
+    let before = hv.snapshots(&backend).await?;
+    let target = identity::own_snapshot(&before, &backend, &p.snapshot)?
+        .name
+        .clone();
+    if config.revert_snapshot_first && before.len() >= config.max_snapshots_per_vm as usize {
         return Err(Refusal::new(
             RefusalCode::QuotaExceeded,
             "no room for the snapshot taken before a revert; retire the VM or raise the limit",
         ));
     }
-    hv.revert(&backend, &target.name, first).await?;
+    Ok((backend, target, before))
+}
+
+async fn revert<H: Hypervisor>(
+    hv: &H,
+    config: &VmConfig,
+    ctx: Context<'_>,
+    managed: &Managed,
+    p: &VmRevert,
+) -> Result<Done, Refusal> {
+    let (backend, target, before) = prepare_revert(hv, config, managed, p)
+        .await
+        .map_err(not_sent)?;
+    let first = config.revert_snapshot_first;
+    ctx.check_headroom().await?;
+    hv.revert(&backend, &target, first).await?;
+    // The snapshot it was told to take must be there, or it may still come.
+    let added = hv
+        .snapshots(&backend)
+        .await?
+        .iter()
+        .filter(|snap| !before.iter().any(|old| old.name == snap.name))
+        .count();
+    if added != usize::from(first) {
+        return Err(Refusal::new(
+            RefusalCode::Conflict,
+            "the revert is uncertain: its snapshot cannot be accounted for",
+        ));
+    }
     Ok(result(
         managed,
         &backend,
         "vm.revert",
-        json!({"snapshot": target.name, "snapshot_first": first}),
+        json!({"snapshot": target, "snapshot_first": first}),
     ))
 }
 

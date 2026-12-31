@@ -1,6 +1,6 @@
 //! Create and start run the approved images or leave a pending mark.
 
-use super::update::{image_id, persist, reference, revisions, running_with};
+use super::update::{image_id, persist, reference, revisions, running_with, to};
 use super::*;
 
 /// Runs after the fake NAS did a call on the named project.
@@ -219,29 +219,34 @@ fn a_start_needs_a_stopped_project_and_a_restart_is_always_refused() {
 }
 
 #[test]
-fn a_project_whose_compose_file_may_pull_is_never_started() {
-    let mut ex = stopped();
-    let key = reference("p1").to_string();
-    let record = ex.ownership.managed.get_mut(&key).unwrap();
-    let mut binding: Value = serde_json::from_str(record.backend_id.as_ref().unwrap()).unwrap();
-    // As written by a guard from before it turned pulling off.
-    assert_eq!(
-        binding.as_object_mut().unwrap().remove("never_pulls"),
-        Some(json!(true))
-    );
-    record.backend_id = Some(binding.to_string());
-    let (before, calls) = (ex.ownership.clone(), sent(&ex));
-    let out = start(&mut ex, "r");
-    let Outcome::Failed { refusal } = &out else {
-        panic!("expected failure, got {out:?}");
-    };
-    assert_eq!(refusal.code, RefusalCode::Conflict);
-    assert!(refusal.message.contains("allow pulling"), "{refusal}");
-    assert_eq!((ex.ownership.clone(), sent(&ex)), (before, calls));
-    // It can still be removed and made again.
-    let _ = result(send(&mut ex, "key-a", "rm", "p1", simple("compose.remove")));
-    let _ = result(create(&mut ex, "key-a", "new", "p1", 20_001));
-    let _ = result(start(&mut ex, "s"));
+fn a_project_whose_compose_file_may_pull_or_log_without_end_is_never_started() {
+    for (marker, says) in [
+        ("never_pulls", "allow pulling"),
+        ("logs_capped", "not cap its logs"),
+    ] {
+        let mut ex = stopped();
+        let key = reference("p1").to_string();
+        let record = ex.ownership.managed.get_mut(&key).unwrap();
+        let mut binding: Value = serde_json::from_str(record.backend_id.as_ref().unwrap()).unwrap();
+        // As written by a guard from before it did that.
+        assert_eq!(
+            binding.as_object_mut().unwrap().remove(marker),
+            Some(json!(true))
+        );
+        record.backend_id = Some(binding.to_string());
+        let (before, calls) = (ex.ownership.clone(), sent(&ex));
+        let out = start(&mut ex, "r");
+        let Outcome::Failed { refusal } = &out else {
+            panic!("expected failure, got {out:?}");
+        };
+        assert_eq!(refusal.code, RefusalCode::Conflict);
+        assert!(refusal.message.contains(says), "{refusal}");
+        assert_eq!((ex.ownership.clone(), sent(&ex)), (before, calls));
+        // It can still be removed and made again.
+        let _ = result(send(&mut ex, "key-a", "rm", "p1", simple("compose.remove")));
+        let _ = result(create(&mut ex, "key-a", "new", "p1", 20_001));
+        let _ = result(start(&mut ex, "s"));
+    }
 }
 
 #[test]
@@ -431,4 +436,27 @@ fn a_created_project_with_an_unproven_image_stays_unresolved() {
         assert_eq!(code(&out), Some(RefusalCode::Conflict));
         assert_eq!(ex.backend.api.mutations(), ["create guard-p1"]);
     }
+}
+
+#[test]
+fn nothing_that_grows_is_sent_without_room_at_the_last_moment() {
+    let refused = |ex: &mut Executor<Nas>, op: Value| {
+        let (calls, before) = (sent(ex), ex.ownership.clone());
+        ex.backend.roomy = false;
+        let out = send(ex, "key-a", "no-room", "p1", op.clone());
+        assert_eq!(code(&out), Some(RefusalCode::BackendError), "{op}");
+        assert!(format!("{out:?}").contains("headroom"), "{op}: {out:?}");
+        assert_eq!(sent(ex), calls, "{op}");
+        // Known not to have been sent, so nothing is left to reconcile.
+        assert_eq!(ex.ownership, before, "{op}");
+        ex.backend.roomy = true;
+    };
+    let mut ex = executor();
+    refused(
+        &mut ex,
+        json!({"action": "compose.create", "params": {"template": "web-cache", "ports": {"http": 20001}}}),
+    );
+    refused(&mut stopped(), simple("compose.start"));
+    let mut ex = running_with(revisions());
+    refused(&mut ex, to("web-cache-r2"));
 }
