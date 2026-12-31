@@ -450,6 +450,7 @@ fn interrupted_request_is_listed_as_unfinished() {
         phase: Phase::Intent,
         ok: true,
         cleanup_volumes: Vec::new(),
+        log_read: None,
         refusal: None,
         grant: None,
     };

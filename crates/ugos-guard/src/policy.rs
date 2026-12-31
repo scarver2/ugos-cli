@@ -59,6 +59,11 @@ pub const KNOWN_ACTIONS: &[(&str, ResourceKind, ActionClass)] = &[
         ActionClass::Create,
     ),
     (
+        "compose.update",
+        ResourceKind::ComposeProject,
+        ActionClass::Operate,
+    ),
+    (
         "compose.start",
         ResourceKind::ComposeProject,
         ActionClass::Operate,
@@ -75,6 +80,11 @@ pub const KNOWN_ACTIONS: &[(&str, ResourceKind, ActionClass)] = &[
     ),
     (
         "compose.status",
+        ResourceKind::ComposeProject,
+        ActionClass::Read,
+    ),
+    (
+        "compose.logs",
         ResourceKind::ComposeProject,
         ActionClass::Read,
     ),
@@ -150,9 +160,12 @@ const DEV_OPERATOR: &[&str] = &[
     "vm.stop",
     "vm.retire",
     "compose.create",
+    "compose.update",
     "compose.start",
     "compose.stop",
     "compose.restart",
+    // A read, but not an observer's: application logs can hold secrets.
+    "compose.logs",
     "compose.remove",
 ];
 const RESOURCE_MANAGER: &[&str] = &["vm.snapshot", "vm.revert"];

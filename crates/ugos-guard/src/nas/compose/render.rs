@@ -31,6 +31,7 @@ pub const NETWORK_KEY: &str = "isolated";
 /// anyone auditing the renderer.
 pub const SERVICE_KEYS: &[&str] = &[
     "image",
+    "pull_policy",
     "command",
     "environment",
     "volumes",
@@ -53,6 +54,10 @@ pub struct Names {
     pub owner: String,
     /// The template id.
     pub template: String,
+    /// The template the project was created from. The network and volumes
+    /// keep its label across updates: Compose offers to recreate a volume,
+    /// losing its data, when the volume's definition changes.
+    pub origin: String,
     /// The Docker network name.
     pub network: String,
     /// Docker volume name per template volume name.
@@ -67,11 +72,11 @@ fn cpus(millis: u32) -> String {
     format!("{}.{:03}", millis / 1000, millis % 1000)
 }
 
-fn labels(names: &Names) -> Value {
+fn labels(names: &Names, template: &str) -> Value {
     json!({
         LABEL_OWNER: escape(&names.owner),
         LABEL_PROJECT: escape(&names.project),
-        LABEL_TEMPLATE: escape(&names.template),
+        LABEL_TEMPLATE: escape(template),
     })
 }
 
@@ -79,12 +84,14 @@ fn labels(names: &Names) -> Value {
 ///
 /// `template` must have passed [`ProjectTemplate::validate`], and `ports`
 /// must come from [`super::spec::assign_ports`]: this function trusts both.
+/// Compose is always told to fail rather than pull an image.
 #[must_use]
 pub fn render(template: &ProjectTemplate, names: &Names, ports: &BTreeMap<String, u16>) -> String {
     let mut services = Map::new();
     for (name, spec) in &template.services {
         let mut svc = Map::new();
         let _ = svc.insert("image".into(), json!(spec.image));
+        let _ = svc.insert("pull_policy".into(), json!("never"));
         if !spec.command.is_empty() {
             let args: Vec<String> = spec.command.iter().map(|a| escape(a)).collect();
             let _ = svc.insert("command".into(), json!(args));
@@ -134,7 +141,7 @@ pub fn render(template: &ProjectTemplate, names: &Names, ports: &BTreeMap<String
         let _ = svc.insert("pids_limit".into(), json!(spec.pids_limit));
         let _ = svc.insert("security_opt".into(), json!(["no-new-privileges:true"]));
         let _ = svc.insert("restart".into(), json!("no"));
-        let _ = svc.insert("labels".into(), labels(names));
+        let _ = svc.insert("labels".into(), labels(names, &names.template));
         let _ = services.insert(name.clone(), Value::Object(svc));
     }
 
@@ -145,7 +152,7 @@ pub fn render(template: &ProjectTemplate, names: &Names, ports: &BTreeMap<String
             names.volumes.get(key).map(|docker_name| {
                 (
                     key.clone(),
-                    json!({"name": docker_name, "labels": labels(names)}),
+                    json!({"name": docker_name, "labels": labels(names, &names.origin)}),
                 )
             })
         })
@@ -161,7 +168,7 @@ pub fn render(template: &ProjectTemplate, names: &Names, ports: &BTreeMap<String
                 "name": names.network,
                 "driver": "bridge",
                 "internal": template.internal_network,
-                "labels": labels(names),
+                "labels": labels(names, &names.origin),
             }
         }),
     );
