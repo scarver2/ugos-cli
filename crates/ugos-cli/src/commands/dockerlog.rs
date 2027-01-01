@@ -129,3 +129,6 @@ pub async fn stream_logs(
         }
     }
 }
+
+#[cfg(test)]
+mod offline;

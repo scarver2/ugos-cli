@@ -113,3 +113,6 @@ async fn updates_set(
         OutputFormat::Json => output::print_json(w, &now),
     }
 }
+
+#[cfg(test)]
+mod offline;

@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod behavior;
+
 use crate::UgosMcp;
 use ugos_client::Credentials;
 

@@ -5,6 +5,8 @@ mod certificate;
 mod clock;
 #[cfg(all(test, not(windows)))]
 mod dispatch_tests;
+#[cfg(test)]
+mod docker_fixture;
 mod dockerlog;
 mod dockernet;
 mod dockershell;
