@@ -1122,3 +1122,6 @@ mod flow_tests {
         assert_eq!(mock.ending_with("/verify/code/login").len(), 2);
     }
 }
+
+#[cfg(test)]
+pub(crate) mod loopback;

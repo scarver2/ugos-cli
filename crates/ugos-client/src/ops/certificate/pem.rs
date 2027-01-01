@@ -286,3 +286,6 @@ mod tests {
         assert_generic_error(load_private_key(pem.as_bytes()), "SECRET");
     }
 }
+
+#[cfg(test)]
+mod offline;

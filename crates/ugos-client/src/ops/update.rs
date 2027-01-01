@@ -19,3 +19,6 @@ pub(crate) fn refused(message: impl Into<String>) -> UgosError {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests;
+
+#[cfg(test)]
+mod offline;

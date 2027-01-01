@@ -238,3 +238,6 @@ pub async fn import(
     let _lock = mutation_lock(client)?;
     install(client, &Bundle::load(cert, key)?, replace_unused).await
 }
+
+#[cfg(test)]
+mod offline;
