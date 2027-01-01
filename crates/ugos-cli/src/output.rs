@@ -1474,6 +1474,22 @@ impl From<&ComposeProject> for ComposeProjectRow {
 }
 
 #[cfg(test)]
+mod renderer_tests {
+    use super::*;
+
+    #[track_caller]
+    fn assert_rows<T: Tabled, const N: usize>(rows: &[T], expected: &[[&str; N]]) {
+        assert_eq!(rows.len(), expected.len());
+        for (index, (row, cells)) in rows.iter().zip(expected).enumerate() {
+            assert_eq!(row.fields(), *cells, "row {index}");
+        }
+    }
+
+    mod accounts;
+    mod inventory;
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod table_rendering_tests {
     use super::{FsSnapshotRow, VmRow, print_list};
