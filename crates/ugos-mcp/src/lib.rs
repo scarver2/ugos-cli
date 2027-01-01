@@ -3488,6 +3488,9 @@ impl ServerHandler for UgosMcp {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod dispatch;
+
 /// Pin a host's certificate on first contact, then require it to match.
 ///
 /// There is no terminal here to warn on, so an unknown host is recorded
