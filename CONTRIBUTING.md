@@ -1,5 +1,15 @@
 # Contributing
 
+## Offline CLI integration tests
+
+On Linux and macOS (Intel and ARM), put `python3` (3.9+ with TLS 1.3
+support) and `openssl` on `PATH`. Run `cargo test --locked -p ugos-cli
+--test dispatch` from the workspace root. The test creates a temporary
+certificate and home, and connects only to a loopback HTTPS server. Missing
+prerequisites fail the test on these platforms. The fixture is disabled
+on Windows because changing `HOME` and `APPDATA` does not redirect Known
+Folders and could expose real CLI configuration and consent settings.
+
 ## Commits
 
 [Conventional Commits](https://www.conventionalcommits.org/) are mandatory.

@@ -19,6 +19,9 @@ use ugos_client::ops::hw::ups::{self, Source, UpsSetting};
 
 use crate::manage::failure;
 
+#[cfg(test)]
+mod tests;
+
 fn json<T: Serialize>(result: Result<T, UgosError>) -> String {
     match result {
         Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_default(),
