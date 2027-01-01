@@ -332,3 +332,6 @@ pub async fn san(
         SanAction::Group { action } => group_cmd(client, action, fmt, w).await,
     }
 }
+
+#[cfg(all(test, not(windows)))]
+mod tests;
