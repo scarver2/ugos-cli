@@ -404,3 +404,5 @@ mod tests {
         assert_eq!(split_marker("no marker", "__UGOS_ab__"), None);
     }
 }
+#[cfg(test)]
+mod platform_tests;
