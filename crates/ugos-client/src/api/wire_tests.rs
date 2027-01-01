@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 mod docker;
 mod files;
 mod net;
+mod storage;
 
 fn reply(path: &str, data: Value) -> Route {
     Route {
