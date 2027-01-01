@@ -92,6 +92,60 @@ through RUSTUP_TOOLCHAIN because rustup default loses to the repository
 file. Commit hygiene runs on PRs. The history scan uses the GitHub token
 and optional Gitleaks license. Keep publishing secrets out of CI.
 
+### Reproduce the coverage gates (#20)
+
+Run from the repository root with Git history and the pinned tools on Linux
+x86-64. For PRs start at GitHub’s synthetic merge commit. Set `BASE_SHA`
+and `HEAD_SHA` to the target and source commits from the PR event. For a main baseline
+use a clean main checkout and stop after the workspace command.
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p test_coverage.py
+cargo llvm-cov --workspace --all-features --locked --fail-under-lines 31 \
+  --json --summary-only --output-path workspace.json
+(
+  set -eu
+  checker="$PWD/scripts/ci/changed_coverage.py"
+  scratch="$(mktemp -d)"
+  trap 'git worktree remove --force "$scratch/head"; rm -f "$scratch/changes.info" "$scratch/changes.txt" "$scratch/checker.py"; rmdir "$scratch"' EXIT
+  if git cat-file -e "${BASE_SHA:?}:scripts/ci/changed_coverage.py" 2>/dev/null; then
+    checker="$scratch/checker.py"
+    git show "$BASE_SHA:scripts/ci/changed_coverage.py" > "$checker"
+  fi
+  git worktree add --detach "$scratch/head" "${HEAD_SHA:?}"
+  test "$(git -C "$scratch/head" rev-parse HEAD)" = "$HEAD_SHA"
+  (
+    cd "$scratch/head"
+    cargo llvm-cov --workspace --all-features --locked --lcov --no-default-ignore-filename-regex \
+      --output-path "$scratch/changes.info"
+    cargo llvm-cov report --locked --text --color never \
+      --no-default-ignore-filename-regex --output-path "$scratch/changes.txt"
+    python3 "$checker" "$scratch/changes.info" "$scratch/changes.txt" "${BASE_SHA:?}"
+  )
+)
+```
+
+A manual workflow run measures the workspace floor. Use the matching PR run
+for the changed-line verdict and verify the reported PR-head commit.
+
+CI saves `workspace.json` and `lines.tsv` (path, covered, total; final row
+`TOTAL`) in `coverage-linux-x86_64`. Compare two clean runs at the same main
+SHA before raising 31 to 47, then ratchet to 60, 75 and 90 as earned.
+Require `100 * covered >= floor * total`, not a rounded display:
+15,689/33,382 does not meet 47%. Never shrink the workspace denominator.
+
+The second run collects fresh PR-head profiles without default filename filters so
+changed Rust tests count too. The gate intersects new-side Git hunks since
+the merge base with LCOV DA lines, using rename detection. An LLVM text view
+from the same profiles verifies that omitted LCOV rows are truly non-executable.
+Both reports must agree for every changed line, and every changed source file
+must have a complete source view. CI uses the checker from the target commit
+once it exists there. The initial checker PR uses its reviewed merge checkout. Both reports are
+derived from the same profile and cross-check report completeness. The gate
+assumes reviewed build and test code, with independent review required for
+changes to the measurement or its policy.
+The gate lists misses, passes 9/10 and fails 8/10. No executable changes is N/A.
+
 The [first full-history run](https://github.com/scarver2/ugos-cli/actions/runs/51349841882)
 flagged a generic API key in [historical TLS documentation](https://github.com/scarver2/ugos-cli/blob/246de018ed35ab9d347465f4929dab85ec5634cd/docs/api-tls.md#L47-L48).
 The matched text names the rustls function `verify_tls13_signature_with_raw_key`.
