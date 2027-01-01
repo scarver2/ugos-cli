@@ -238,3 +238,22 @@ fn short_forms_are_read() {
         assert!(unix_utc(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn manual_utc_requires_real_gregorian_calendar_dates() {
+    use super::parse::unix_utc;
+    use crate::error::UgosError;
+
+    for bad in [
+        "2000-04-31 00:00:00",
+        "2000-02-30 00:00:00",
+        "1900-02-29 00:00:00",
+        "2023-02-29 00:00:00",
+        "2024-02-00 00:00:00",
+    ] {
+        assert!(matches!(unix_utc(bad), Err(UgosError::Refused(_))), "{bad}");
+    }
+    assert_eq!(unix_utc("2000-02-29 00:00:00").unwrap(), 951_782_400);
+    assert_eq!(unix_utc("2024-02-29 00:00:00").unwrap(), 1_709_164_800);
+    assert_eq!(unix_utc("1969-12-31 23:59:59").unwrap(), -1);
+}
