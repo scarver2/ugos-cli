@@ -57,12 +57,15 @@ jobs:
           - { name: linux-x86_64,  runner: ubuntu-24.04 }
           - { name: linux-aarch64, runner: ubuntu-24.04-arm }
           - { name: macos-x86_64,  runner: macos-15-intel }
-          - { name: macos-aarch64, runner: macos-26 }
+          - { name: macos-aarch64, runner: macos-15 }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Verify the Apple Silicon runner
+        if: matrix.name == 'macos-aarch64'
+        run: test "$(uname -m)" = arm64
       - run: rustup show
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
